@@ -200,7 +200,7 @@ fn validates_highlights_colors_presets_and_duplicate_shortcuts() {
     config.highlighting.rules[0].pattern = "[".into();
     assert!(config.validate().is_err());
     let mut config = Config::load(None).unwrap();
-    config.search.presets[0].pattern = "[".into();
+    config.search.presets[0].pattern = Some("[".into());
     assert!(config.validate().is_err());
     let mut config = Config::load(None).unwrap();
     config
@@ -343,11 +343,17 @@ fn presets_parse_select_text_and_report_validation_warnings() {
         Some("PORT_NUMBER")
     );
     let port_range = config.search.presets[2].select_text_range().unwrap();
-    assert_eq!(&config.search.presets[2].pattern[port_range], "PORT_NUMBER");
+    assert_eq!(
+        &config.search.presets[2].pattern_str().unwrap()[port_range],
+        "PORT_NUMBER"
+    );
     assert_eq!(config.search.presets[2].select_text_warning(), None);
 
     let unicode_range = config.search.presets[3].select_text_range().unwrap();
-    assert_eq!(&config.search.presets[3].pattern[unicode_range], "שלום_ID");
+    assert_eq!(
+        &config.search.presets[3].pattern_str().unwrap()[unicode_range],
+        "שלום_ID"
+    );
     assert_eq!(config.search.presets[3].select_text_warning(), None);
 
     assert_eq!(config.search.presets[4].select_text_range(), Some(0..4));
@@ -1771,7 +1777,8 @@ fn preset_regex_pattern_and_select_range_escapes_literal_presets_and_maps_select
     // Regex preset is returned verbatim with its raw select_text range.
     let regex_preset = Preset {
         name: "Port".into(),
-        pattern: r"GET .* port=(PORT_NUM)\b".into(),
+        pattern: Some(r"GET .* port=(PORT_NUM)\b".into()),
+        snippet: None,
         mode: SearchMode::Regex,
         highlight_match: true,
         match_case: PresetToggle::Leave,
@@ -1779,14 +1786,15 @@ fn preset_regex_pattern_and_select_range_escapes_literal_presets_and_maps_select
         select_text: Some("PORT_NUM".into()),
     };
     let (pattern, range) = regex_preset.regex_pattern_and_select_range();
-    assert_eq!(pattern, regex_preset.pattern);
+    assert_eq!(pattern, regex_preset.pattern_str().unwrap());
     let range = range.expect("regex select range");
     assert_eq!(&pattern[range], "PORT_NUM");
 
     // Literal preset without select_text escapes all regex metacharacters.
     let literal_plain = Preset {
         name: "Literal".into(),
-        pattern: "[ERR] req(1.2)+$a|b".into(),
+        pattern: Some("[ERR] req(1.2)+$a|b".into()),
+        snippet: None,
         mode: SearchMode::Literal,
         highlight_match: true,
         match_case: PresetToggle::Leave,
@@ -1805,7 +1813,8 @@ fn preset_regex_pattern_and_select_range_escapes_literal_presets_and_maps_select
     // Literal preset with metacharacters before AND inside select_text maps offsets accurately.
     let literal_selectable = Preset {
         name: "LiteralHost".into(),
-        pattern: "req[0] host=<HOST.NAME>+".into(),
+        pattern: Some("req[0] host=<HOST.NAME>+".into()),
+        snippet: None,
         mode: SearchMode::Literal,
         highlight_match: false,
         match_case: PresetToggle::Leave,
@@ -1820,7 +1829,8 @@ fn preset_regex_pattern_and_select_range_escapes_literal_presets_and_maps_select
     // Unicode literal preset preserves UTF-8 boundaries when escaping.
     let literal_unicode = Preset {
         name: "Unicode".into(),
-        pattern: "[שלום](ID).log".into(),
+        pattern: Some("[שלום](ID).log".into()),
+        snippet: None,
         mode: SearchMode::Literal,
         highlight_match: true,
         match_case: PresetToggle::Leave,
@@ -2002,4 +2012,270 @@ fn tab_switch_and_move_default_bindings_and_migration() {
             action
         ));
     }
+}
+
+#[test]
+fn presets_enforce_pattern_or_snippet_exclusivity_validate_snippets_and_warn_on_select_text() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("search.json");
+    fs::write(
+        &path,
+        r#"{
+            "presets": [
+                {
+                    "name": "Main thread",
+                    "snippet": "\\d{3}\\s+${1:PID} $1$0",
+                    "mode": "regex"
+                },
+                {
+                    "name": "Nested",
+                    "snippet": "prefix ${1:another ${2:placeholder}} suffix$0",
+                    "mode": "literal"
+                },
+                {
+                    "name": "EmptyClass",
+                    "snippet": "[${1}]+",
+                    "mode": "regex"
+                },
+                {
+                    "name": "SnippetWithSelect",
+                    "snippet": "id=${1:123}$0",
+                    "mode": "regex",
+                    "select_text": "123"
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let config = Config::load(Some(dir.path())).unwrap();
+    config.validate().unwrap();
+    assert_eq!(config.search.presets.len(), 4);
+    assert!(config.search.presets[0].is_snippet());
+    assert_eq!(config.search.presets[0].pattern, None);
+    assert_eq!(
+        config.search.presets[0].snippet.as_deref(),
+        Some(r"\d{3}\s+${1:PID} $1$0")
+    );
+    assert_eq!(config.search.presets[0].select_text_warning(), None);
+
+    // `select_text` on a snippet preset is ignored (`select_text_range` is `None`) and produces
+    // a non-fatal warning.
+    assert_eq!(config.search.presets[3].select_text_range(), None);
+    let warning = config.search.presets[3]
+        .select_text_warning()
+        .expect("snippet preset with select_text should warn");
+    assert!(warning.contains("SnippetWithSelect"));
+    assert!(warning.contains("select_text"));
+    assert_eq!(config.warnings(), vec![warning]);
+
+    // Serialization preserves `snippet` and omits `pattern` when `None`.
+    let serialized = serde_json::to_value(&config.search.presets).unwrap();
+    assert!(serialized[0].get("pattern").is_none());
+    assert_eq!(serialized[0]["snippet"], r"\d{3}\s+${1:PID} $1$0");
+
+    // Reject missing both, specifying both, null values, invalid snippet syntax, placeholder on $0,
+    // and invalid regex inside regex snippet.
+    for invalid in [
+        r#"{"presets":[{"name":"Neither","mode":"regex"}]}"#,
+        r#"{"presets":[{"name":"Both","pattern":"err","snippet":"$1","mode":"regex"}]}"#,
+        r#"{"presets":[{"name":"NullPattern","pattern":null,"mode":"regex"}]}"#,
+        r#"{"presets":[{"name":"NullSnippet","snippet":null,"mode":"regex"}]}"#,
+        r#"{"presets":[{"name":"Unclosed","snippet":"${1:foo","mode":"regex"}]}"#,
+        r#"{"presets":[{"name":"ZeroPlaceholder","snippet":"${0:bar}","mode":"regex"}]}"#,
+        r#"{"presets":[{"name":"SelfCycle","snippet":"${1:foo $1}","mode":"regex"}]}"#,
+        r#"{"presets":[{"name":"BadRegex","snippet":"foo(${1:bar}","mode":"regex"}]}"#,
+    ] {
+        fs::write(&path, invalid).unwrap();
+        assert!(
+            Config::load(Some(dir.path())).is_err(),
+            "accepted invalid preset config {invalid}"
+        );
+    }
+}
+
+#[test]
+fn snippet_keybindings_defaults_and_migration() {
+    use nox::config::{Command, KeyContext};
+
+    let defaults = Config::load(None).unwrap();
+    let has_binding = |cfg: &Config, keys: &str, ctx: KeyContext, action: Command| {
+        cfg.keyboard
+            .bindings
+            .iter()
+            .any(|b| b.keys == keys && b.context == ctx && b.action == action)
+    };
+
+    assert!(has_binding(
+        &defaults,
+        "tab",
+        KeyContext::Snippet,
+        Command::NextSnippetPlaceholder
+    ));
+    assert!(has_binding(
+        &defaults,
+        "shift-tab",
+        KeyContext::Snippet,
+        Command::PreviousSnippetPlaceholder
+    ));
+    assert!(has_binding(
+        &defaults,
+        "escape",
+        KeyContext::Snippet,
+        Command::ExitSnippet
+    ));
+    assert!(KeyContext::Snippet.specificity() > KeyContext::Search.specificity());
+
+    // Migration adds missing Snippet bindings and backfills defaulted fields on snippet presets.
+    let upgrade_dir = tempdir().unwrap();
+    fs::write(
+        upgrade_dir.path().join("keyboard.json"),
+        r#"{
+  "$schema": "schemas/keyboard.schema.json",
+  "bindings": [
+    { "keys": "enter", "context": "Search", "action": "search" },
+    { "keys": "escape", "context": "Search", "action": "focus_log" }
+  ]
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        upgrade_dir.path().join("search.json"),
+        r#"{
+  "$schema": "schemas/search.schema.json",
+  "presets": [
+    { "name": "Main thread", "snippet": "\\d{3}\\s+${1:PID} $1$0", "mode": "regex" }
+  ]
+}"#,
+    )
+    .unwrap();
+
+    let report = config::migrate_config(upgrade_dir.path()).unwrap();
+    assert!(report.added_bindings >= 3);
+    let upgraded = Config::load(Some(upgrade_dir.path())).unwrap();
+    assert!(has_binding(
+        &upgraded,
+        "tab",
+        KeyContext::Snippet,
+        Command::NextSnippetPlaceholder
+    ));
+    assert!(has_binding(
+        &upgraded,
+        "shift-tab",
+        KeyContext::Snippet,
+        Command::PreviousSnippetPlaceholder
+    ));
+    assert!(has_binding(
+        &upgraded,
+        "escape",
+        KeyContext::Snippet,
+        Command::ExitSnippet
+    ));
+    let migrated_search: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(upgrade_dir.path().join("search.json")).unwrap())
+            .unwrap();
+    assert_eq!(migrated_search["presets"][0]["highlight_match"], true);
+    assert_eq!(migrated_search["presets"][0]["match_case"], "leave");
+    assert_eq!(migrated_search["presets"][0]["whole_word"], "leave");
+
+    // Custom Snippet bindings are preserved without duplicating default keys.
+    let custom_dir = tempdir().unwrap();
+    fs::write(
+        custom_dir.path().join("keyboard.json"),
+        r#"{
+  "$schema": "schemas/keyboard.schema.json",
+  "bindings": [
+    { "keys": "ctrl-n", "context": "Snippet", "action": "next_snippet_placeholder" },
+    { "keys": "ctrl-p", "context": "Snippet", "action": "previous_snippet_placeholder" },
+    { "keys": "ctrl-g", "context": "Snippet", "action": "exit_snippet" }
+  ]
+}"#,
+    )
+    .unwrap();
+    config::migrate_config(custom_dir.path()).unwrap();
+    let custom = Config::load(Some(custom_dir.path())).unwrap();
+    assert!(has_binding(
+        &custom,
+        "ctrl-n",
+        KeyContext::Snippet,
+        Command::NextSnippetPlaceholder
+    ));
+    assert!(!has_binding(
+        &custom,
+        "tab",
+        KeyContext::Snippet,
+        Command::NextSnippetPlaceholder
+    ));
+    assert!(!has_binding(
+        &custom,
+        "escape",
+        KeyContext::Snippet,
+        Command::ExitSnippet
+    ));
+}
+
+#[test]
+fn append_preset_to_regex_supports_regex_and_literal_snippet_presets() {
+    use nox::{
+        config::{Preset, PresetToggle, SearchMode},
+        search::append_preset_to_regex,
+        snippet::{SnippetEditOutcome, SnippetInstantiation},
+    };
+
+    let mut active = Config::load(None).unwrap().search;
+    active.mode = SearchMode::Regex;
+    active.case_sensitive = false;
+    active.whole_word = false;
+
+    let regex_snippet = Preset {
+        name: "Main thread".into(),
+        pattern: None,
+        snippet: Some(r"\d{3}\s+${1:PID} $1$0".into()),
+        mode: SearchMode::Regex,
+        highlight_match: false,
+        match_case: PresetToggle::On,
+        whole_word: PresetToggle::Leave,
+        select_text: None,
+    };
+
+    let res = append_preset_to_regex("ERROR", &active, &regex_snippet);
+    assert_eq!(res.pattern, r"ERROR|(?-i:\d{3}\s+PID PID)");
+    assert_eq!(res.select_range, None);
+    let Some(SnippetInstantiation::Interactive(mut session)) = res.snippet else {
+        panic!("expected interactive snippet instantiation");
+    };
+    assert_eq!(&session.text()[session.current_selection()], "PID");
+    let edit_start = session.current_selection().start;
+    let edit_end = session.current_selection().end;
+    let mut edited = session.text().to_owned();
+    edited.replace_range(edit_start..edit_end, "77");
+    let out = session.apply_text_change(&edited, (edit_start + 2)..(edit_start + 2));
+    assert_eq!(
+        out,
+        SnippetEditOutcome::Updated {
+            synced_text: Some(r"ERROR|(?-i:\d{3}\s+77 77)".into()),
+            selection: (edit_start + 2)..(edit_start + 2),
+        }
+    );
+
+    // Literal snippet preset escapes literal text & default placeholders when appended to regex.
+    let literal_snippet = Preset {
+        name: "Host pair".into(),
+        pattern: None,
+        snippet: Some("[${1:a.b}]=$1$0".into()),
+        mode: SearchMode::Literal,
+        highlight_match: true,
+        match_case: PresetToggle::Leave,
+        whole_word: PresetToggle::Leave,
+        select_text: None,
+    };
+    let lit = append_preset_to_regex("WARN", &active, &literal_snippet);
+    assert_eq!(lit.pattern, r"WARN|\[a\.b\]=a\.b");
+    let Some(SnippetInstantiation::Interactive(lit_session)) = lit.snippet else {
+        panic!("expected interactive literal snippet instantiation");
+    };
+    assert_eq!(
+        &lit_session.text()[lit_session.current_selection()],
+        r"a\.b"
+    );
 }

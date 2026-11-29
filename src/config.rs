@@ -176,11 +176,59 @@ fn default_highlight_matches() -> bool {
     true
 }
 
+fn deserialize_non_null_opt_string<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
+}
+
+fn preset_schema_transform(schema: &mut Schema) {
+    if let Some(properties) = schema
+        .as_object_mut()
+        .and_then(|obj| obj.get_mut("properties"))
+        .and_then(Value::as_object_mut)
+    {
+        properties.insert("pattern".into(), serde_json::json!({ "type": "string" }));
+        properties.insert("snippet".into(), serde_json::json!({ "type": "string" }));
+    }
+    if let Some(obj) = schema.as_object_mut() {
+        obj.insert("required".into(), serde_json::json!(["name", "mode"]));
+        obj.insert(
+            "oneOf".into(),
+            serde_json::json!([
+                {
+                    "required": ["pattern"],
+                    "not": { "required": ["snippet"] }
+                },
+                {
+                    "required": ["snippet"],
+                    "not": { "required": ["pattern"] }
+                }
+            ]),
+        );
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = preset_schema_transform)]
 pub struct Preset {
     pub name: String,
-    pub pattern: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_opt_string"
+    )]
+    pub pattern: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_opt_string"
+    )]
+    pub snippet: Option<String>,
     pub mode: SearchMode,
     #[serde(default = "default_highlight_matches")]
     pub highlight_match: bool,
@@ -193,6 +241,29 @@ pub struct Preset {
 }
 
 impl Preset {
+    /// Returns `true` when this preset is defined as a `snippet` template rather than a static
+    /// `pattern`.
+    pub fn is_snippet(&self) -> bool {
+        self.snippet.is_some()
+    }
+
+    /// Returns the raw static pattern text when this preset uses `pattern`.
+    pub fn pattern_str(&self) -> Option<&str> {
+        self.pattern.as_deref()
+    }
+
+    /// Returns the raw snippet template string when this preset uses `snippet`.
+    pub fn snippet_str(&self) -> Option<&str> {
+        self.snippet.as_deref()
+    }
+
+    /// Parses this preset's `snippet` template, returning `None` for non-snippet presets.
+    pub fn parsed_snippet(&self) -> Option<Result<crate::snippet::ParsedSnippet>> {
+        self.snippet
+            .as_deref()
+            .map(crate::snippet::ParsedSnippet::parse)
+    }
+
     /// Returns the number of explicit (`on` / `off`) search toggle constraints on this preset.
     pub fn option_specificity(&self) -> u8 {
         u8::from(self.match_case != PresetToggle::Leave)
@@ -200,26 +271,39 @@ impl Preset {
     }
 
     /// Returns the UTF-8 byte range of the first occurrence of `select_text` within `pattern`
-    /// when `select_text` is configured, non-empty, and contained in `pattern`.
+    /// when this is a `pattern` preset and `select_text` is configured, non-empty, and contained
+    /// in `pattern`. Always returns `None` for snippet presets.
     pub fn select_text_range(&self) -> Option<std::ops::Range<usize>> {
+        if self.snippet.is_some() {
+            return None;
+        }
+        let pattern = self.pattern.as_deref()?;
         let select_text = self.select_text.as_deref()?;
         if select_text.is_empty() {
             return None;
         }
-        let start = self.pattern.find(select_text)?;
+        let start = pattern.find(select_text)?;
         Some(start..start + select_text.len())
     }
 
-    /// Returns a non-fatal validation warning when `select_text` is specified but empty or not
-    /// contained in `pattern`.
+    /// Returns a non-fatal validation warning when:
+    /// - `select_text` is configured on a `snippet` preset (unsupported and ignored), or
+    /// - `select_text` is empty or not contained in `pattern` on a `pattern` preset.
     pub fn select_text_warning(&self) -> Option<String> {
         let select_text = self.select_text.as_deref()?;
+        if self.snippet.is_some() {
+            return Some(format!(
+                "Preset {:?}: select_text is not supported for snippet presets and will be ignored",
+                self.name
+            ));
+        }
+        let pattern = self.pattern.as_deref().unwrap_or_default();
         if select_text.is_empty() {
             Some(format!("Preset {:?}: select_text is empty", self.name))
-        } else if !self.pattern.contains(select_text) {
+        } else if !pattern.contains(select_text) {
             Some(format!(
                 "Preset {:?}: select_text {:?} is not contained in pattern {:?}",
-                self.name, select_text, self.pattern
+                self.name, select_text, pattern
             ))
         } else {
             None
@@ -230,18 +314,19 @@ impl Preset {
     /// metacharacters when `self.mode == SearchMode::Literal`) along with the mapped UTF-8
     /// byte range of `select_text` within that returned string.
     pub fn regex_pattern_and_select_range(&self) -> (String, Option<std::ops::Range<usize>>) {
+        let pattern = self.pattern.as_deref().unwrap_or_default();
         if self.mode == SearchMode::Regex {
-            return (self.pattern.clone(), self.select_text_range());
+            return (pattern.to_owned(), self.select_text_range());
         }
         if let Some(raw_range) = self.select_text_range() {
-            let before = regex::escape(&self.pattern[..raw_range.start]);
-            let selected = regex::escape(&self.pattern[raw_range.start..raw_range.end]);
-            let after = regex::escape(&self.pattern[raw_range.end..]);
+            let before = regex::escape(&pattern[..raw_range.start]);
+            let selected = regex::escape(&pattern[raw_range.start..raw_range.end]);
+            let after = regex::escape(&pattern[raw_range.end..]);
             let start = before.len();
             let end = start + selected.len();
             (format!("{before}{selected}{after}"), Some(start..end))
         } else {
-            (regex::escape(&self.pattern), None)
+            (regex::escape(pattern), None)
         }
     }
 }
@@ -348,6 +433,9 @@ pub enum Command {
     TogglePresets,
     ApplyPreset,
     AppendPreset,
+    NextSnippetPlaceholder,
+    PreviousSnippetPlaceholder,
+    ExitSnippet,
     IncreaseFilterHeight,
     DecreaseFilterHeight,
     ZoomIn,
@@ -372,6 +460,7 @@ pub enum KeyContext {
     RegexMode,
     TextInput,
     Search,
+    Snippet,
     FilePath,
     GoTo,
     Presets,
@@ -390,6 +479,7 @@ impl KeyContext {
             Self::RegexMode => "RegexMode",
             Self::TextInput => "TextInput",
             Self::Search => "Search",
+            Self::Snippet => "Snippet",
             Self::FilePath => "FilePath",
             Self::GoTo => "GoTo",
             Self::Presets => "Presets",
@@ -414,7 +504,7 @@ impl KeyContext {
             Self::FilterLog => 1,
             Self::Search | Self::FilePath | Self::GoTo | Self::Presets => 1,
             Self::Selection | Self::TextSelected => 1,
-            Self::TextSelectedRegexMode | Self::PresetsRegexMode => 2,
+            Self::TextSelectedRegexMode | Self::PresetsRegexMode | Self::Snippet => 2,
         }
     }
 }
@@ -591,16 +681,48 @@ impl Config {
                 .with_context(|| format!("Invalid highlight: {}", rule.name))?;
         }
         for preset in &s.presets {
-            if preset.mode == SearchMode::Regex {
-                let pattern = if preset.whole_word == PresetToggle::On {
-                    format!(r"\b(?:{})\b", preset.pattern)
-                } else {
-                    preset.pattern.clone()
-                };
-                regex::RegexBuilder::new(&pattern)
-                    .case_insensitive(preset.match_case == PresetToggle::Off)
-                    .build()
-                    .with_context(|| format!("Invalid preset: {}", preset.name))?;
+            match (&preset.pattern, &preset.snippet) {
+                (Some(pattern), None) => {
+                    if preset.mode == SearchMode::Regex {
+                        let compiled = if preset.whole_word == PresetToggle::On {
+                            format!(r"\b(?:{pattern})\b")
+                        } else {
+                            pattern.clone()
+                        };
+                        regex::RegexBuilder::new(&compiled)
+                            .case_insensitive(preset.match_case == PresetToggle::Off)
+                            .build()
+                            .with_context(|| format!("Invalid preset: {}", preset.name))?;
+                    }
+                }
+                (None, Some(snippet)) => {
+                    let parsed = crate::snippet::ParsedSnippet::parse(snippet)
+                        .with_context(|| format!("Invalid preset snippet: {}", preset.name))?;
+                    if preset.mode == SearchMode::Regex {
+                        let expanded = parsed.validation_regex_text();
+                        let compiled = if preset.whole_word == PresetToggle::On {
+                            format!(r"\b(?:{expanded})\b")
+                        } else {
+                            expanded
+                        };
+                        regex::RegexBuilder::new(&compiled)
+                            .case_insensitive(preset.match_case == PresetToggle::Off)
+                            .build()
+                            .with_context(|| format!("Invalid preset: {}", preset.name))?;
+                    }
+                }
+                (Some(_), Some(_)) => {
+                    bail!(
+                        "Invalid preset {:?}: cannot specify both \"pattern\" and \"snippet\"",
+                        preset.name
+                    );
+                }
+                (None, None) => {
+                    bail!(
+                        "Invalid preset {:?}: must specify either \"pattern\" or \"snippet\"",
+                        preset.name
+                    );
+                }
             }
         }
         let mut seen = HashSet::new();

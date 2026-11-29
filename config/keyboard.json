@@ -162,6 +162,21 @@
       "context": "Search"
     },
     {
+      "keys": "tab",
+      "action": "next_snippet_placeholder",
+      "context": "Snippet"
+    },
+    {
+      "keys": "shift-tab",
+      "action": "previous_snippet_placeholder",
+      "context": "Snippet"
+    },
+    {
+      "keys": "escape",
+      "action": "exit_snippet",
+      "context": "Snippet"
+    },
+    {
       "keys": "enter",
       "action": "go_to_line",
       "context": "GoTo"

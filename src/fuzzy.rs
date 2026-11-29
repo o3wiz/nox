@@ -311,7 +311,8 @@ mod tests {
     fn preset(name: &str, pattern: &str) -> Preset {
         Preset {
             name: name.to_owned(),
-            pattern: pattern.to_owned(),
+            pattern: Some(pattern.to_owned()),
+            snippet: None,
             mode: SearchMode::Regex,
             highlight_match: true,
             match_case: PresetToggle::Leave,

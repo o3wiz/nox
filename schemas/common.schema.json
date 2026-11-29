@@ -16,6 +16,9 @@
         "pattern": {
           "type": "string"
         },
+        "snippet": {
+          "type": "string"
+        },
         "mode": {
           "$ref": "#/$defs/SearchMode"
         },
@@ -41,8 +44,29 @@
       "additionalProperties": false,
       "required": [
         "name",
-        "pattern",
         "mode"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "pattern"
+          ],
+          "not": {
+            "required": [
+              "snippet"
+            ]
+          }
+        },
+        {
+          "required": [
+            "snippet"
+          ],
+          "not": {
+            "required": [
+              "pattern"
+            ]
+          }
+        }
       ]
     },
     "PresetToggle": {

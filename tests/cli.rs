@@ -359,3 +359,81 @@ fn non_gui_cli_flags_succeed_when_stdin_is_piped_and_migrate_rejects_dash() {
             .contains("--migrate-config accepts at most one directory")
     );
 }
+
+#[test]
+fn check_config_handles_snippet_presets_exclusivity_and_select_text_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let search_path = dir.path().join("search.json");
+
+    // Valid snippet preset passes cleanly with zero warnings.
+    std::fs::write(
+        &search_path,
+        r#"{
+            "presets": [
+                {
+                    "name": "main thread",
+                    "snippet": "\\d{3}\\s+${1:PID} $1$0",
+                    "mode": "regex"
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let valid = Command::new(env!("CARGO_BIN_EXE_nox"))
+        .env_remove("NOX_CONFIG_DIR")
+        .args(["--check-config", "--config-dir"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(valid.status.success());
+    assert!(String::from_utf8_lossy(&valid.stdout).contains("Configuration valid (7 sections)"));
+    assert!(String::from_utf8_lossy(&valid.stderr).is_empty());
+
+    // Snippet preset with `select_text` succeeds with a warning.
+    std::fs::write(
+        &search_path,
+        r#"{
+            "presets": [
+                {
+                    "name": "main thread",
+                    "snippet": "\\d{3}\\s+${1:PID} $1$0",
+                    "mode": "regex",
+                    "select_text": "PID"
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let warned = Command::new(env!("CARGO_BIN_EXE_nox"))
+        .env_remove("NOX_CONFIG_DIR")
+        .args(["--check-config", "--config-dir"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(warned.status.success());
+    let stdout = String::from_utf8_lossy(&warned.stdout);
+    let stderr = String::from_utf8_lossy(&warned.stderr);
+    assert!(stdout.contains("1 warning(s)"));
+    assert!(stderr.contains("warning:"));
+    assert!(stderr.contains("main thread"));
+    assert!(stderr.contains("select_text"));
+
+    // Both `pattern` and `snippet`, neither, or placeholder on `$0` fail `--check-config`.
+    for invalid in [
+        r#"{"presets":[{"name":"Both","pattern":"a","snippet":"$1","mode":"regex"}]}"#,
+        r#"{"presets":[{"name":"Neither","mode":"regex"}]}"#,
+        r#"{"presets":[{"name":"ZeroVal","snippet":"${0:foo}","mode":"regex"}]}"#,
+    ] {
+        std::fs::write(&search_path, invalid).unwrap();
+        let failed = Command::new(env!("CARGO_BIN_EXE_nox"))
+            .env_remove("NOX_CONFIG_DIR")
+            .args(["--check-config", "--config-dir"])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            !failed.status.success(),
+            "--check-config unexpectedly succeeded for {invalid}"
+        );
+    }
+}

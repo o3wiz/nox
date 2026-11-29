@@ -2,6 +2,7 @@ use crate::{
     config::{Preset, PresetToggle, SearchConfig, SearchMode},
     logfile::LogFile,
     selection::LineSelection,
+    snippet::{ParsedSnippet, SnippetInstantiation},
 };
 use anyhow::{Result, ensure};
 use regex::{Regex, RegexBuilder};
@@ -44,27 +45,43 @@ pub fn append_regex_alternative(existing: &str, addition: &str) -> String {
 pub struct AppendPresetResult {
     pub pattern: String,
     pub select_range: Option<Range<usize>>,
+    pub snippet: Option<SnippetInstantiation>,
     pub case_sensitive: bool,
     pub whole_word: bool,
     pub highlight_matches: bool,
 }
 
 /// Composes `preset` onto `existing` for an active `SearchMode::Regex` search while preserving
-/// exact matching semantics across `mode`, `match_case`, `whole_word`, and `select_text`.
+/// exact matching semantics across `mode`, `match_case`, `whole_word`, `select_text`, and `snippet`.
 pub fn append_preset_to_regex(
     existing: &str,
     active: &SearchConfig,
     preset: &Preset,
 ) -> AppendPresetResult {
-    let (raw_addition, raw_select_range) = preset.regex_pattern_and_select_range();
     if existing.is_empty() {
         let mut case_sensitive = active.case_sensitive;
         let mut whole_word = active.whole_word;
         preset.match_case.apply_to(&mut case_sensitive);
         preset.whole_word.apply_to(&mut whole_word);
+        if let Some(raw_snippet) = preset.snippet.as_deref()
+            && let Ok(parsed) = ParsedSnippet::parse(raw_snippet)
+        {
+            let inst = parsed.instantiate(preset.mode == SearchMode::Literal);
+            let pattern = inst.text().to_owned();
+            return AppendPresetResult {
+                pattern,
+                select_range: None,
+                snippet: Some(inst),
+                case_sensitive,
+                whole_word,
+                highlight_matches: preset.highlight_match,
+            };
+        }
+        let (raw_addition, raw_select_range) = preset.regex_pattern_and_select_range();
         return AppendPresetResult {
             pattern: raw_addition,
             select_range: raw_select_range,
+            snippet: None,
             case_sensitive,
             whole_word,
             highlight_matches: preset.highlight_match,
@@ -99,6 +116,32 @@ pub fn append_preset_to_regex(
         (Some(false), true) => (r"\b(?i:", r")\b"),
     };
 
+    if let Some(raw_snippet) = preset.snippet.as_deref()
+        && let Ok(parsed) = ParsedSnippet::parse(raw_snippet)
+    {
+        let separator = if ends_with_unescaped_pipe(&base_existing) {
+            ""
+        } else {
+            "|"
+        };
+        let full_prefix = format!("{base_existing}{separator}{prefix}");
+        let inst = parsed.instantiate_with_wrapper(
+            &full_prefix,
+            suffix,
+            preset.mode == SearchMode::Literal,
+        );
+        let pattern = inst.text().to_owned();
+        return AppendPresetResult {
+            pattern,
+            select_range: None,
+            snippet: Some(inst),
+            case_sensitive,
+            whole_word,
+            highlight_matches: active.highlight_matches,
+        };
+    }
+
+    let (raw_addition, raw_select_range) = preset.regex_pattern_and_select_range();
     let wrapped_addition = if prefix.is_empty() {
         raw_addition
     } else {
@@ -115,6 +158,7 @@ pub fn append_preset_to_regex(
     AppendPresetResult {
         pattern: combined,
         select_range,
+        snippet: None,
         case_sensitive,
         whole_word,
         highlight_matches: active.highlight_matches,
@@ -1008,7 +1052,8 @@ mod tests {
 
                                     let preset = Preset {
                                         name: "Combo".into(),
-                                        pattern: preset_pattern.into(),
+                                        pattern: Some(preset_pattern.into()),
+                                        snippet: None,
                                         mode: preset_mode,
                                         highlight_match,
                                         match_case,
@@ -1088,7 +1133,8 @@ mod tests {
         active.whole_word = true;
         let preset = Preset {
             name: "Warn".into(),
-            pattern: "warn".into(),
+            pattern: Some("warn".into()),
+            snippet: None,
             mode: SearchMode::Literal,
             highlight_match: true,
             match_case: PresetToggle::On,
@@ -1118,7 +1164,8 @@ mod tests {
 
         let p1 = Preset {
             name: "Timeout".into(),
-            pattern: "timeout".into(),
+            pattern: Some("timeout".into()),
+            snippet: None,
             mode: SearchMode::Literal,
             highlight_match: true,
             match_case: PresetToggle::Off,
@@ -1127,7 +1174,8 @@ mod tests {
         };
         let p2 = Preset {
             name: "Verbs".into(),
-            pattern: "GET|POST".into(),
+            pattern: Some("GET|POST".into()),
+            snippet: None,
             mode: SearchMode::Regex,
             highlight_match: true,
             match_case: PresetToggle::Leave,
@@ -1136,7 +1184,8 @@ mod tests {
         };
         let p3 = Preset {
             name: "Status".into(),
-            pattern: "err=5xx".into(),
+            pattern: Some("err=5xx".into()),
+            snippet: None,
             mode: SearchMode::Literal,
             highlight_match: true,
             match_case: PresetToggle::Off,
@@ -1175,7 +1224,8 @@ mod tests {
         // Verify `select_text` range slicing across every wrapper combination + whole-word lift + Unicode.
         let literal_sel = Preset {
             name: "UnicodeHost".into(),
-            pattern: "[שלום] host=<HOST.NAME>".into(),
+            pattern: Some("[שלום] host=<HOST.NAME>".into()),
+            snippet: None,
             mode: SearchMode::Literal,
             highlight_match: false,
             match_case: PresetToggle::On,
@@ -1184,7 +1234,8 @@ mod tests {
         };
         let regex_sel = Preset {
             name: "RegexPort".into(),
-            pattern: "port=PORT_NUM".into(),
+            pattern: Some("port=PORT_NUM".into()),
+            snippet: None,
             mode: SearchMode::Regex,
             highlight_match: false,
             match_case: PresetToggle::Off,
