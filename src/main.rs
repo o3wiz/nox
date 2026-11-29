@@ -135,21 +135,14 @@ fn parse_cli_args(
     Ok(CliAction::Run { directory, inputs })
 }
 
-fn resolve_launch_inputs(
-    cli_inputs: Vec<CliInput>,
-    has_piped_stdin: bool,
-    startup_files: &[String],
-) -> Vec<CliInput> {
+fn resolve_explicit_inputs(cli_inputs: Vec<CliInput>, has_piped_stdin: bool) -> Vec<CliInput> {
     if !cli_inputs.is_empty() {
         return cli_inputs;
     }
     if has_piped_stdin {
         return vec![CliInput::Stdin];
     }
-    startup_files
-        .iter()
-        .map(|path| CliInput::File(PathBuf::from(path)))
-        .collect()
+    Vec::new()
 }
 
 fn main() {
@@ -240,7 +233,7 @@ fn start() -> Result<()> {
                 eprintln!("nox: warning: {warning}");
             }
             let has_piped_stdin = inputs.is_empty() && stdin::has_piped_input();
-            let resolved = resolve_launch_inputs(inputs, has_piped_stdin, &config.files.startup);
+            let resolved = resolve_explicit_inputs(inputs, has_piped_stdin);
             let mut sources = Vec::with_capacity(resolved.len());
             for input in resolved {
                 match input {
@@ -306,30 +299,36 @@ mod tests {
     }
 
     #[test]
-    fn resolves_piped_stdin_only_when_no_cli_inputs_are_provided() {
-        let startup = vec!["startup.log".to_string()];
+    fn parses_multiple_log_files_with_options_and_double_dash() {
+        assert_eq!(
+            parse_cli_args(
+                os(&["--config-dir", "cfg", "a.log", "b.log", "--", "-c.log"]),
+                None,
+            )
+            .unwrap(),
+            CliAction::Run {
+                directory: Some(PathBuf::from("cfg")),
+                inputs: vec![
+                    CliInput::File(PathBuf::from("a.log")),
+                    CliInput::File(PathBuf::from("b.log")),
+                    CliInput::File(PathBuf::from("-c.log")),
+                ],
+            }
+        );
+    }
 
+    #[test]
+    fn resolves_piped_stdin_only_when_no_cli_inputs_are_provided() {
+        assert_eq!(resolve_explicit_inputs(vec![], true), vec![CliInput::Stdin]);
+        assert_eq!(resolve_explicit_inputs(vec![], false), Vec::new());
         assert_eq!(
-            resolve_launch_inputs(vec![], true, &startup),
-            vec![CliInput::Stdin]
-        );
-        assert_eq!(
-            resolve_launch_inputs(vec![], false, &startup),
-            vec![CliInput::File(PathBuf::from("startup.log"))]
-        );
-        assert_eq!(
-            resolve_launch_inputs(
-                vec![CliInput::File(PathBuf::from("cli.log"))],
-                true,
-                &startup
-            ),
+            resolve_explicit_inputs(vec![CliInput::File(PathBuf::from("cli.log"))], true),
             vec![CliInput::File(PathBuf::from("cli.log"))]
         );
         assert_eq!(
-            resolve_launch_inputs(
+            resolve_explicit_inputs(
                 vec![CliInput::Stdin, CliInput::File(PathBuf::from("cli.log"))],
                 false,
-                &startup,
             ),
             vec![CliInput::Stdin, CliInput::File(PathBuf::from("cli.log"))]
         );

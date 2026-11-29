@@ -172,7 +172,7 @@ The second example replaces all application bindings. GPUI's standard text-editi
 
 ## Session state
 
-Session state is separate from configuration and has its own `schemas/session.schema.json`. On a normal close or quit, Nox atomically saves open files, active tab, per-tab query/options, selected line, bookmarks, follow state, recent files, the resized filter pane height, and zoom level. Command-line or configured startup files take priority over restoring the previous tabs. Corrupt/unsupported session files are reported and preserved rather than overwritten.
+Session state is separate from configuration and has its own `schemas/session.schema.json`. On a normal close or quit, Nox atomically saves open files, active tab, per-tab query/options, selected line, bookmarks, follow state, recent files, the resized filter pane height, and zoom level. Passing log files on the command line (or launching Nox with files from the OS, e.g. `open -a Nox ...`) opens all of them and immediately discards the previous saved session tabs; the last saved session is restored only when Nox is opened with no log files (and no configured `files.startup` paths). Corrupt/unsupported session files are reported and preserved rather than overwritten.
 
 The default state location is:
 

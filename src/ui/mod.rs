@@ -61,7 +61,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
@@ -195,6 +195,7 @@ fn utf8_range_for_utf16(text: &str, range: std::ops::Range<usize>) -> std::ops::
 const MAX_COPY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_BULK_BOOKMARK_LINES: usize = 100_000;
 const SEARCH_INDICATOR_DELAY: Duration = Duration::from_millis(150);
+const LAUNCH_OPEN_URLS_WINDOW: Duration = Duration::from_secs(1);
 const MAX_CLOSED_TABS: usize = 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -433,6 +434,7 @@ struct ClosedTab {
 enum Message {
     Loaded(usize, Result<Arc<LogFile>, String>),
     Exported(Result<(), String>),
+    OpenExternalPaths(Vec<PathBuf>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -536,6 +538,7 @@ pub struct Workspace {
     _subscriptions: Vec<Subscription>,
     state_path: Option<PathBuf>,
     ephemeral_only: bool,
+    launched_without_explicit_inputs: Option<Instant>,
     recent: Vec<PathBuf>,
     show_files: bool,
     header_click_armed: bool,
@@ -561,13 +564,26 @@ impl Workspace {
         )
     }
 
+    #[cfg(test)]
     fn new_with_inputs(
         config: Config,
         inputs: Vec<InputSource>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (sender, receiver) = mpsc::channel();
+        let explicit_launch = !inputs.is_empty();
+        Self::new_with_channel(config, inputs, explicit_launch, mpsc::channel(), window, cx)
+    }
+
+    fn new_with_channel(
+        config: Config,
+        inputs: Vec<InputSource>,
+        explicit_launch: bool,
+        channel: (Sender<Message>, Receiver<Message>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (sender, receiver) = channel;
         let focus = cx.focus_handle();
         let results_focus = cx.focus_handle();
         let presets_focus = cx.focus_handle();
@@ -770,6 +786,7 @@ impl Workspace {
                 None
             },
             ephemeral_only,
+            launched_without_explicit_inputs: None,
             recent: saved.recent,
             show_files: false,
             header_click_armed: false,
@@ -795,6 +812,12 @@ impl Workspace {
                 .map(|tab| tab.query.clone())
                 .unwrap_or_default();
             this.input.update(cx, |input, cx| input.emplace(&query, cx));
+        }
+        if !explicit_launch {
+            this.launched_without_explicit_inputs = Some(Instant::now());
+        }
+        if !restore && !this.ephemeral_only && !this.tabs.is_empty() {
+            this.save_session(cx);
         }
         this.sync_path_input(cx);
         if let Some(error) = session_error {
@@ -856,6 +879,7 @@ impl Workspace {
     }
 
     fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.launched_without_explicit_inputs = None;
         let path = path.canonicalize().unwrap_or(path);
         if let Some(index) = self
             .tabs
@@ -883,6 +907,7 @@ impl Workspace {
     }
 
     fn open_stdin(&mut self, spool: StdinSpool, cx: &mut Context<Self>) {
+        self.launched_without_explicit_inputs = None;
         let path = spool.path().to_path_buf();
         let stdin_finished = spool.is_finished();
         self.show_files = false;
@@ -898,6 +923,44 @@ impl Workspace {
         self.tabs.push(tab);
         self.switch(self.tabs.len() - 1, cx);
         self.load(self.active);
+        cx.notify();
+    }
+
+    fn open_external_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let replace_launch_session = self
+            .launched_without_explicit_inputs
+            .take()
+            .is_some_and(|launched_at| launched_at.elapsed() < LAUNCH_OPEN_URLS_WINDOW);
+        if replace_launch_session {
+            self.tabs.clear();
+            self.closed_tabs.clear();
+            self.active = 0;
+            self.active_pane = Pane::Main;
+            self.show_goto = false;
+            self.show_files = false;
+            self.header_click_armed = false;
+            self.drag_selecting = None;
+            self.text_drag = None;
+            self.scrollbar_drag = None;
+            self.results_resize_drag = None;
+            self.resize_motion.cancel();
+            self.results_height = self.target_results_height;
+            self.clear_scrollbar_states();
+            self.clear_row_layouts();
+            self.dismiss_presets(cx);
+            self.close_path_completions();
+            self.exit_snippet_mode();
+            self.input.update(cx, |input, cx| input.emplace("", cx));
+        }
+        for path in paths {
+            self.open(path, cx);
+        }
+        self.save_session(cx);
+        self.sync_path_input(cx);
+        cx.activate(true);
         cx.notify();
     }
 
@@ -927,6 +990,7 @@ impl Workspace {
     }
 
     fn activate_tab(&mut self, index: usize, save_current_query: bool, cx: &mut Context<Self>) {
+        self.launched_without_explicit_inputs = None;
         if save_current_query && let Some(tab) = self.tabs.get_mut(self.active) {
             tab.query = self.input.read(cx).as_str().to_string();
         }
@@ -1007,6 +1071,7 @@ impl Workspace {
     }
 
     fn close_tab_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.launched_without_explicit_inputs = None;
         if index >= self.tabs.len() {
             return;
         }
@@ -1050,6 +1115,7 @@ impl Workspace {
     }
 
     fn replace_active_tab(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.launched_without_explicit_inputs = None;
         if self.tabs.is_empty() {
             self.open(path, cx);
             return;
@@ -1395,6 +1461,9 @@ impl Workspace {
                         Ok(()) => StatusMessage::success("Exported"),
                         Err(error) => StatusMessage::error(format!("Export failed: {error}")),
                     });
+                }
+                Message::OpenExternalPaths(paths) => {
+                    self.open_external_paths(paths, cx);
                 }
             }
         }
@@ -2501,6 +2570,7 @@ impl Workspace {
     }
 
     fn command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        self.launched_without_explicit_inputs = None;
         match command {
             Command::ShowFiles => {
                 self.dismiss_presets(cx);
@@ -8074,64 +8144,198 @@ fn parent_label(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_percent_encoded_bytes(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) =
+                (hex_nibble(bytes[index + 1]), hex_nibble(bytes[index + 2]))
+        {
+            out.push((hi << 4) | lo);
+            index += 3;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    out
+}
+
+fn parse_open_url(raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix("file://") {
+        let path_part = if rest.starts_with('/') {
+            rest
+        } else {
+            let slash = rest.find('/')?;
+            let authority = &rest[..slash];
+            if !authority.eq_ignore_ascii_case("localhost") {
+                return None;
+            }
+            &rest[slash..]
+        };
+        let path_part = path_part.split(['?', '#']).next().unwrap_or(path_part);
+        #[cfg(target_os = "windows")]
+        let path_part = {
+            let bytes = path_part.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0] == b'/'
+                && bytes[1].is_ascii_alphabetic()
+                && bytes[2] == b':'
+            {
+                &path_part[1..]
+            } else {
+                path_part
+            }
+        };
+        let decoded = decode_percent_encoded_bytes(path_part);
+        if decoded.is_empty() {
+            return None;
+        }
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStringExt;
+            PathBuf::from(std::ffi::OsString::from_vec(decoded))
+        };
+        #[cfg(not(unix))]
+        let path = PathBuf::from(String::from_utf8_lossy(&decoded).into_owned());
+        return Some(path);
+    }
+    if raw.contains("://") {
+        return None;
+    }
+    Some(PathBuf::from(raw))
+}
+
+fn resolve_startup_inputs(
+    explicit_inputs: Vec<InputSource>,
+    open_url_paths: Vec<PathBuf>,
+    startup_files: &[String],
+) -> (Vec<InputSource>, bool) {
+    if !explicit_inputs.is_empty() || !open_url_paths.is_empty() {
+        let mut combined = explicit_inputs;
+        combined.extend(open_url_paths.into_iter().map(InputSource::File));
+        return (combined, true);
+    }
+    let startup = startup_files
+        .iter()
+        .map(|path| InputSource::File(PathBuf::from(path)))
+        .collect();
+    (startup, false)
+}
+
+enum OpenUrlsState {
+    BeforeWindow(Vec<PathBuf>),
+    Running(Sender<Message>),
+}
+
 pub fn run(config: Config, inputs: Vec<InputSource>) -> anyhow::Result<()> {
     let bindings = keybindings(&config)?;
-    gpui_platform::application()
-        .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(move |cx: &mut App| {
-            // GPUI CE 0.3.0 invokes this callback while holding the macOS
-            // platform mutex. Opening a native window here takes that mutex
-            // again. Schedule startup after the launch callback has returned.
-            cx.spawn(async move |cx| {
-                cx.update(move |cx| {
-                    cx.bind_keys(text_input_default_bindings());
-                    cx.bind_keys(bindings);
-                    cx.on_action(|action: &Execute, cx| {
-                        if action.command == Command::Quit {
-                            cx.quit();
-                        }
-                    });
-                    cx.set_menus([Menu::new("Nox").items([
-                        MenuItem::os_submenu("Services", SystemMenuType::Services),
-                        MenuItem::separator(),
-                        MenuItem::action(
-                            "Quit Nox",
-                            Execute {
-                                command: Command::Quit,
-                            },
-                        ),
-                    ])]);
-                    let bounds = Bounds::centered(
-                        None,
-                        size(px(config.window.width), px(config.window.height)),
-                        cx,
-                    );
-                    let bounds = if config.window.maximized {
-                        WindowBounds::Maximized(bounds)
-                    } else {
-                        WindowBounds::Windowed(bounds)
-                    };
-                    let options = WindowOptions {
-                        window_bounds: Some(bounds),
-                        window_min_size: Some(size(px(640.), px(480.))),
-                        titlebar: Some(TitlebarOptions {
-                            title: Some(config.window.title.clone().into()),
-                            appears_transparent: true,
-                            traffic_light_position: Some(point(px(14.), px(16.))),
-                        }),
-                        ..Default::default()
-                    };
-                    if let Err(error) = cx.open_window(options, |window, cx| {
-                        cx.new(|cx| Workspace::new_with_inputs(config, inputs, window, cx))
-                    }) {
-                        eprintln!("Cannot open window: {error}");
+    let open_urls_state = Arc::new(Mutex::new(OpenUrlsState::BeforeWindow(Vec::new())));
+    let app = gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed);
+    {
+        let open_urls_state = Arc::clone(&open_urls_state);
+        app.on_open_urls(move |urls| {
+            let paths: Vec<PathBuf> = urls.iter().filter_map(|url| parse_open_url(url)).collect();
+            if paths.is_empty() {
+                return;
+            }
+            let mut state = open_urls_state.lock().unwrap();
+            match &mut *state {
+                OpenUrlsState::BeforeWindow(pending) => pending.extend(paths),
+                OpenUrlsState::Running(sender) => {
+                    let _ = sender.send(Message::OpenExternalPaths(paths));
+                }
+            }
+        });
+    }
+    app.run(move |cx: &mut App| {
+        // GPUI CE 0.3.0 invokes this callback while holding the macOS
+        // platform mutex. Opening a native window here takes that mutex
+        // again. Schedule startup after the launch callback has returned.
+        cx.spawn(async move |cx| {
+            cx.update(move |cx| {
+                cx.bind_keys(text_input_default_bindings());
+                cx.bind_keys(bindings);
+                cx.on_action(|action: &Execute, cx| {
+                    if action.command == Command::Quit {
                         cx.quit();
                     }
-                    cx.activate(true);
                 });
-            })
-            .detach();
-        });
+                cx.set_menus([Menu::new("Nox").items([
+                    MenuItem::os_submenu("Services", SystemMenuType::Services),
+                    MenuItem::separator(),
+                    MenuItem::action(
+                        "Quit Nox",
+                        Execute {
+                            command: Command::Quit,
+                        },
+                    ),
+                ])]);
+                let bounds = Bounds::centered(
+                    None,
+                    size(px(config.window.width), px(config.window.height)),
+                    cx,
+                );
+                let bounds = if config.window.maximized {
+                    WindowBounds::Maximized(bounds)
+                } else {
+                    WindowBounds::Windowed(bounds)
+                };
+                let options = WindowOptions {
+                    window_bounds: Some(bounds),
+                    window_min_size: Some(size(px(640.), px(480.))),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(config.window.title.clone().into()),
+                        appears_transparent: true,
+                        traffic_light_position: Some(point(px(14.), px(16.))),
+                    }),
+                    ..Default::default()
+                };
+                let (sender, receiver) = mpsc::channel();
+                let launch_url_paths = {
+                    let mut state = open_urls_state.lock().unwrap();
+                    match std::mem::replace(&mut *state, OpenUrlsState::Running(sender.clone())) {
+                        OpenUrlsState::BeforeWindow(paths) => paths,
+                        OpenUrlsState::Running(_) => Vec::new(),
+                    }
+                };
+                let (startup_inputs, explicit_launch) =
+                    resolve_startup_inputs(inputs, launch_url_paths, &config.files.startup);
+                if let Err(error) = cx.open_window(options, |window, cx| {
+                    cx.new(|cx| {
+                        Workspace::new_with_channel(
+                            config,
+                            startup_inputs,
+                            explicit_launch,
+                            (sender, receiver),
+                            window,
+                            cx,
+                        )
+                    })
+                }) {
+                    eprintln!("Cannot open window: {error}");
+                    cx.quit();
+                }
+                cx.activate(true);
+            });
+        })
+        .detach();
+    });
     Ok(())
 }
 
@@ -18911,6 +19115,302 @@ mod tests {
         cx.run_until_parked();
         view.read_with(cx, |view, _| {
             assert_eq!(view.tabs[0].results.matches, vec![2]);
+        });
+    }
+
+    #[test]
+    fn parse_open_url_decodes_file_urls_and_ignores_non_file_schemes() {
+        assert_eq!(
+            parse_open_url("file:///tmp/app.log"),
+            Some(PathBuf::from("/tmp/app.log"))
+        );
+        assert_eq!(
+            parse_open_url("file://localhost/tmp/my%20logs/a%20%231%3Fv=2.log"),
+            Some(PathBuf::from("/tmp/my logs/a #1?v=2.log"))
+        );
+        assert_eq!(
+            parse_open_url("file:///tmp/caf%C3%A9.log?line=10#top"),
+            Some(PathBuf::from("/tmp/café.log"))
+        );
+        assert_eq!(
+            parse_open_url("/tmp/plain.log"),
+            Some(PathBuf::from("/tmp/plain.log"))
+        );
+        assert_eq!(parse_open_url("https://example.com/app.log"), None);
+        assert_eq!(parse_open_url("file://remote-host/share/app.log"), None);
+        assert_eq!(parse_open_url(""), None);
+    }
+
+    #[test]
+    fn resolve_startup_inputs_prefers_explicit_and_open_urls_over_config_startup() {
+        let startup = vec!["startup.log".to_string()];
+
+        let (cli_only, explicit) = resolve_startup_inputs(
+            vec![InputSource::File(PathBuf::from("a.log"))],
+            Vec::new(),
+            &startup,
+        );
+        assert!(explicit);
+        assert_eq!(cli_only.len(), 1);
+        assert!(matches!(&cli_only[0], InputSource::File(p) if p == Path::new("a.log")));
+
+        let (urls_only, explicit) = resolve_startup_inputs(
+            Vec::new(),
+            vec![PathBuf::from("u1.log"), PathBuf::from("u2.log")],
+            &startup,
+        );
+        assert!(explicit);
+        assert_eq!(urls_only.len(), 2);
+        assert!(matches!(&urls_only[0], InputSource::File(p) if p == Path::new("u1.log")));
+        assert!(matches!(&urls_only[1], InputSource::File(p) if p == Path::new("u2.log")));
+
+        let (combined, explicit) = resolve_startup_inputs(
+            vec![InputSource::File(PathBuf::from("cli.log"))],
+            vec![PathBuf::from("url.log")],
+            &startup,
+        );
+        assert!(explicit);
+        assert_eq!(combined.len(), 2);
+        assert!(matches!(&combined[0], InputSource::File(p) if p == Path::new("cli.log")));
+        assert!(matches!(&combined[1], InputSource::File(p) if p == Path::new("url.log")));
+
+        let (fallback, explicit) = resolve_startup_inputs(Vec::new(), Vec::new(), &startup);
+        assert!(!explicit);
+        assert_eq!(fallback.len(), 1);
+        assert!(matches!(&fallback[0], InputSource::File(p) if p == Path::new("startup.log")));
+
+        let (empty, explicit) = resolve_startup_inputs(Vec::new(), Vec::new(), &[]);
+        assert!(!explicit);
+        assert!(empty.is_empty());
+    }
+
+    #[gpui::test]
+    fn opening_multiple_logs_opens_all_and_immediately_discards_saved_session_while_empty_launch_restores_it(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("session.json");
+        let old1 = dir.path().join("old1.log");
+        let old2 = dir.path().join("old2.log");
+        let new1 = dir.path().join("new1.log");
+        let new2 = dir.path().join("new2.log");
+        let new3 = dir.path().join("new3.log");
+        for (path, content) in [
+            (&old1, "old1 line0\nold1 line1\n"),
+            (&old2, "old2 line0\nold2 line1\n"),
+            (&new1, "new1 line0\n"),
+            (&new2, "new2 line0\n"),
+            (&new3, "new3 line0\n"),
+        ] {
+            std::fs::write(path, content).unwrap();
+        }
+        let old1_canon = old1.canonicalize().unwrap_or_else(|_| old1.clone());
+        let old2_canon = old2.canonicalize().unwrap_or_else(|_| old2.clone());
+        let new1_canon = new1.canonicalize().unwrap_or_else(|_| new1.clone());
+        let new2_canon = new2.canonicalize().unwrap_or_else(|_| new2.clone());
+        let new3_canon = new3.canonicalize().unwrap_or_else(|_| new3.clone());
+
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = true;
+        config.files.restore_session = true;
+        config.files.state_file = Some(state_file.display().to_string());
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let initial_session = Session {
+            version: 1,
+            active: 1,
+            tabs: vec![
+                SavedTab {
+                    path: old1_canon.clone(),
+                    query: "FIRST".into(),
+                    options: config.search.clone(),
+                    bookmarks: BTreeSet::new(),
+                    selected: 0,
+                    follow: false,
+                },
+                SavedTab {
+                    path: old2_canon.clone(),
+                    query: "SECOND".into(),
+                    options: config.search.clone(),
+                    bookmarks: BTreeSet::from([1]),
+                    selected: 1,
+                    follow: false,
+                },
+            ],
+            recent: vec![old2_canon.clone(), old1_canon.clone()],
+            results_height: Some(333.0),
+            zoom_percent: Some(120),
+        };
+        initial_session.save(&state_file).unwrap();
+
+        // 1. Opening with no log files restores the last saved session.
+        let (restored_view, vcx1) =
+            cx.add_window_view(|window, cx| Workspace::new(config.clone(), Vec::new(), window, cx));
+        vcx1.run_until_parked();
+        restored_view.read_with(vcx1, |view, cx| {
+            let paths: Vec<PathBuf> = view.tabs.iter().map(|tab| tab.path.clone()).collect();
+            assert_eq!(paths, vec![old1_canon.clone(), old2_canon.clone()]);
+            assert_eq!(view.active, 1);
+            assert_eq!(view.input.read(cx).as_str(), "SECOND");
+            assert!(view.tabs[1].bookmarks.contains(&1));
+            assert_eq!(view.results_height, 333.0);
+            assert_eq!(view.zoom_percent, 120);
+        });
+
+        // 2. Opening with multiple log files opens all of them and immediately discards the saved session.
+        let (multi_view, vcx2) = cx.add_window_view(|window, cx| {
+            Workspace::new(
+                config.clone(),
+                vec![new1.clone(), new2.clone(), new3.clone()],
+                window,
+                cx,
+            )
+        });
+        vcx2.run_until_parked();
+        multi_view.read_with(vcx2, |view, cx| {
+            let paths: Vec<PathBuf> = view.tabs.iter().map(|tab| tab.path.clone()).collect();
+            assert_eq!(
+                paths,
+                vec![new1_canon.clone(), new2_canon.clone(), new3_canon.clone()]
+            );
+            assert_eq!(view.input.read(cx).as_str(), "");
+        });
+
+        // Even before a clean quit, session.json on disk already reflects the new tabs.
+        let persisted = Session::load(&state_file, &config).unwrap();
+        let persisted_paths: Vec<PathBuf> = persisted.tabs.into_iter().map(|t| t.path).collect();
+        assert_eq!(
+            persisted_paths,
+            vec![new1_canon.clone(), new2_canon.clone(), new3_canon.clone()]
+        );
+
+        // 3. A subsequent empty launch restores the newly opened logs, not the discarded session.
+        let (next_view, vcx3) =
+            cx.add_window_view(|window, cx| Workspace::new(config.clone(), Vec::new(), window, cx));
+        vcx3.run_until_parked();
+        next_view.read_with(vcx3, |view, _| {
+            let paths: Vec<PathBuf> = view.tabs.iter().map(|tab| tab.path.clone()).collect();
+            assert_eq!(paths, vec![new1_canon, new2_canon, new3_canon]);
+        });
+    }
+
+    #[gpui::test]
+    fn launch_open_urls_after_window_creation_replaces_restored_session_and_later_open_urls_append(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("session.json");
+        let old = dir.path().join("old.log");
+        let new1 = dir.path().join("new1.log");
+        let new2 = dir.path().join("new2.log");
+        let extra = dir.path().join("extra.log");
+        for path in [&old, &new1, &new2, &extra] {
+            std::fs::write(path, "line\n").unwrap();
+        }
+        let old_canon = old.canonicalize().unwrap_or_else(|_| old.clone());
+        let new1_canon = new1.canonicalize().unwrap_or_else(|_| new1.clone());
+        let new2_canon = new2.canonicalize().unwrap_or_else(|_| new2.clone());
+        let extra_canon = extra.canonicalize().unwrap_or_else(|_| extra.clone());
+
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = true;
+        config.files.restore_session = true;
+        config.files.state_file = Some(state_file.display().to_string());
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let initial_session = Session {
+            version: 1,
+            active: 0,
+            tabs: vec![SavedTab {
+                path: old_canon.clone(),
+                query: "OLD_QUERY".into(),
+                options: config.search.clone(),
+                bookmarks: BTreeSet::new(),
+                selected: 0,
+                follow: false,
+            }],
+            recent: vec![old_canon.clone()],
+            results_height: None,
+            zoom_percent: None,
+        };
+        initial_session.save(&state_file).unwrap();
+
+        // Simulate macOS delivering openURLs immediately after launch created the restored window.
+        let (sender, receiver) = mpsc::channel();
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            Workspace::new_with_channel(
+                config.clone(),
+                Vec::new(),
+                false,
+                (sender.clone(), receiver),
+                window,
+                cx,
+            )
+        });
+        vcx.run_until_parked();
+        view.read_with(vcx, |view, cx| {
+            assert_eq!(view.tabs.len(), 1);
+            assert_eq!(view.tabs[0].path, old_canon);
+            assert_eq!(view.input.read(cx).as_str(), "OLD_QUERY");
+        });
+
+        sender
+            .send(Message::OpenExternalPaths(vec![new1.clone(), new2.clone()]))
+            .unwrap();
+        view.update(vcx, |view, cx| view.tick(cx));
+        vcx.run_until_parked();
+        view.read_with(vcx, |view, cx| {
+            let paths: Vec<PathBuf> = view.tabs.iter().map(|tab| tab.path.clone()).collect();
+            assert_eq!(paths, vec![new1_canon.clone(), new2_canon.clone()]);
+            assert_eq!(view.input.read(cx).as_str(), "");
+        });
+        let persisted = Session::load(&state_file, &config).unwrap();
+        let persisted_paths: Vec<PathBuf> = persisted.tabs.into_iter().map(|t| t.path).collect();
+        assert_eq!(
+            persisted_paths,
+            vec![new1_canon.clone(), new2_canon.clone()]
+        );
+
+        // A later external open appends to the running window instead of discarding open tabs.
+        sender
+            .send(Message::OpenExternalPaths(vec![extra.clone()]))
+            .unwrap();
+        view.update(vcx, |view, cx| view.tick(cx));
+        vcx.run_until_parked();
+        view.read_with(vcx, |view, _| {
+            let paths: Vec<PathBuf> = view.tabs.iter().map(|tab| tab.path.clone()).collect();
+            assert_eq!(paths, vec![new1_canon, new2_canon, extra_canon.clone()]);
+        });
+
+        // Once the user interacts with a restored session, external opens append rather than replace.
+        initial_session.save(&state_file).unwrap();
+        let (sender2, receiver2) = mpsc::channel();
+        let (interacted_view, vcx2) = cx.add_window_view(|window, cx| {
+            Workspace::new_with_channel(
+                config.clone(),
+                Vec::new(),
+                false,
+                (sender2.clone(), receiver2),
+                window,
+                cx,
+            )
+        });
+        vcx2.run_until_parked();
+        interacted_view.update(vcx2, |view, cx| view.switch(0, cx));
+        sender2
+            .send(Message::OpenExternalPaths(vec![extra]))
+            .unwrap();
+        interacted_view.update(vcx2, |view, cx| view.tick(cx));
+        vcx2.run_until_parked();
+        interacted_view.read_with(vcx2, |view, _| {
+            let paths: Vec<PathBuf> = view.tabs.iter().map(|tab| tab.path.clone()).collect();
+            assert_eq!(paths, vec![old_canon, extra_canon]);
         });
     }
 }
