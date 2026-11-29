@@ -57,6 +57,7 @@
     "Command": {
       "type": "string",
       "enum": [
+        "new_window",
         "open",
         "close_tab",
         "restore_closed_tab",

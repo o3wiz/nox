@@ -2279,3 +2279,72 @@ fn append_preset_to_regex_supports_regex_and_literal_snippet_presets() {
         r"a\.b"
     );
 }
+
+#[test]
+fn new_window_default_binding_and_migration() {
+    use nox::config::{Command, KeyContext};
+
+    let defaults = Config::load(None).unwrap();
+    let has_binding = |cfg: &Config, keys: &str, context: KeyContext, action: Command| {
+        cfg.keyboard
+            .bindings
+            .iter()
+            .any(|b| b.keys == keys && b.context == context && b.action == action)
+    };
+
+    assert!(has_binding(
+        &defaults,
+        "secondary-shift-n",
+        KeyContext::Workspace,
+        Command::NewWindow
+    ));
+
+    // Migrating an older keyboard.json adds secondary-shift-n -> new_window.
+    let upgrade_dir = tempdir().unwrap();
+    fs::write(
+        upgrade_dir.path().join("keyboard.json"),
+        r#"{
+  "$schema": "schemas/keyboard.schema.json",
+  "bindings": [
+    { "keys": "secondary-o", "context": "Workspace", "action": "open" }
+  ]
+}"#,
+    )
+    .unwrap();
+    let report = config::migrate_config(upgrade_dir.path()).unwrap();
+    assert!(report.added_bindings > 0);
+    let upgraded = Config::load(Some(upgrade_dir.path())).unwrap();
+    assert!(has_binding(
+        &upgraded,
+        "secondary-shift-n",
+        KeyContext::Workspace,
+        Command::NewWindow
+    ));
+
+    // Custom rebindings for new_window are preserved without adding secondary-shift-n.
+    let custom_dir = tempdir().unwrap();
+    fs::write(
+        custom_dir.path().join("keyboard.json"),
+        r#"{
+  "$schema": "schemas/keyboard.schema.json",
+  "bindings": [
+    { "keys": "secondary-n", "context": "Workspace", "action": "new_window" }
+  ]
+}"#,
+    )
+    .unwrap();
+    config::migrate_config(custom_dir.path()).unwrap();
+    let custom_migrated = Config::load(Some(custom_dir.path())).unwrap();
+    assert!(has_binding(
+        &custom_migrated,
+        "secondary-n",
+        KeyContext::Workspace,
+        Command::NewWindow
+    ));
+    assert!(!has_binding(
+        &custom_migrated,
+        "secondary-shift-n",
+        KeyContext::Workspace,
+        Command::NewWindow
+    ));
+}

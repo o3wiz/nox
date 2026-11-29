@@ -197,6 +197,9 @@ const MAX_BULK_BOOKMARK_LINES: usize = 100_000;
 const SEARCH_INDICATOR_DELAY: Duration = Duration::from_millis(150);
 const LAUNCH_OPEN_URLS_WINDOW: Duration = Duration::from_secs(1);
 const MAX_CLOSED_TABS: usize = 50;
+const NEW_WINDOW_CASCADE_OFFSET: Pixels = px(28.);
+const MIN_WINDOW_WIDTH: Pixels = px(640.);
+const MIN_WINDOW_HEIGHT: Pixels = px(480.);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pane {
@@ -240,6 +243,15 @@ struct PendingReveal {
 pub enum InputSource {
     File(PathBuf),
     Stdin(StdinSpool),
+}
+
+enum WindowLaunch {
+    Initial(Vec<InputSource>),
+    NewWindow {
+        recent: Option<Vec<PathBuf>>,
+        results_height: Option<f32>,
+        zoom_percent: Option<u16>,
+    },
 }
 
 struct Tab {
@@ -572,12 +584,58 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let explicit_launch = !inputs.is_empty();
-        Self::new_with_channel(config, inputs, explicit_launch, mpsc::channel(), window, cx)
+        Self::new_with_launch_and_channel(
+            config,
+            WindowLaunch::Initial(inputs),
+            explicit_launch,
+            mpsc::channel(),
+            window,
+            cx,
+        )
     }
 
+    #[cfg(test)]
     fn new_with_channel(
         config: Config,
         inputs: Vec<InputSource>,
+        explicit_launch: bool,
+        channel: (Sender<Message>, Receiver<Message>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_launch_and_channel(
+            config,
+            WindowLaunch::Initial(inputs),
+            explicit_launch,
+            channel,
+            window,
+            cx,
+        )
+    }
+
+    fn new_with_launch(
+        config: Config,
+        launch: WindowLaunch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let explicit_launch = match &launch {
+            WindowLaunch::Initial(inputs) => !inputs.is_empty(),
+            WindowLaunch::NewWindow { .. } => true,
+        };
+        Self::new_with_launch_and_channel(
+            config,
+            launch,
+            explicit_launch,
+            mpsc::channel(),
+            window,
+            cx,
+        )
+    }
+
+    fn new_with_launch_and_channel(
+        config: Config,
+        launch: WindowLaunch,
         explicit_launch: bool,
         channel: (Sender<Message>, Receiver<Message>),
         window: &mut Window,
@@ -631,11 +689,29 @@ impl Workspace {
         } else {
             Session::default()
         };
-        let restore = inputs.is_empty() && config.files.restore_session;
-        let ephemeral_only = !inputs.is_empty()
-            && inputs
-                .iter()
-                .all(|input| matches!(input, InputSource::Stdin(_)));
+        let (inputs, restore, ephemeral_only, seed_recent, seed_results_height, seed_zoom_percent) =
+            match launch {
+                WindowLaunch::Initial(inputs) => {
+                    let restore = inputs.is_empty() && config.files.restore_session;
+                    let ephemeral_only = !inputs.is_empty()
+                        && inputs
+                            .iter()
+                            .all(|input| matches!(input, InputSource::Stdin(_)));
+                    (inputs, restore, ephemeral_only, None, None, None)
+                }
+                WindowLaunch::NewWindow {
+                    recent,
+                    results_height,
+                    zoom_percent,
+                } => (
+                    Vec::new(),
+                    false,
+                    true,
+                    recent,
+                    results_height,
+                    zoom_percent,
+                ),
+            };
         let inputs = if restore {
             saved
                 .tabs
@@ -646,13 +722,15 @@ impl Workspace {
             inputs
         };
         let results_height = if config.files.restore_session {
-            saved.results_height.unwrap_or(config.window.results_height)
+            seed_results_height
+                .or(saved.results_height)
+                .unwrap_or(config.window.results_height)
         } else {
             config.window.results_height
         };
         let zoom_percent = if config.files.restore_session {
-            saved
-                .zoom_percent
+            seed_zoom_percent
+                .or(saved.zoom_percent)
                 .map(clamp_zoom_percent)
                 .unwrap_or(DEFAULT_ZOOM_PERCENT)
         } else {
@@ -661,6 +739,7 @@ impl Workspace {
         let input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
         let input_focus = input.read(cx).focus_handle(cx);
         let last_handled_input_version = input.read(cx).version();
+        let recent = seed_recent.unwrap_or(saved.recent);
         let path_input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
         let path_focus = path_input.read(cx).focus_handle(cx);
         let last_handled_path_version = path_input.read(cx).version();
@@ -787,7 +866,7 @@ impl Workspace {
             },
             ephemeral_only,
             launched_without_explicit_inputs: None,
-            recent: saved.recent,
+            recent,
             show_files: false,
             header_click_armed: false,
             #[cfg(test)]
@@ -1540,6 +1619,17 @@ impl Workspace {
         if changed {
             cx.notify();
         }
+    }
+
+    fn open_new_window(&self, window: &Window, cx: &mut Context<Self>) {
+        let config = self.config.clone();
+        let options = workspace_window_options(&config, Some(window), cx);
+        let launch = WindowLaunch::NewWindow {
+            recent: Some(self.recent.clone()),
+            results_height: Some(self.target_results_height),
+            zoom_percent: Some(self.zoom_percent),
+        };
+        spawn_new_workspace_window(config, launch, options, cx);
     }
 
     fn choose_file(&mut self, cx: &mut Context<Self>) {
@@ -2843,6 +2933,10 @@ impl Workspace {
                         }
                     }
                 }
+            }
+            Command::NewWindow => {
+                self.open_new_window(window, cx);
+                return;
             }
             Command::Open => self.choose_file(cx),
             Command::Quit => {
@@ -8243,6 +8337,139 @@ enum OpenUrlsState {
     Running(Sender<Message>),
 }
 
+fn cascaded_window_bounds(
+    parent: Bounds<Pixels>,
+    visible: Option<Bounds<Pixels>>,
+) -> Bounds<Pixels> {
+    let size = visible
+        .map(|visible| parent.size.min(&visible.size))
+        .unwrap_or(parent.size);
+    let mut origin = point(
+        parent.origin.x + NEW_WINDOW_CASCADE_OFFSET,
+        parent.origin.y + NEW_WINDOW_CASCADE_OFFSET,
+    );
+    if let Some(visible) = visible {
+        let max_x = (visible.right() - size.width).max(visible.left());
+        let max_y = (visible.bottom() - size.height).max(visible.top());
+        if origin.x > max_x {
+            origin.x = visible.left();
+        }
+        if origin.y > max_y {
+            origin.y = visible.top();
+        }
+        origin.x = origin.x.clamp(visible.left(), max_x);
+        origin.y = origin.y.clamp(visible.top(), max_y);
+    }
+    Bounds { origin, size }
+}
+
+fn workspace_window_options(config: &Config, parent: Option<&Window>, cx: &App) -> WindowOptions {
+    let default_size = size(px(config.window.width), px(config.window.height));
+    let (display_id, window_bounds) = if let Some(parent) = parent {
+        let display = parent.display(cx);
+        let display_id = display.as_ref().map(|display| display.id());
+        let visible = display.as_ref().map(|display| display.visible_bounds());
+        let bounds = match parent.window_bounds() {
+            WindowBounds::Windowed(parent_bounds)
+                if parent_bounds.size.width > px(0.) && parent_bounds.size.height > px(0.) =>
+            {
+                WindowBounds::Windowed(cascaded_window_bounds(parent_bounds, visible))
+            }
+            WindowBounds::Maximized(restored) => {
+                let target_size = if restored.size.width > px(0.) && restored.size.height > px(0.) {
+                    restored.size
+                } else {
+                    default_size
+                };
+                WindowBounds::Maximized(Bounds::centered(display_id, target_size, cx))
+            }
+            WindowBounds::Fullscreen(restored) => {
+                let target_size = if restored.size.width > px(0.) && restored.size.height > px(0.) {
+                    restored.size
+                } else {
+                    default_size
+                };
+                WindowBounds::Windowed(Bounds::centered(display_id, target_size, cx))
+            }
+            WindowBounds::Windowed(_) => {
+                WindowBounds::Windowed(Bounds::centered(display_id, default_size, cx))
+            }
+        };
+        (display_id, bounds)
+    } else {
+        let centered = Bounds::centered(None, default_size, cx);
+        let bounds = if config.window.maximized {
+            WindowBounds::Maximized(centered)
+        } else {
+            WindowBounds::Windowed(centered)
+        };
+        (None, bounds)
+    };
+    WindowOptions {
+        window_bounds: Some(window_bounds),
+        display_id,
+        window_min_size: Some(size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)),
+        titlebar: Some(TitlebarOptions {
+            title: Some(config.window.title.clone().into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(14.), px(16.))),
+        }),
+        ..Default::default()
+    }
+}
+
+fn open_workspace_window(
+    config: Config,
+    launch: WindowLaunch,
+    options: WindowOptions,
+    cx: &mut App,
+) -> anyhow::Result<WindowHandle<Workspace>> {
+    cx.open_window(options, |window, cx| {
+        cx.new(|cx| Workspace::new_with_launch(config, launch, window, cx))
+    })
+}
+
+fn spawn_new_workspace_window(
+    config: Config,
+    launch: WindowLaunch,
+    options: WindowOptions,
+    cx: &mut App,
+) {
+    // Opening a native window synchronously inside a key/menu callback can
+    // re-enter GPUI window activation/platform locks while the current window
+    // is borrowed. Schedule creation on the next foreground turn.
+    cx.spawn(async move |cx| {
+        cx.update(move |cx| {
+            if let Err(error) = open_workspace_window(config, launch, options, cx) {
+                eprintln!("Cannot open window: {error}");
+            } else {
+                cx.activate(true);
+            }
+        });
+    })
+    .detach();
+}
+
+fn register_global_actions(config: Config, cx: &mut App) {
+    cx.on_action(move |action: &Execute, cx| match action.command {
+        Command::Quit => cx.quit(),
+        Command::NewWindow => {
+            let options = workspace_window_options(&config, None, cx);
+            spawn_new_workspace_window(
+                config.clone(),
+                WindowLaunch::NewWindow {
+                    recent: None,
+                    results_height: None,
+                    zoom_percent: None,
+                },
+                options,
+                cx,
+            );
+        }
+        _ => {}
+    });
+}
+
 pub fn run(config: Config, inputs: Vec<InputSource>) -> anyhow::Result<()> {
     let bindings = keybindings(&config)?;
     let open_urls_state = Arc::new(Mutex::new(OpenUrlsState::BeforeWindow(Vec::new())));
@@ -8271,41 +8498,26 @@ pub fn run(config: Config, inputs: Vec<InputSource>) -> anyhow::Result<()> {
             cx.update(move |cx| {
                 cx.bind_keys(text_input_default_bindings());
                 cx.bind_keys(bindings);
-                cx.on_action(|action: &Execute, cx| {
-                    if action.command == Command::Quit {
-                        cx.quit();
-                    }
-                });
-                cx.set_menus([Menu::new("Nox").items([
-                    MenuItem::os_submenu("Services", SystemMenuType::Services),
-                    MenuItem::separator(),
-                    MenuItem::action(
-                        "Quit Nox",
+                register_global_actions(config.clone(), cx);
+                cx.set_menus([
+                    Menu::new("Nox").items([
+                        MenuItem::os_submenu("Services", SystemMenuType::Services),
+                        MenuItem::separator(),
+                        MenuItem::action(
+                            "Quit Nox",
+                            Execute {
+                                command: Command::Quit,
+                            },
+                        ),
+                    ]),
+                    Menu::new("File").items([MenuItem::action(
+                        "New Window",
                         Execute {
-                            command: Command::Quit,
+                            command: Command::NewWindow,
                         },
-                    ),
-                ])]);
-                let bounds = Bounds::centered(
-                    None,
-                    size(px(config.window.width), px(config.window.height)),
-                    cx,
-                );
-                let bounds = if config.window.maximized {
-                    WindowBounds::Maximized(bounds)
-                } else {
-                    WindowBounds::Windowed(bounds)
-                };
-                let options = WindowOptions {
-                    window_bounds: Some(bounds),
-                    window_min_size: Some(size(px(640.), px(480.))),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some(config.window.title.clone().into()),
-                        appears_transparent: true,
-                        traffic_light_position: Some(point(px(14.), px(16.))),
-                    }),
-                    ..Default::default()
-                };
+                    )]),
+                ]);
+                let options = workspace_window_options(&config, None, cx);
                 let (sender, receiver) = mpsc::channel();
                 let launch_url_paths = {
                     let mut state = open_urls_state.lock().unwrap();
@@ -8318,9 +8530,9 @@ pub fn run(config: Config, inputs: Vec<InputSource>) -> anyhow::Result<()> {
                     resolve_startup_inputs(inputs, launch_url_paths, &config.files.startup);
                 if let Err(error) = cx.open_window(options, |window, cx| {
                     cx.new(|cx| {
-                        Workspace::new_with_channel(
+                        Workspace::new_with_launch_and_channel(
                             config,
-                            startup_inputs,
+                            WindowLaunch::Initial(startup_inputs),
                             explicit_launch,
                             (sender, receiver),
                             window,
@@ -19412,5 +19624,292 @@ mod tests {
             let paths: Vec<PathBuf> = view.tabs.iter().map(|tab| tab.path.clone()).collect();
             assert_eq!(paths, vec![old_canon, extra_canon]);
         });
+    }
+
+    #[test]
+    fn cascaded_window_bounds_offsets_wraps_and_clamps_to_visible_display() {
+        let visible = Bounds {
+            origin: point(px(0.), px(25.)),
+            size: size(px(1920.), px(1055.)),
+        };
+
+        // Normal cascade shifts origin down-right by NEW_WINDOW_CASCADE_OFFSET.
+        let parent = Bounds {
+            origin: point(px(200.), px(100.)),
+            size: size(px(1280.), px(850.)),
+        };
+        assert_eq!(
+            cascaded_window_bounds(parent, Some(visible)),
+            Bounds {
+                origin: point(
+                    px(200.) + NEW_WINDOW_CASCADE_OFFSET,
+                    px(100.) + NEW_WINDOW_CASCADE_OFFSET,
+                ),
+                size: size(px(1280.), px(850.)),
+            }
+        );
+
+        // Near the bottom-right edge wraps cleanly back to the display's top-left origin.
+        let near_edge = Bounds {
+            origin: point(px(630.), px(220.)),
+            size: size(px(1280.), px(850.)),
+        };
+        assert_eq!(
+            cascaded_window_bounds(near_edge, Some(visible)),
+            Bounds {
+                origin: point(px(0.), px(25.)),
+                size: size(px(1280.), px(850.)),
+            }
+        );
+
+        // Works with negative / offset secondary display coordinates.
+        let left_display = Bounds {
+            origin: point(px(-1920.), px(0.)),
+            size: size(px(1920.), px(1080.)),
+        };
+        let on_left = Bounds {
+            origin: point(px(-1700.), px(100.)),
+            size: size(px(1280.), px(850.)),
+        };
+        assert_eq!(
+            cascaded_window_bounds(on_left, Some(left_display)),
+            Bounds {
+                origin: point(
+                    px(-1700.) + NEW_WINDOW_CASCADE_OFFSET,
+                    px(100.) + NEW_WINDOW_CASCADE_OFFSET,
+                ),
+                size: size(px(1280.), px(850.)),
+            }
+        );
+
+        // Oversized parent is clamped to visible display bounds.
+        let oversized = Bounds {
+            origin: point(px(50.), px(50.)),
+            size: size(px(2400.), px(1400.)),
+        };
+        assert_eq!(cascaded_window_bounds(oversized, Some(visible)), visible);
+
+        // Without display metadata, offsets without clamping.
+        assert_eq!(
+            cascaded_window_bounds(parent, None),
+            Bounds {
+                origin: point(
+                    px(200.) + NEW_WINDOW_CASCADE_OFFSET,
+                    px(100.) + NEW_WINDOW_CASCADE_OFFSET,
+                ),
+                size: size(px(1280.), px(850.)),
+            }
+        );
+    }
+
+    #[gpui::test]
+    fn new_window_shortcut_opens_independent_empty_window_across_focus_contexts(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let state_path = directory.path().join("session.json");
+        let file_a = directory.path().join("a.log");
+        let file_b = directory.path().join("b.log");
+        std::fs::write(&file_a, "ERROR alpha\nINFO beta\n").unwrap();
+        std::fs::write(&file_b, "WARN gamma\nINFO delta\n").unwrap();
+        let canonical_a = file_a.canonicalize().unwrap_or_else(|_| file_a.clone());
+        let canonical_b = file_b.canonicalize().unwrap_or_else(|_| file_b.clone());
+
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = true;
+        config.files.restore_session = true;
+        config.files.state_file = Some(state_path.display().to_string());
+
+        // Seed a saved session so we can verify new windows do NOT restore its tabs and
+        // closing/saving an untouched empty new window does NOT clobber session.json.
+        let saved_session = Session {
+            version: 1,
+            active: 0,
+            tabs: vec![SavedTab {
+                path: canonical_a.clone(),
+                query: "ERROR".into(),
+                options: config.search.clone(),
+                bookmarks: BTreeSet::new(),
+                selected: 0,
+                follow: false,
+            }],
+            recent: vec![canonical_a.clone()],
+            results_height: Some(310.0),
+            zoom_percent: Some(120),
+        };
+        saved_session.save(&state_path).unwrap();
+
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+            register_global_actions(config.clone(), cx);
+        });
+
+        let new_window_key = if cfg!(target_os = "macos") {
+            "cmd-shift-n"
+        } else {
+            "ctrl-shift-n"
+        };
+
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            Workspace::new_with_launch(
+                config.clone(),
+                WindowLaunch::Initial(Vec::new()),
+                window,
+                cx,
+            )
+        });
+        vcx.run_until_parked();
+
+        // Initial window restores saved session and exposes the formatted NewWindow shortcut.
+        view.read_with(vcx, |view, _| {
+            assert_eq!(view.tabs.len(), 1);
+            assert_eq!(view.tabs[0].path, canonical_a);
+            assert_eq!(view.zoom_percent, 120);
+            assert_eq!(view.target_results_height, 310.0);
+            #[cfg(target_os = "macos")]
+            assert_eq!(
+                view.theme.shortcut(Command::NewWindow).as_deref(),
+                Some("⌘⇧N")
+            );
+            #[cfg(not(target_os = "macos"))]
+            assert_eq!(
+                view.theme.shortcut(Command::NewWindow).as_deref(),
+                Some("Ctrl+Shift+N")
+            );
+        });
+        assert_eq!(vcx.windows().len(), 1);
+
+        let wait_for_new_window = |vcx: &mut VisualTestContext, before: &[AnyWindowHandle]| {
+            vcx.run_until_parked();
+            let after = vcx.windows();
+            assert_eq!(
+                after.len(),
+                before.len() + 1,
+                "expected exactly one new window to open"
+            );
+            after
+                .into_iter()
+                .find(|handle| !before.contains(handle))
+                .expect("newly opened window handle")
+        };
+
+        // 1. Trigger secondary-shift-n from the main log pane.
+        let before = vcx.windows();
+        vcx.simulate_keystrokes(new_window_key);
+        let second_handle = wait_for_new_window(vcx, &before);
+        let second_window = second_handle
+            .downcast::<Workspace>()
+            .expect("second window is a Workspace");
+
+        // The new window is empty (welcome screen), focused, inherits recent/layout/zoom,
+        // and does not overwrite session.json while still empty.
+        second_window
+            .update(vcx, |second, window, cx| {
+                assert!(second.tabs.is_empty());
+                assert!(second.focus.is_focused(window));
+                assert_eq!(second.recent, vec![canonical_a.clone()]);
+                assert_eq!(second.zoom_percent, 120);
+                assert_eq!(second.target_results_height, 310.0);
+                assert!(second.ephemeral_only);
+                second.save_session(cx);
+            })
+            .unwrap();
+        let session_after_empty_save = Session::load(&state_path, &config).unwrap();
+        assert_eq!(session_after_empty_save.tabs.len(), 1);
+        assert_eq!(session_after_empty_save.tabs[0].path, canonical_a);
+
+        // Opening a file in the second window works independently without affecting window 1,
+        // and enables session saving for the second window.
+        second_window
+            .update(vcx, |second, _window, cx| {
+                second.open(file_b.clone(), cx);
+                assert!(!second.ephemeral_only);
+                second.save_session(cx);
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        view.read_with(vcx, |first, _| {
+            assert_eq!(first.tabs.len(), 1);
+            assert_eq!(first.tabs[0].path, canonical_a);
+        });
+        let session_after_open = Session::load(&state_path, &config).unwrap();
+        assert_eq!(session_after_open.tabs.len(), 1);
+        assert_eq!(session_after_open.tabs[0].path, canonical_b);
+
+        // 2. Trigger secondary-shift-n from Search, FilePath, GoTo, Presets, and Welcome contexts.
+        for focus_cmd in [
+            Command::FocusSearch,
+            Command::FocusFilePath,
+            Command::GoToLine,
+            Command::TogglePresets,
+        ] {
+            view.update_in(vcx, |view, window, cx| {
+                view.command(focus_cmd, window, cx);
+            });
+            vcx.run_until_parked();
+            let before = vcx.windows();
+            vcx.simulate_keystrokes(new_window_key);
+            let opened = wait_for_new_window(vcx, &before)
+                .downcast::<Workspace>()
+                .expect("opened Workspace");
+            opened
+                .update(vcx, |ws, window, _cx| {
+                    assert!(ws.tabs.is_empty());
+                    assert!(ws.focus.is_focused(window));
+                })
+                .unwrap();
+        }
+
+        // Also works from the empty welcome screen after closing all tabs.
+        view.update_in(vcx, |view, window, cx| {
+            view.command(Command::CloseTab, window, cx);
+            assert!(view.tabs.is_empty());
+        });
+        vcx.run_until_parked();
+        let before = vcx.windows();
+        vcx.simulate_keystrokes(new_window_key);
+        let welcome_opened = wait_for_new_window(vcx, &before)
+            .downcast::<Workspace>()
+            .expect("welcome-opened Workspace");
+        welcome_opened
+            .update(vcx, |ws, window, _cx| {
+                assert!(ws.tabs.is_empty());
+                assert!(ws.focus.is_focused(window));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn global_new_window_action_opens_empty_window_without_active_window(cx: &mut TestAppContext) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+            register_global_actions(config.clone(), cx);
+        });
+        assert!(cx.windows().is_empty());
+
+        cx.update(|cx| {
+            cx.dispatch_action(&Execute {
+                command: Command::NewWindow,
+            });
+        });
+        cx.run_until_parked();
+
+        let windows = cx.windows();
+        assert_eq!(windows.len(), 1);
+        let handle = windows[0]
+            .downcast::<Workspace>()
+            .expect("opened Workspace");
+        handle
+            .update(cx, |ws, window, _cx| {
+                assert!(ws.tabs.is_empty());
+                assert!(ws.focus.is_focused(window));
+                assert!(ws.ephemeral_only);
+            })
+            .unwrap();
     }
 }

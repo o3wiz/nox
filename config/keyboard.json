@@ -2,6 +2,11 @@
   "$schema": "../schemas/keyboard.schema.json",
   "bindings": [
     {
+      "keys": "secondary-shift-n",
+      "action": "new_window",
+      "context": "Workspace"
+    },
+    {
       "keys": "secondary-o",
       "action": "open",
       "context": "Workspace"
