@@ -10,7 +10,9 @@ use super::{
 };
 use gpui::{prelude::*, *};
 use gpui_ce_elements::editable_text::{
-    EditableTextState, StringStorage, TextChanged, actions::DEFAULT_INPUT_CONTEXT, text_input,
+    EditableTextState, StringStorage, TextChanged,
+    actions::{self as input_actions, DEFAULT_INPUT_CONTEXT},
+    text_input,
 };
 use nox::{
     config::{
@@ -21,8 +23,10 @@ use nox::{
     snippet::ParsedSnippet,
 };
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     path::PathBuf,
+    rc::Rc,
     time::Duration,
 };
 
@@ -182,11 +186,154 @@ struct FieldSlot {
     _subscriptions: Vec<Subscription>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NewBindingDropdown {
+    Action,
+    Context,
+}
+
+impl NewBindingDropdown {
+    fn trigger_id(self) -> &'static str {
+        match self {
+            Self::Action => "new-kb-action",
+            Self::Context => "new-kb-context",
+        }
+    }
+
+    fn trigger_selector(self) -> &'static str {
+        match self {
+            Self::Action => "settings-new-kb-action",
+            Self::Context => "settings-new-kb-context",
+        }
+    }
+
+    fn menu_id(self) -> &'static str {
+        match self {
+            Self::Action => "new-kb-action-menu",
+            Self::Context => "new-kb-context-menu",
+        }
+    }
+
+    fn menu_selector(self) -> &'static str {
+        match self {
+            Self::Action => "settings-new-kb-action-menu",
+            Self::Context => "settings-new-kb-context-menu",
+        }
+    }
+
+    fn list_id(self) -> &'static str {
+        match self {
+            Self::Action => "new-kb-action-list",
+            Self::Context => "new-kb-context-list",
+        }
+    }
+
+    fn list_selector(self) -> &'static str {
+        match self {
+            Self::Action => "settings-new-kb-action-list",
+            Self::Context => "settings-new-kb-context-list",
+        }
+    }
+
+    fn option_id_prefix(self) -> &'static str {
+        match self {
+            Self::Action => "new-kb-action-opt",
+            Self::Context => "new-kb-context-opt",
+        }
+    }
+
+    fn option_selector_prefix(self) -> &'static str {
+        match self {
+            Self::Action => "settings-new-kb-action-option",
+            Self::Context => "settings-new-kb-context-option",
+        }
+    }
+
+    fn prefix_label(self) -> &'static str {
+        match self {
+            Self::Action => "Action:",
+            Self::Context => "Context:",
+        }
+    }
+
+    fn filter_placeholder(self) -> &'static str {
+        match self {
+            Self::Action => "Filter actions…",
+            Self::Context => "Filter contexts…",
+        }
+    }
+
+    fn empty_label(self) -> &'static str {
+        match self {
+            Self::Action => "No matching actions",
+            Self::Context => "No matching contexts",
+        }
+    }
+
+    fn min_menu_width(self) -> f32 {
+        match self {
+            Self::Action => 260.0,
+            Self::Context => 220.0,
+        }
+    }
+
+    fn total_count(self) -> usize {
+        match self {
+            Self::Action => Command::ALL.len(),
+            Self::Context => KeyContext::ALL.len(),
+        }
+    }
+
+    fn selected_index(self, draft: &NewBindingDraft) -> usize {
+        match self {
+            Self::Action => draft.action_index % Command::ALL.len(),
+            Self::Context => draft.context_index % KeyContext::ALL.len(),
+        }
+    }
+
+    fn trigger_bounds(self, draft: &NewBindingDraft) -> Rc<Cell<Bounds<Pixels>>> {
+        match self {
+            Self::Action => draft.action_trigger_bounds.clone(),
+            Self::Context => draft.context_trigger_bounds.clone(),
+        }
+    }
+
+    fn filtered_indices(self, query: &str) -> Vec<usize> {
+        let q = query.trim().to_ascii_lowercase();
+        match self {
+            Self::Action => Command::ALL
+                .iter()
+                .enumerate()
+                .filter(|(_, cmd)| {
+                    q.is_empty()
+                        || cmd.label().to_ascii_lowercase().contains(&q)
+                        || cmd.as_str().contains(&q)
+                })
+                .map(|(index, _)| index)
+                .collect(),
+            Self::Context => KeyContext::ALL
+                .iter()
+                .enumerate()
+                .filter(|(_, ctx)| q.is_empty() || ctx.as_str().to_ascii_lowercase().contains(&q))
+                .map(|(index, _)| index)
+                .collect(),
+        }
+    }
+}
+
 struct NewBindingDraft {
     action_index: usize,
     context_index: usize,
     keys: Entity<EditableTextState>,
+    open_dropdown: Option<NewBindingDropdown>,
+    dropdown_filter: Entity<EditableTextState>,
+    dropdown_filter_version: u16,
+    dropdown_highlighted: usize,
+    dropdown_scroll: ScrollHandle,
+    action_trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
+    context_trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
     error: Option<String>,
+    _subscriptions: Vec<Subscription>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -382,6 +529,16 @@ impl SettingsModal {
         self.sidebar_collapsed
     }
 
+    #[cfg(test)]
+    pub fn new_binding_selection(&self) -> Option<(Command, KeyContext)> {
+        self.new_binding.as_ref().map(|draft| {
+            (
+                Command::ALL[draft.action_index % Command::ALL.len()],
+                KeyContext::ALL[draft.context_index % KeyContext::ALL.len()],
+            )
+        })
+    }
+
     fn take_pending_persist(&mut self) -> Vec<ConfigSection> {
         self.persist_task = None;
         self.pending_persist.drain().collect()
@@ -401,10 +558,19 @@ impl SettingsModal {
         {
             return Some(self.keyboard_filter.clone());
         }
-        if let Some(draft) = &self.new_binding
-            && draft.keys.read(cx).focus_handle(cx).is_focused(window)
-        {
-            return Some(draft.keys.clone());
+        if let Some(draft) = &self.new_binding {
+            if draft.open_dropdown.is_some()
+                && draft
+                    .dropdown_filter
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            {
+                return Some(draft.dropdown_filter.clone());
+            }
+            if draft.keys.read(cx).focus_handle(cx).is_focused(window) {
+                return Some(draft.keys.clone());
+            }
         }
         self.fields
             .values()
@@ -438,6 +604,14 @@ impl SettingsModal {
         if self.active_color_picker.take().is_some() {
             self.focus_handle.focus(window, cx);
             cx.notify();
+            return;
+        }
+        if self
+            .new_binding
+            .as_ref()
+            .is_some_and(|draft| draft.open_dropdown.is_some())
+        {
+            self.close_new_binding_dropdown(window, cx);
             return;
         }
         if self.new_binding.is_some() {
@@ -1280,14 +1454,163 @@ impl SettingsModal {
             return;
         }
         let keys = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
+        let dropdown_filter = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
+        let dropdown_filter_version = dropdown_filter.read(cx).version();
+        let filter_sub = cx.subscribe_in(
+            &dropdown_filter,
+            window,
+            |this, state, _: &TextChanged, _, cx| {
+                if let Some(draft) = &mut this.new_binding {
+                    let version = state.read(cx).version();
+                    if version == draft.dropdown_filter_version {
+                        return;
+                    }
+                    draft.dropdown_filter_version = version;
+                    draft.dropdown_highlighted = 0;
+                    draft.dropdown_scroll.set_offset(point(px(0.), px(0.)));
+                    cx.notify();
+                }
+            },
+        );
         keys.read(cx).focus_handle(cx).focus(window, cx);
         self.new_binding = Some(NewBindingDraft {
             action_index: 0,
             context_index: 0,
             keys,
+            open_dropdown: None,
+            dropdown_filter,
+            dropdown_filter_version,
+            dropdown_highlighted: 0,
+            dropdown_scroll: ScrollHandle::new(),
+            action_trigger_bounds: Rc::new(Cell::new(Bounds::default())),
+            context_trigger_bounds: Rc::new(Cell::new(Bounds::default())),
             error: None,
+            _subscriptions: vec![filter_sub],
         });
         cx.notify();
+    }
+
+    fn clear_new_binding_dropdown_filter(draft: &mut NewBindingDraft, cx: &mut Context<Self>) {
+        let version = draft.dropdown_filter.update(cx, |state, cx| {
+            if !state.as_str().is_empty() {
+                state.emplace("", cx);
+            }
+            state.version()
+        });
+        draft.dropdown_filter_version = version;
+    }
+
+    fn toggle_new_binding_dropdown(
+        &mut self,
+        kind: NewBindingDropdown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_same = self
+            .new_binding
+            .as_ref()
+            .is_some_and(|draft| draft.open_dropdown == Some(kind));
+        if is_same {
+            self.close_new_binding_dropdown(window, cx);
+            return;
+        }
+        let Some(draft) = &mut self.new_binding else {
+            return;
+        };
+        draft.open_dropdown = Some(kind);
+        Self::clear_new_binding_dropdown_filter(draft, cx);
+        let selected = kind.selected_index(draft);
+        draft.dropdown_highlighted = selected;
+        draft.dropdown_scroll.set_offset(point(px(0.), px(0.)));
+        draft.dropdown_scroll.scroll_to_item(selected);
+        draft
+            .dropdown_filter
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+        cx.notify();
+    }
+
+    fn dismiss_new_binding_dropdown(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = &mut self.new_binding else {
+            return;
+        };
+        if draft.open_dropdown.take().is_some() {
+            Self::clear_new_binding_dropdown_filter(draft, cx);
+            cx.notify();
+        }
+    }
+
+    fn close_new_binding_dropdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = &mut self.new_binding else {
+            return;
+        };
+        if draft.open_dropdown.take().is_some() {
+            Self::clear_new_binding_dropdown_filter(draft, cx);
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn select_new_binding_dropdown_option(
+        &mut self,
+        kind: NewBindingDropdown,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(draft) = &mut self.new_binding else {
+            return;
+        };
+        match kind {
+            NewBindingDropdown::Action => draft.action_index = index % Command::ALL.len(),
+            NewBindingDropdown::Context => draft.context_index = index % KeyContext::ALL.len(),
+        }
+        draft.error = None;
+        draft.open_dropdown = None;
+        Self::clear_new_binding_dropdown_filter(draft, cx);
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn move_new_binding_dropdown_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(draft) = &mut self.new_binding else {
+            return;
+        };
+        let Some(kind) = draft.open_dropdown else {
+            return;
+        };
+        let query = draft.dropdown_filter.read(cx).as_str().to_owned();
+        let matches = kind.filtered_indices(&query);
+        if matches.is_empty() {
+            return;
+        }
+        let current = draft.dropdown_highlighted.min(matches.len() - 1);
+        let next = (current as isize + delta).clamp(0, (matches.len() - 1) as isize) as usize;
+        if next != draft.dropdown_highlighted {
+            draft.dropdown_highlighted = next;
+            draft.dropdown_scroll.scroll_to_item(next);
+            cx.notify();
+        }
+    }
+
+    fn confirm_highlighted_dropdown_option(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = &self.new_binding else {
+            return;
+        };
+        let Some(kind) = draft.open_dropdown else {
+            return;
+        };
+        let query = draft.dropdown_filter.read(cx).as_str().to_owned();
+        let matches = kind.filtered_indices(&query);
+        let Some(&option_index) = matches.get(
+            draft
+                .dropdown_highlighted
+                .min(matches.len().saturating_sub(1)),
+        ) else {
+            return;
+        };
+        self.select_new_binding_dropdown_option(kind, option_index, window, cx);
     }
 
     fn cancel_new_binding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3893,6 +4216,398 @@ impl SettingsModal {
         card
     }
 
+    fn render_new_binding_dropdown(
+        &self,
+        kind: NewBindingDropdown,
+        draft: &NewBindingDraft,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let t = &self.theme;
+        let is_open = draft.open_dropdown == Some(kind);
+        let selected_index = kind.selected_index(draft);
+        let value_label = match kind {
+            NewBindingDropdown::Action => Command::ALL[selected_index].label(),
+            NewBindingDropdown::Context => KeyContext::ALL[selected_index].as_str(),
+        };
+
+        let trigger_bounds = kind.trigger_bounds(draft);
+        let tracked_bounds = trigger_bounds.clone();
+        let bounds_tracker = canvas(
+            move |bounds, _window, _cx| {
+                tracked_bounds.set(bounds);
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0();
+
+        let trigger = div()
+            .id(kind.trigger_id())
+            .debug_selector(move || kind.trigger_selector().into())
+            .relative()
+            .w_full()
+            .h(CONTROL_HEIGHT)
+            .px_2()
+            .rounded_md()
+            .border_1()
+            .border_color(if is_open { t.accent_border } else { t.border })
+            .bg(t.elevated)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_1p5()
+            .cursor_pointer()
+            .hover({
+                let hover = if is_open { t.elevated } else { t.hover };
+                move |s| s.bg(hover)
+            })
+            .child(bounds_tracker)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(t.xs_size)
+                            .text_color(t.muted)
+                            .child(kind.prefix_label()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .when(kind == NewBindingDropdown::Context, |el| {
+                                el.font(t.mono_font_spec())
+                            })
+                            .text_size(t.xs_size)
+                            .text_color(t.foreground)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(value_label),
+                    ),
+            )
+            .child(
+                (if is_open {
+                    Icon::ChevronUp
+                } else {
+                    Icon::ChevronDown
+                })
+                .element(px(12.0), if is_open { t.accent } else { t.muted }),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.toggle_new_binding_dropdown(kind, window, cx);
+            }));
+
+        let mut wrapper = div().relative().flex_1().min_w_0().child(trigger);
+
+        if is_open {
+            let bounds = trigger_bounds.get();
+            let trigger_w = f32::from(bounds.size.width);
+            let viewport = window.viewport_size();
+            let max_avail_w = if trigger_w > 0.0 {
+                (f32::from(viewport.width) - f32::from(bounds.origin.x) - 16.0).max(trigger_w)
+            } else {
+                kind.min_menu_width()
+            };
+            let menu_w = trigger_w
+                .max(kind.min_menu_width())
+                .min(max_avail_w.max(160.0));
+            let trigger_bottom = f32::from(bounds.bottom());
+            let list_max_h = if trigger_bottom > 0.0 {
+                let avail_h = f32::from(viewport.height) - trigger_bottom - 20.0;
+                (avail_h - 44.0).clamp(110.0, 260.0)
+            } else {
+                240.0
+            };
+
+            let filter_query = draft.dropdown_filter.read(cx).as_str().to_owned();
+            let is_filtering = !filter_query.trim().is_empty();
+            let matches = kind.filtered_indices(&filter_query);
+            let highlighted = draft
+                .dropdown_highlighted
+                .min(matches.len().saturating_sub(1));
+            let total = kind.total_count();
+            let count_badge = if is_filtering {
+                format!("{}/{total}", matches.len())
+            } else {
+                format!("{total}")
+            };
+
+            let filter_state = draft.dropdown_filter.clone();
+            let filter_focused = filter_state.read(cx).focus_handle(cx).is_focused(window);
+            let filter_box = div()
+                .h(px(26.0))
+                .px_2()
+                .rounded_md()
+                .bg(t.background)
+                .border_1()
+                .border_color(if filter_focused {
+                    t.accent_border
+                } else {
+                    t.border
+                })
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |_, _, window, cx| {
+                        filter_state.read(cx).focus_handle(cx).focus(window, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    Icon::Search.element(ICON_XS, if filter_focused { t.accent } else { t.muted }),
+                )
+                .child(
+                    div().flex_1().min_w_0().overflow_hidden().child(
+                        text_input("new-kb-dropdown-filter")
+                            .debug_selector(|| "settings-new-kb-dropdown-filter".into())
+                            .key_context(format!("{DEFAULT_INPUT_CONTEXT} Settings").as_str())
+                            .state(draft.dropdown_filter.downgrade())
+                            .placeholder(kind.filter_placeholder())
+                            .caret_color(t.accent)
+                            .placeholder_color(t.muted)
+                            .font(t.ui_font_spec())
+                            .text_size(t.xs_size)
+                            .line_height(relative(1.35))
+                            .min_w_0()
+                            .w_full()
+                            .whitespace_nowrap()
+                            .overflow_x_scroll(),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font(t.mono_font_spec())
+                        .text_size(px(10.0))
+                        .text_color(t.muted)
+                        .child(count_badge),
+                )
+                .when(!filter_query.is_empty(), |el| {
+                    let hover_bg = t.hover;
+                    el.child(
+                        div()
+                            .id("new-kb-dropdown-filter-clear")
+                            .debug_selector(|| "settings-new-kb-dropdown-filter-clear".into())
+                            .size(px(18.0))
+                            .flex_shrink_0()
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .child(Icon::Close.element(px(11.0), t.muted))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(draft) = &mut this.new_binding {
+                                    Self::clear_new_binding_dropdown_filter(draft, cx);
+                                    let selected = kind.selected_index(draft);
+                                    draft.dropdown_highlighted = selected;
+                                    draft.dropdown_scroll.set_offset(point(px(0.), px(0.)));
+                                    draft.dropdown_scroll.scroll_to_item(selected);
+                                    draft
+                                        .dropdown_filter
+                                        .read(cx)
+                                        .focus_handle(cx)
+                                        .focus(window, cx);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                });
+
+            let mut list = div()
+                .id(kind.list_id())
+                .debug_selector(move || kind.list_selector().into())
+                .max_h(px(list_max_h))
+                .overflow_y_scroll()
+                .track_scroll(&draft.dropdown_scroll)
+                .flex()
+                .flex_col()
+                .gap_0p5();
+
+            if matches.is_empty() {
+                list = list.child(
+                    div()
+                        .debug_selector(|| "settings-new-kb-dropdown-empty".into())
+                        .px_2()
+                        .py_3()
+                        .text_size(t.xs_size)
+                        .text_color(t.muted)
+                        .child(kind.empty_label()),
+                );
+            } else {
+                let id_prefix = kind.option_id_prefix();
+                let selector_prefix = kind.option_selector_prefix();
+                for (row_index, option_index) in matches.into_iter().enumerate() {
+                    let is_selected = option_index == selected_index;
+                    let is_highlighted = row_index == highlighted;
+                    let hover_bg = t.hover;
+                    let label_el = match kind {
+                        NewBindingDropdown::Action => {
+                            let cmd = Command::ALL[option_index];
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(t.xs_size)
+                                        .font_weight(if is_selected {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if is_selected {
+                                            t.accent
+                                        } else {
+                                            t.foreground
+                                        })
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(cmd.label()),
+                                )
+                                .child(
+                                    div()
+                                        .font(t.mono_font_spec())
+                                        .text_size(px(10.0))
+                                        .text_color(t.muted)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(cmd.as_str()),
+                                )
+                                .into_any_element()
+                        }
+                        NewBindingDropdown::Context => {
+                            let ctx = KeyContext::ALL[option_index];
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font(t.mono_font_spec())
+                                .text_size(t.xs_size)
+                                .font_weight(if is_selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_selected { t.accent } else { t.foreground })
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(ctx.as_str())
+                                .into_any_element()
+                        }
+                    };
+
+                    list = list.child(
+                        div()
+                            .id((id_prefix, option_index))
+                            .debug_selector(move || format!("{selector_prefix}-{option_index}"))
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(if is_highlighted {
+                                t.accent_border
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .bg(if is_highlighted {
+                                t.selection
+                            } else if is_selected {
+                                t.accent_subtle.opacity(0.5)
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .cursor_pointer()
+                            .hover(move |s| if is_highlighted { s } else { s.bg(hover_bg) })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                                if let Some(draft) = &mut this.new_binding
+                                    && draft.dropdown_highlighted != row_index
+                                {
+                                    draft.dropdown_highlighted = row_index;
+                                    cx.notify();
+                                }
+                            }))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_new_binding_dropdown_option(
+                                    kind,
+                                    option_index,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(label_el)
+                            .when(is_selected, |el| {
+                                el.child(Icon::Check.element(px(12.0), t.accent))
+                            }),
+                    );
+                }
+            }
+
+            let out_trigger_bounds = trigger_bounds;
+            let menu = div()
+                .id(kind.menu_id())
+                .debug_selector(move || kind.menu_selector().into())
+                .occlude()
+                .absolute()
+                .left_0()
+                .top(CONTROL_HEIGHT + px(4.0))
+                .w(px(menu_w))
+                .p_1p5()
+                .rounded_lg()
+                .bg(t.elevated)
+                .border_1()
+                .border_color(t.border)
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    if !out_trigger_bounds.get().contains(&event.position) {
+                        this.dismiss_new_binding_dropdown(cx);
+                    }
+                }))
+                .capture_action(cx.listener(|this, _: &input_actions::NavDown, _, cx| {
+                    cx.stop_propagation();
+                    this.move_new_binding_dropdown_highlight(1, cx);
+                }))
+                .capture_action(cx.listener(|this, _: &input_actions::NavUp, _, cx| {
+                    cx.stop_propagation();
+                    this.move_new_binding_dropdown_highlight(-1, cx);
+                }))
+                .on_action(cx.listener(|this, _: &input_actions::Enter, window, cx| {
+                    this.confirm_highlighted_dropdown_option(window, cx);
+                }))
+                .child(filter_box)
+                .child(list);
+
+            wrapper = wrapper.child(deferred(menu).priority(1));
+        }
+
+        wrapper
+    }
+
     fn render_keyboard_section(&self, window: &Window, cx: &Context<Self>) -> Div {
         let t = &self.theme;
         let query = self
@@ -4003,13 +4718,12 @@ impl SettingsModal {
             );
 
         let new_binding_card = self.new_binding.as_ref().map(|draft| {
-            let action = Command::ALL[draft.action_index % Command::ALL.len()];
-            let context = KeyContext::ALL[draft.context_index % KeyContext::ALL.len()];
             let keys_state = draft.keys.clone();
             let keys_focused = keys_state.read(cx).focus_handle(cx).is_focused(window);
             let error = draft.error.clone();
 
             let left_content = div()
+                .debug_selector(|| "settings-kb-new-left".into())
                 .flex_1()
                 .min_w_0()
                 .flex()
@@ -4018,6 +4732,7 @@ impl SettingsModal {
                 .gap_2()
                 .child(
                     div()
+                        .debug_selector(|| "settings-kb-new-title".into())
                         .text_size(t.xs_size)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.accent)
@@ -4025,108 +4740,75 @@ impl SettingsModal {
                 )
                 .child(
                     div()
+                        .debug_selector(|| "settings-kb-new-controls".into())
+                        .w_full()
                         .flex()
                         .items_center()
-                        .flex_wrap()
-                        .gap_2()
+                        .justify_between()
+                        .gap_3()
+                        .child(self.render_new_binding_dropdown(
+                            NewBindingDropdown::Action,
+                            draft,
+                            window,
+                            cx,
+                        ))
+                        .child(self.render_new_binding_dropdown(
+                            NewBindingDropdown::Context,
+                            draft,
+                            window,
+                            cx,
+                        ))
                         .child(
-                            div()
-                                .id("new-kb-action")
-                                .h(CONTROL_HEIGHT)
-                                .px_2()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(t.border)
-                                .bg(t.elevated)
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .text_size(t.xs_size)
-                                .text_color(t.foreground)
-                                .cursor_pointer()
-                                .hover({
-                                    let hover = t.hover;
-                                    move |s| s.bg(hover)
-                                })
-                                .child(format!("Action: {}", action.label()))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(d) = &mut this.new_binding {
-                                        d.action_index = (d.action_index + 1) % Command::ALL.len();
-                                        d.error = None;
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id("new-kb-context")
-                                .h(CONTROL_HEIGHT)
-                                .px_2()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(t.border)
-                                .bg(t.elevated)
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .text_size(t.xs_size)
-                                .text_color(t.foreground)
-                                .cursor_pointer()
-                                .hover({
-                                    let hover = t.hover;
-                                    move |s| s.bg(hover)
-                                })
-                                .child(format!("Context: {}", context.as_str()))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(d) = &mut this.new_binding {
-                                        d.context_index =
-                                            (d.context_index + 1) % KeyContext::ALL.len();
-                                        d.error = None;
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .child(
-                            div()
-                                .h(CONTROL_HEIGHT)
-                                .w(px(160.0))
-                                .px_2()
-                                .rounded_md()
-                                .bg(t.background)
-                                .border_1()
-                                .border_color(if keys_focused {
-                                    t.accent_border
-                                } else {
-                                    t.border
-                                })
-                                .flex()
-                                .items_center()
-                                .overflow_hidden()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |_, _, window, cx| {
-                                        keys_state.read(cx).focus_handle(cx).focus(window, cx);
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .child(
-                                    text_input("new-kb-keys")
-                                        .debug_selector(|| "settings-new-kb-keys".into())
-                                        .key_context(
-                                            format!("{DEFAULT_INPUT_CONTEXT} Settings").as_str(),
-                                        )
-                                        .state(draft.keys.downgrade())
-                                        .placeholder("e.g. secondary-k")
-                                        .caret_color(t.accent)
-                                        .placeholder_color(t.muted)
-                                        .font(t.mono_font_spec())
-                                        .text_size(t.small_size)
-                                        .line_height(relative(1.35))
-                                        .min_w_0()
-                                        .w_full()
-                                        .whitespace_nowrap()
-                                        .overflow_x_scroll(),
-                                ),
+                            div().flex_1().min_w_0().child(
+                                div()
+                                    .debug_selector(|| "settings-new-kb-keys-box".into())
+                                    .w_full()
+                                    .h(CONTROL_HEIGHT)
+                                    .px_2()
+                                    .rounded_md()
+                                    .bg(t.background)
+                                    .border_1()
+                                    .border_color(if keys_focused {
+                                        t.accent_border
+                                    } else {
+                                        t.border
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.dismiss_new_binding_dropdown(cx);
+                                            keys_state.read(cx).focus_handle(cx).focus(window, cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .on_action(cx.listener(
+                                        |this, _: &input_actions::Enter, window, cx| {
+                                            this.commit_new_binding(window, cx);
+                                        },
+                                    ))
+                                    .child(
+                                        text_input("new-kb-keys")
+                                            .debug_selector(|| "settings-new-kb-keys".into())
+                                            .key_context(
+                                                format!("{DEFAULT_INPUT_CONTEXT} Settings")
+                                                    .as_str(),
+                                            )
+                                            .state(draft.keys.downgrade())
+                                            .placeholder("e.g. secondary-k")
+                                            .caret_color(t.accent)
+                                            .placeholder_color(t.muted)
+                                            .font(t.mono_font_spec())
+                                            .text_size(t.small_size)
+                                            .line_height(relative(1.35))
+                                            .min_w_0()
+                                            .w_full()
+                                            .whitespace_nowrap()
+                                            .overflow_x_scroll(),
+                                    ),
+                            ),
                         ),
                 )
                 .when_some(error, |el, msg| {

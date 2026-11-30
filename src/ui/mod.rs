@@ -21227,4 +21227,291 @@ mod tests {
             );
         }
     }
+
+    #[gpui::test]
+    fn settings_keyboard_new_binding_dropdowns_and_full_width_controls(cx: &mut TestAppContext) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        let log_path = dir.path().join("demo.log");
+        std::fs::write(&log_path, "first line\n").unwrap();
+
+        let ws_handle = cx.add_window(|window, cx| {
+            Workspace::new_with_config_dir(
+                config,
+                Some(cfg_dir.clone()),
+                vec![log_path.clone()],
+                window,
+                cx,
+            )
+        });
+        ws_handle
+            .update(cx, |view, window, cx| {
+                view.command(Command::OpenSettings, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let settings_handle = cx
+            .windows()
+            .into_iter()
+            .find_map(|w| w.downcast::<SettingsModal>())
+            .expect("SettingsModal window");
+
+        {
+            let mut scx = VisualTestContext::from_window(settings_handle.into(), cx);
+            scx.run_until_parked();
+
+            let click_id = |scx: &mut VisualTestContext, id: &'static str| {
+                let bounds = scx
+                    .debug_bounds(id)
+                    .unwrap_or_else(|| panic!("expected element {id}"));
+                scx.simulate_click(bounds.center(), Modifiers::none());
+                scx.run_until_parked();
+            };
+
+            click_id(&mut scx, "settings-nav-keyboard");
+            click_id(&mut scx, "settings-kb-add");
+            assert!(scx.debug_bounds("settings-kb-new-card").is_some());
+            assert!(scx.debug_bounds("settings-new-kb-action-menu").is_none());
+            assert!(scx.debug_bounds("settings-new-kb-context-menu").is_none());
+
+            // Verify all three controls span full width from New Keybinding column up to Cancel,
+            // with uniform space between them (both with expanded and collapsed sidebar).
+            let assert_full_width_controls = |scx: &mut VisualTestContext, label: &str| {
+                let title = scx
+                    .debug_bounds("settings-kb-new-title")
+                    .expect("new keybinding title");
+                let controls = scx
+                    .debug_bounds("settings-kb-new-controls")
+                    .expect("new keybinding controls row");
+                let action = scx
+                    .debug_bounds("settings-new-kb-action")
+                    .expect("new keybinding action trigger");
+                let context = scx
+                    .debug_bounds("settings-new-kb-context")
+                    .expect("new keybinding context trigger");
+                let keys_box = scx
+                    .debug_bounds("settings-new-kb-keys-box")
+                    .expect("new keybinding keys box");
+                let cancel = scx
+                    .debug_bounds("settings-new-kb-cancel")
+                    .expect("new keybinding cancel button");
+
+                assert!(
+                    (f32::from(action.origin.x) - f32::from(title.origin.x)).abs() <= 0.5,
+                    "{label}: Action trigger should align left with New Keybinding ({action:?} vs {title:?})"
+                );
+                assert!(
+                    (f32::from(action.origin.x) - f32::from(controls.origin.x)).abs() <= 0.5
+                        && (f32::from(keys_box.right()) - f32::from(controls.right())).abs() <= 0.5,
+                    "{label}: Controls should span full controls row ({action:?}, {keys_box:?} inside {controls:?})"
+                );
+                // Card gap between left_content and Add/Cancel column is gap_3() = 12px.
+                assert!(
+                    (f32::from(cancel.origin.x - keys_box.right()) - 12.0).abs() <= 1.0,
+                    "{label}: Keys control should extend right up to Cancel column gap ({keys_box:?} vs {cancel:?})"
+                );
+                let gap1 = f32::from(context.origin.x - action.right());
+                let gap2 = f32::from(keys_box.origin.x - context.right());
+                assert!(
+                    (gap1 - 12.0).abs() <= 1.0 && (gap2 - 12.0).abs() <= 1.0,
+                    "{label}: Expected uniform 12px spacing between controls (gap1={gap1}, gap2={gap2})"
+                );
+                assert!(
+                    (f32::from(action.size.width) - f32::from(context.size.width)).abs() <= 1.0
+                        && (f32::from(context.size.width) - f32::from(keys_box.size.width)).abs()
+                            <= 1.0,
+                    "{label}: All three controls should share equal width ({action:?}, {context:?}, {keys_box:?})"
+                );
+                assert!(
+                    (f32::from(action.origin.y) - f32::from(context.origin.y)).abs() <= 0.5
+                        && (f32::from(context.origin.y) - f32::from(keys_box.origin.y)).abs()
+                            <= 0.5,
+                    "{label}: All three controls should sit on the same row"
+                );
+                assert_eq!(action.size.height, components::CONTROL_HEIGHT);
+                assert_eq!(context.size.height, components::CONTROL_HEIGHT);
+                assert_eq!(keys_box.size.height, components::CONTROL_HEIGHT);
+            };
+            assert_full_width_controls(&mut scx, "expanded sidebar");
+
+            click_id(&mut scx, "settings-sidebar-toggle");
+            assert_full_width_controls(&mut scx, "collapsed sidebar");
+            click_id(&mut scx, "settings-sidebar-toggle");
+
+            // Action dropdown opens below its trigger, scrolls independently of the table,
+            // supports filtering + arrow keys + Enter, and Escape closes only the dropdown.
+            let action_trigger = scx
+                .debug_bounds("settings-new-kb-action")
+                .expect("action trigger");
+            let table_row0_before = scx
+                .debug_bounds("settings-kb-row-0")
+                .expect("table row 0 before action dropdown");
+            click_id(&mut scx, "settings-new-kb-action");
+            let action_menu = scx
+                .debug_bounds("settings-new-kb-action-menu")
+                .expect("action dropdown menu should open");
+            assert!(
+                action_menu.origin.y >= action_trigger.bottom(),
+                "action menu ({action_menu:?}) should open below trigger ({action_trigger:?})"
+            );
+            assert!(
+                (f32::from(action_menu.origin.x) - f32::from(action_trigger.origin.x)).abs() <= 1.0,
+                "action menu should left-align with trigger"
+            );
+
+            // Scroll the Action dropdown list and confirm the keyboard table behind it did not scroll.
+            let action_list = scx
+                .debug_bounds("settings-new-kb-action-list")
+                .expect("action dropdown list");
+            let first_opt_before = scx
+                .debug_bounds("settings-new-kb-action-option-0")
+                .expect("action option 0 before scroll");
+            scx.simulate_event(ScrollWheelEvent {
+                position: action_list.center(),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(-300.0))),
+                modifiers: Modifiers::none(),
+                touch_phase: TouchPhase::Moved,
+            });
+            scx.run_until_parked();
+            let first_opt_after = scx
+                .debug_bounds("settings-new-kb-action-option-0")
+                .expect("action option 0 after scroll");
+            let table_row0_after = scx
+                .debug_bounds("settings-kb-row-0")
+                .expect("table row 0 after dropdown scroll");
+            assert!(
+                first_opt_after.origin.y < first_opt_before.origin.y,
+                "action dropdown list should scroll on wheel events"
+            );
+            assert_eq!(
+                table_row0_after.origin.y, table_row0_before.origin.y,
+                "scrolling action dropdown should not scroll keyboard table behind it"
+            );
+
+            // Empty filter shows empty state, Enter is a safe no-op, and clear button restores options.
+            scx.simulate_input("zzzz_no_match");
+            scx.run_until_parked();
+            assert!(scx.debug_bounds("settings-new-kb-dropdown-empty").is_some());
+            scx.simulate_keystrokes("enter");
+            scx.run_until_parked();
+            assert!(scx.debug_bounds("settings-new-kb-action-menu").is_some());
+            click_id(&mut scx, "settings-new-kb-dropdown-filter-clear");
+            assert!(scx.debug_bounds("settings-new-kb-dropdown-empty").is_none());
+
+            // Type "zoom" to filter actions, navigate down/down/up to ZoomOut, press Enter to select.
+            scx.simulate_input("zoom");
+            scx.run_until_parked();
+            scx.simulate_keystrokes("down");
+            scx.simulate_keystrokes("down");
+            scx.simulate_keystrokes("up");
+            scx.run_until_parked();
+            scx.simulate_keystrokes("enter");
+            scx.run_until_parked();
+            assert!(scx.debug_bounds("settings-new-kb-action-menu").is_none());
+            settings_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(
+                        view.new_binding_selection(),
+                        Some((Command::ZoomOut, config::KeyContext::Workspace))
+                    );
+                })
+                .unwrap();
+
+            // Reopen Action dropdown: previously selected ZoomOut is scrolled into view,
+            // and Escape closes only the dropdown while keeping New Keybinding open.
+            assert_eq!(Command::ALL[67], Command::ZoomOut);
+            click_id(&mut scx, "settings-new-kb-action");
+            let reopened_list = scx
+                .debug_bounds("settings-new-kb-action-list")
+                .expect("reopened action dropdown list");
+            let zoom_out_opt = scx
+                .debug_bounds("settings-new-kb-action-option-67")
+                .expect("ZoomOut option in reopened action dropdown");
+            assert!(
+                zoom_out_opt.origin.y >= reopened_list.origin.y - px(1.0)
+                    && zoom_out_opt.bottom() <= reopened_list.bottom() + px(1.0),
+                "reopening Action dropdown should scroll selected ZoomOut ({zoom_out_opt:?}) into view ({reopened_list:?})"
+            );
+            scx.simulate_keystrokes("escape");
+            scx.run_until_parked();
+            assert!(scx.debug_bounds("settings-new-kb-action-menu").is_none());
+            assert!(scx.debug_bounds("settings-kb-new-card").is_some());
+
+            // Clicking the Action trigger while open toggles it closed.
+            click_id(&mut scx, "settings-new-kb-action");
+            assert!(scx.debug_bounds("settings-new-kb-action-menu").is_some());
+            click_id(&mut scx, "settings-new-kb-action");
+            assert!(scx.debug_bounds("settings-new-kb-action-menu").is_none());
+
+            // Filter and pick ToggleBookmark via mouse click.
+            assert_eq!(Command::ALL[23], Command::ToggleBookmark);
+            click_id(&mut scx, "settings-new-kb-action");
+            scx.simulate_input("toggle_bookmark");
+            scx.run_until_parked();
+            click_id(&mut scx, "settings-new-kb-action-option-23");
+            assert!(scx.debug_bounds("settings-new-kb-action-menu").is_none());
+
+            // Open Action dropdown, then click Context trigger directly to switch dropdowns in one click.
+            click_id(&mut scx, "settings-new-kb-action");
+            assert!(scx.debug_bounds("settings-new-kb-action-menu").is_some());
+            let context_trigger = scx
+                .debug_bounds("settings-new-kb-context")
+                .expect("context trigger");
+            click_id(&mut scx, "settings-new-kb-context");
+            assert!(scx.debug_bounds("settings-new-kb-action-menu").is_none());
+            let context_menu = scx
+                .debug_bounds("settings-new-kb-context-menu")
+                .expect("context dropdown menu should open");
+            assert!(
+                context_menu.origin.y >= context_trigger.bottom(),
+                "context menu ({context_menu:?}) should open below trigger ({context_trigger:?})"
+            );
+
+            // Pick config::KeyContext::FilterLog via mouse click in Context dropdown.
+            assert_eq!(config::KeyContext::ALL[3], config::KeyContext::FilterLog);
+            click_id(&mut scx, "settings-new-kb-context-option-3");
+            assert!(scx.debug_bounds("settings-new-kb-context-menu").is_none());
+
+            // Reopen Context dropdown, click Keys box to dismiss dropdown and focus keys in one click,
+            // type shortcut, and commit via Enter.
+            click_id(&mut scx, "settings-new-kb-context");
+            assert!(scx.debug_bounds("settings-new-kb-context-menu").is_some());
+            click_id(&mut scx, "settings-new-kb-keys-box");
+            assert!(scx.debug_bounds("settings-new-kb-context-menu").is_none());
+
+            let before_len = ws_handle
+                .read_with(&scx, |view, _| view.config.keyboard.bindings.len())
+                .unwrap();
+            scx.simulate_input("secondary-shift-b");
+            scx.run_until_parked();
+            scx.simulate_keystrokes("enter");
+            scx.run_until_parked();
+            assert!(scx.debug_bounds("settings-kb-new-card").is_none());
+
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(view.config.keyboard.bindings.len(), before_len + 1);
+                    let added = view.config.keyboard.bindings.last().unwrap();
+                    assert_eq!(added.action, Command::ToggleBookmark);
+                    assert_eq!(added.context, config::KeyContext::FilterLog);
+                    assert_eq!(added.keys, "secondary-shift-b");
+                })
+                .unwrap();
+
+            let reloaded = Config::load(Some(&cfg_dir)).unwrap();
+            let persisted = reloaded.keyboard.bindings.last().unwrap();
+            assert_eq!(persisted.action, Command::ToggleBookmark);
+            assert_eq!(persisted.context, config::KeyContext::FilterLog);
+            assert_eq!(persisted.keys, "secondary-shift-b");
+        }
+    }
 }
