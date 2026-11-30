@@ -39,6 +39,7 @@
       "type": "string",
       "enum": [
         "Workspace",
+        "Settings",
         "Log",
         "FilterLog",
         "Selection",
@@ -58,6 +59,8 @@
       "type": "string",
       "enum": [
         "new_window",
+        "open_settings",
+        "close_settings",
         "open",
         "close_tab",
         "restore_closed_tab",

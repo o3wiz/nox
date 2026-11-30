@@ -59,7 +59,7 @@ fn default_filter_resize_sensitivity() -> f32 {
     DEFAULT_FILTER_RESIZE_SENSITIVITY
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WindowConfig {
     pub title: String,
@@ -75,7 +75,7 @@ pub struct WindowConfig {
     pub filter_resize_sensitivity: f32,
     pub show_status_bar: bool,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AppearanceConfig {
     pub ui_font_family: String,
@@ -107,7 +107,7 @@ pub struct AppearanceConfig {
     #[schemars(with = "HexColor")]
     pub match_background: String,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ViewerConfig {
     pub line_numbers: bool,
@@ -212,7 +212,7 @@ fn preset_schema_transform(schema: &mut Schema) {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = preset_schema_transform)]
 pub struct Preset {
@@ -331,7 +331,7 @@ impl Preset {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchConfig {
     pub mode: SearchMode,
@@ -346,7 +346,7 @@ pub struct SearchConfig {
     pub max_results: usize,
     pub presets: Vec<Preset>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HighlightRule {
     pub name: String,
@@ -355,13 +355,13 @@ pub struct HighlightRule {
     pub color: String,
     pub case_sensitive: bool,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HighlightConfig {
     pub enabled: bool,
     pub rules: Vec<HighlightRule>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FilesConfig {
     pub startup: Vec<String>,
@@ -376,6 +376,8 @@ pub struct FilesConfig {
 #[serde(rename_all = "snake_case")]
 pub enum Command {
     NewWindow,
+    OpenSettings,
+    CloseSettings,
     Open,
     CloseTab,
     RestoreClosedTab,
@@ -449,9 +451,249 @@ pub enum Command {
     DeleteToLineStart,
     DeleteToLineEnd,
 }
+impl Command {
+    pub const ALL: &'static [Command] = &[
+        Self::NewWindow,
+        Self::OpenSettings,
+        Self::CloseSettings,
+        Self::Open,
+        Self::CloseTab,
+        Self::RestoreClosedTab,
+        Self::NextTab,
+        Self::PreviousTab,
+        Self::MoveTabNext,
+        Self::MoveTabPrevious,
+        Self::Search,
+        Self::ToggleRegex,
+        Self::ToggleCaseSensitive,
+        Self::ToggleWholeWord,
+        Self::ToggleInvert,
+        Self::ToggleHighlightMatches,
+        Self::FocusSearch,
+        Self::FocusFilePath,
+        Self::FocusLog,
+        Self::ReplaceLogPath,
+        Self::OpenPathInNewTab,
+        Self::CompleteFilePath,
+        Self::ToggleFollow,
+        Self::ToggleBookmark,
+        Self::NextMatch,
+        Self::PreviousMatch,
+        Self::CopyLine,
+        Self::CopySelectedText,
+        Self::CopyMatchResults,
+        Self::SearchSelectedText,
+        Self::AppendSelectedTextToSearch,
+        Self::Reload,
+        Self::GoToLine,
+        Self::ExportResults,
+        Self::Quit,
+        Self::NextLine,
+        Self::PreviousLine,
+        Self::FirstLine,
+        Self::LastLine,
+        Self::PageUp,
+        Self::PageDown,
+        Self::ScrollLeft,
+        Self::ScrollRight,
+        Self::ResetHorizontalScroll,
+        Self::NextBookmark,
+        Self::PreviousBookmark,
+        Self::ShowFiles,
+        Self::SwitchPane,
+        Self::SelectNextLine,
+        Self::SelectPreviousLine,
+        Self::SelectFirstLine,
+        Self::SelectLastLine,
+        Self::SelectPageUp,
+        Self::SelectPageDown,
+        Self::SelectAll,
+        Self::ClearSelection,
+        Self::ClearTextSelection,
+        Self::SwapSelectionAnchor,
+        Self::TogglePresets,
+        Self::ApplyPreset,
+        Self::AppendPreset,
+        Self::NextSnippetPlaceholder,
+        Self::PreviousSnippetPlaceholder,
+        Self::ExitSnippet,
+        Self::IncreaseFilterHeight,
+        Self::DecreaseFilterHeight,
+        Self::ZoomIn,
+        Self::ZoomOut,
+        Self::ZoomReset,
+        Self::MoveToLineStart,
+        Self::MoveToLineEnd,
+        Self::SelectToLineStart,
+        Self::SelectToLineEnd,
+        Self::DeleteToLineStart,
+        Self::DeleteToLineEnd,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NewWindow => "new_window",
+            Self::OpenSettings => "open_settings",
+            Self::CloseSettings => "close_settings",
+            Self::Open => "open",
+            Self::CloseTab => "close_tab",
+            Self::RestoreClosedTab => "restore_closed_tab",
+            Self::NextTab => "next_tab",
+            Self::PreviousTab => "previous_tab",
+            Self::MoveTabNext => "move_tab_next",
+            Self::MoveTabPrevious => "move_tab_previous",
+            Self::Search => "search",
+            Self::ToggleRegex => "toggle_regex",
+            Self::ToggleCaseSensitive => "toggle_case_sensitive",
+            Self::ToggleWholeWord => "toggle_whole_word",
+            Self::ToggleInvert => "toggle_invert",
+            Self::ToggleHighlightMatches => "toggle_highlight_matches",
+            Self::FocusSearch => "focus_search",
+            Self::FocusFilePath => "focus_file_path",
+            Self::FocusLog => "focus_log",
+            Self::ReplaceLogPath => "replace_log_path",
+            Self::OpenPathInNewTab => "open_path_in_new_tab",
+            Self::CompleteFilePath => "complete_file_path",
+            Self::ToggleFollow => "toggle_follow",
+            Self::ToggleBookmark => "toggle_bookmark",
+            Self::NextMatch => "next_match",
+            Self::PreviousMatch => "previous_match",
+            Self::CopyLine => "copy_line",
+            Self::CopySelectedText => "copy_selected_text",
+            Self::CopyMatchResults => "copy_match_results",
+            Self::SearchSelectedText => "search_selected_text",
+            Self::AppendSelectedTextToSearch => "append_selected_text_to_search",
+            Self::Reload => "reload",
+            Self::GoToLine => "go_to_line",
+            Self::ExportResults => "export_results",
+            Self::Quit => "quit",
+            Self::NextLine => "next_line",
+            Self::PreviousLine => "previous_line",
+            Self::FirstLine => "first_line",
+            Self::LastLine => "last_line",
+            Self::PageUp => "page_up",
+            Self::PageDown => "page_down",
+            Self::ScrollLeft => "scroll_left",
+            Self::ScrollRight => "scroll_right",
+            Self::ResetHorizontalScroll => "reset_horizontal_scroll",
+            Self::NextBookmark => "next_bookmark",
+            Self::PreviousBookmark => "previous_bookmark",
+            Self::ShowFiles => "show_files",
+            Self::SwitchPane => "switch_pane",
+            Self::SelectNextLine => "select_next_line",
+            Self::SelectPreviousLine => "select_previous_line",
+            Self::SelectFirstLine => "select_first_line",
+            Self::SelectLastLine => "select_last_line",
+            Self::SelectPageUp => "select_page_up",
+            Self::SelectPageDown => "select_page_down",
+            Self::SelectAll => "select_all",
+            Self::ClearSelection => "clear_selection",
+            Self::ClearTextSelection => "clear_text_selection",
+            Self::SwapSelectionAnchor => "swap_selection_anchor",
+            Self::TogglePresets => "toggle_presets",
+            Self::ApplyPreset => "apply_preset",
+            Self::AppendPreset => "append_preset",
+            Self::NextSnippetPlaceholder => "next_snippet_placeholder",
+            Self::PreviousSnippetPlaceholder => "previous_snippet_placeholder",
+            Self::ExitSnippet => "exit_snippet",
+            Self::IncreaseFilterHeight => "increase_filter_height",
+            Self::DecreaseFilterHeight => "decrease_filter_height",
+            Self::ZoomIn => "zoom_in",
+            Self::ZoomOut => "zoom_out",
+            Self::ZoomReset => "zoom_reset",
+            Self::MoveToLineStart => "move_to_line_start",
+            Self::MoveToLineEnd => "move_to_line_end",
+            Self::SelectToLineStart => "select_to_line_start",
+            Self::SelectToLineEnd => "select_to_line_end",
+            Self::DeleteToLineStart => "delete_to_line_start",
+            Self::DeleteToLineEnd => "delete_to_line_end",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NewWindow => "New window",
+            Self::OpenSettings => "Open settings",
+            Self::CloseSettings => "Close settings",
+            Self::Open => "Open files",
+            Self::CloseTab => "Close tab",
+            Self::RestoreClosedTab => "Restore closed tab",
+            Self::NextTab => "Next tab",
+            Self::PreviousTab => "Previous tab",
+            Self::MoveTabNext => "Move tab next",
+            Self::MoveTabPrevious => "Move tab previous",
+            Self::Search => "Run search",
+            Self::ToggleRegex => "Toggle regex",
+            Self::ToggleCaseSensitive => "Toggle match case",
+            Self::ToggleWholeWord => "Toggle whole word",
+            Self::ToggleInvert => "Toggle exclude matches",
+            Self::ToggleHighlightMatches => "Toggle match highlighting",
+            Self::FocusSearch => "Focus search",
+            Self::FocusFilePath => "Focus file path",
+            Self::FocusLog => "Focus log",
+            Self::ReplaceLogPath => "Replace active log path",
+            Self::OpenPathInNewTab => "Open path in new tab",
+            Self::CompleteFilePath => "Complete file path",
+            Self::ToggleFollow => "Toggle follow",
+            Self::ToggleBookmark => "Toggle bookmark",
+            Self::NextMatch => "Next match",
+            Self::PreviousMatch => "Previous match",
+            Self::CopyLine => "Copy line",
+            Self::CopySelectedText => "Copy selected text",
+            Self::CopyMatchResults => "Copy match results",
+            Self::SearchSelectedText => "Search selected text",
+            Self::AppendSelectedTextToSearch => "Append selected text to search",
+            Self::Reload => "Reload file",
+            Self::GoToLine => "Go to line",
+            Self::ExportResults => "Export results",
+            Self::Quit => "Quit",
+            Self::NextLine => "Next line",
+            Self::PreviousLine => "Previous line",
+            Self::FirstLine => "First line",
+            Self::LastLine => "Last line",
+            Self::PageUp => "Page up",
+            Self::PageDown => "Page down",
+            Self::ScrollLeft => "Scroll left",
+            Self::ScrollRight => "Scroll right",
+            Self::ResetHorizontalScroll => "Reset horizontal scroll",
+            Self::NextBookmark => "Next bookmark",
+            Self::PreviousBookmark => "Previous bookmark",
+            Self::ShowFiles => "Recent & favorites",
+            Self::SwitchPane => "Switch pane",
+            Self::SelectNextLine => "Select next line",
+            Self::SelectPreviousLine => "Select previous line",
+            Self::SelectFirstLine => "Select first line",
+            Self::SelectLastLine => "Select last line",
+            Self::SelectPageUp => "Select page up",
+            Self::SelectPageDown => "Select page down",
+            Self::SelectAll => "Select all",
+            Self::ClearSelection => "Clear selection",
+            Self::ClearTextSelection => "Clear text selection",
+            Self::SwapSelectionAnchor => "Swap selection anchor",
+            Self::TogglePresets => "Toggle presets",
+            Self::ApplyPreset => "Apply preset",
+            Self::AppendPreset => "Append preset",
+            Self::NextSnippetPlaceholder => "Next snippet placeholder",
+            Self::PreviousSnippetPlaceholder => "Previous snippet placeholder",
+            Self::ExitSnippet => "Exit snippet",
+            Self::IncreaseFilterHeight => "Increase filter height",
+            Self::DecreaseFilterHeight => "Decrease filter height",
+            Self::ZoomIn => "Zoom in",
+            Self::ZoomOut => "Zoom out",
+            Self::ZoomReset => "Reset zoom",
+            Self::MoveToLineStart => "Move to line start",
+            Self::MoveToLineEnd => "Move to line end",
+            Self::SelectToLineStart => "Select to line start",
+            Self::SelectToLineEnd => "Select to line end",
+            Self::DeleteToLineStart => "Delete to line start",
+            Self::DeleteToLineEnd => "Delete to line end",
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
 pub enum KeyContext {
     Workspace,
+    Settings,
     Log,
     FilterLog,
     Selection,
@@ -469,9 +711,28 @@ pub enum KeyContext {
     PresetsRegexMode,
 }
 impl KeyContext {
+    pub const ALL: &'static [KeyContext] = &[
+        Self::Workspace,
+        Self::Settings,
+        Self::Log,
+        Self::FilterLog,
+        Self::Selection,
+        Self::TextSelected,
+        Self::TextSelectedRegexMode,
+        Self::RegexMode,
+        Self::TextInput,
+        Self::Search,
+        Self::Snippet,
+        Self::FilePath,
+        Self::GoTo,
+        Self::Presets,
+        Self::PresetsRegexMode,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Workspace => "Workspace",
+            Self::Settings => "Settings",
             Self::Log => "Log",
             Self::FilterLog => "FilterLog",
             Self::Selection => "Selection",
@@ -502,26 +763,83 @@ impl KeyContext {
             Self::Workspace => 0,
             Self::RegexMode => 1,
             Self::Log | Self::TextInput => 0,
-            Self::FilterLog => 1,
+            Self::FilterLog | Self::Settings => 1,
             Self::Search | Self::FilePath | Self::GoTo | Self::Presets => 1,
             Self::Selection | Self::TextSelected => 1,
             Self::TextSelectedRegexMode | Self::PresetsRegexMode | Self::Snippet => 2,
         }
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
     pub keys: String,
     pub context: KeyContext,
     pub action: Command,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct KeyboardConfig {
     pub bindings: Vec<Binding>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConfigSection {
+    Highlighting,
+    Appearance,
+    Viewer,
+    Search,
+    Window,
+    Files,
+    Keyboard,
+}
+impl ConfigSection {
+    pub const ALL: &'static [ConfigSection] = &[
+        Self::Highlighting,
+        Self::Appearance,
+        Self::Viewer,
+        Self::Search,
+        Self::Window,
+        Self::Files,
+        Self::Keyboard,
+    ];
+
+    pub fn key_name(self) -> &'static str {
+        match self {
+            Self::Highlighting => "highlighting",
+            Self::Appearance => "appearance",
+            Self::Viewer => "viewer",
+            Self::Search => "search",
+            Self::Window => "window",
+            Self::Files => "files",
+            Self::Keyboard => "keyboard",
+        }
+    }
+
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Self::Highlighting => "highlighting.json",
+            Self::Appearance => "appearance.json",
+            Self::Viewer => "viewer.json",
+            Self::Search => "search.json",
+            Self::Window => "window.json",
+            Self::Files => "files.json",
+            Self::Keyboard => "keyboard.json",
+        }
+    }
+
+    pub fn schema_path(self) -> &'static str {
+        match self {
+            Self::Highlighting => "schemas/highlighting.schema.json",
+            Self::Appearance => "schemas/appearance.schema.json",
+            Self::Viewer => "schemas/viewer.schema.json",
+            Self::Search => "schemas/search.schema.json",
+            Self::Window => "schemas/window.schema.json",
+            Self::Files => "schemas/files.schema.json",
+            Self::Keyboard => "schemas/keyboard.schema.json",
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub window: WindowConfig,
     pub appearance: AppearanceConfig,
@@ -754,6 +1072,84 @@ impl Config {
             .filter_map(Preset::select_text_warning)
             .collect()
     }
+
+    /// Returns the built-in embedded default configuration.
+    pub fn defaults() -> Self {
+        Self::load(None).expect("embedded default configuration is valid")
+    }
+
+    /// Resets a single configuration section back to its built-in defaults.
+    pub fn reset_section(&mut self, section: ConfigSection) {
+        let defaults = Self::defaults();
+        match section {
+            ConfigSection::Highlighting => self.highlighting = defaults.highlighting,
+            ConfigSection::Appearance => self.appearance = defaults.appearance,
+            ConfigSection::Viewer => self.viewer = defaults.viewer,
+            ConfigSection::Search => self.search = defaults.search,
+            ConfigSection::Window => self.window = defaults.window,
+            ConfigSection::Files => self.files = defaults.files,
+            ConfigSection::Keyboard => self.keyboard = defaults.keyboard,
+        }
+    }
+
+    /// Validates the configuration and atomically writes one section JSON file into `directory`,
+    /// creating `directory` and its `schemas/` bundle if not yet present.
+    pub fn save_section(&self, section: ConfigSection, directory: &Path) -> Result<PathBuf> {
+        self.validate()?;
+        fs::create_dir_all(directory)?;
+        let schemas_dir = directory.join("schemas");
+        let section_schema_file = directory.join(section.schema_path());
+        if !schemas_dir.is_dir() || !section_schema_file.is_file() {
+            SchemaBundle::generate()?.write_to(&schemas_dir)?;
+        }
+
+        let section_value = match section {
+            ConfigSection::Highlighting => serde_json::to_value(&self.highlighting)?,
+            ConfigSection::Appearance => serde_json::to_value(&self.appearance)?,
+            ConfigSection::Viewer => serde_json::to_value(&self.viewer)?,
+            ConfigSection::Search => serde_json::to_value(&self.search)?,
+            ConfigSection::Window => serde_json::to_value(&self.window)?,
+            ConfigSection::Files => serde_json::to_value(&self.files)?,
+            ConfigSection::Keyboard => serde_json::to_value(&self.keyboard)?,
+        };
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "$schema".to_string(),
+            Value::String(section.schema_path().to_string()),
+        );
+        if let Value::Object(fields) = section_value {
+            for (key, value) in fields {
+                obj.insert(key, value);
+            }
+        }
+        let path = directory.join(section.file_name());
+        let serialized = format!("{}\n", serde_json::to_string_pretty(&Value::Object(obj))?);
+        write_file_atomic(&path, serialized.as_bytes())?;
+        Ok(path)
+    }
+}
+
+/// Resolves `(load_dir, save_dir)` for normal GUI runs.
+///
+/// An explicit `--config-dir` or `$NOX_CONFIG_DIR` is used for both loading and saving.
+/// Otherwise, if the platform default directory exists on disk, it is used for both; if it does
+/// not exist yet, `load_dir` is `None` (embedded defaults) and `save_dir` points to the platform
+/// default directory so edits made in Settings persist automatically.
+pub fn resolve_run_config_dirs(
+    explicit_or_env: Option<PathBuf>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    resolve_run_config_dirs_with_default(explicit_or_env, default_config_dir())
+}
+
+pub fn resolve_run_config_dirs_with_default(
+    explicit_or_env: Option<PathBuf>,
+    default_dir: Option<PathBuf>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    if let Some(dir) = explicit_or_env {
+        return (Some(dir.clone()), Some(dir));
+    }
+    let load_dir = default_dir.as_ref().filter(|dir| dir.is_dir()).cloned();
+    (load_dir, default_dir)
 }
 /// Returns the default configuration directory: `$NOX_CONFIG_DIR` if set and non-empty,
 /// otherwise `~/.config/nox` on macOS/Linux (respecting `$XDG_CONFIG_HOME` on Linux) or

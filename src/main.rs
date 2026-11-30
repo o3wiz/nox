@@ -227,7 +227,8 @@ fn start() -> Result<()> {
             Ok(())
         }
         CliAction::Run { directory, inputs } => {
-            let config = Config::load(directory.as_deref())?;
+            let (load_dir, save_dir) = config::resolve_run_config_dirs(directory);
+            let config = Config::load(load_dir.as_deref())?;
             ui::keybindings(&config).context("Invalid keyboard.json")?;
             for warning in config.warnings() {
                 eprintln!("nox: warning: {warning}");
@@ -243,7 +244,7 @@ fn start() -> Result<()> {
                     )),
                 }
             }
-            ui::run(config, sources)
+            ui::run(config, save_dir, sources)
         }
     }
 }

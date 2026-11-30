@@ -62,6 +62,8 @@ Default shortcuts (`secondary` is Command on macOS and Control elsewhere):
 | Context | Keys | Action |
 | --- | --- | --- |
 | Workspace | secondary-shift-n | New window |
+| Workspace | secondary-, | Open or focus settings window (closes when pressed inside Settings) |
+| Settings | escape | Close active color picker / new-binding form or settings window |
 | Workspace | secondary-o / secondary-w | Open / close tab |
 | Workspace | secondary-shift-t | Restore last closed tab |
 | Workspace | secondary-shift-o | Focus editable file path bar |
@@ -129,7 +131,7 @@ cargo run -- --check-config --config-dir ./my-config
 cargo run -- --write-schemas schemas
 ```
 
-`--config-dir` takes precedence over `NOX_CONFIG_DIR`. Without either, Nox uses embedded defaults. To edit and run the repository defaults directly, use `--config-dir config`. Restart Nox after editing configuration.
+`--config-dir` takes precedence over `NOX_CONFIG_DIR`. Without either, Nox loads `~/.config/nox` (or `%APPDATA%/nox` on Windows) if present and falls back to embedded defaults. Open the standalone movable **Settings** window from the gear icon in the top-right header, **Nox → Settings…**, or **⌘,** / **Ctrl+,** to edit any of the 7 configuration sections (with a collapsible icon-rail sidebar, a fixed-height scrollable Highlighting rules table with solid color swatches and inline color palettes, live application across open windows, and atomic persistence to the active config directory). To edit and run the repository defaults directly, use `--config-dir config`.
 
 Files and individual fields may be omitted. Objects overlay defaults; arrays replace the entire default array. Unknown fields, invalid types, out-of-range values, invalid colors/regexes, duplicate bindings in one context, and invalid key sequences produce an error. Explicitly selecting a nonexistent directory also produces an error. `--init-config` refuses to overwrite existing configuration files. `--migrate-config` updates an existing configuration directory non-destructively: it creates missing section files, adds missing object fields (including defaulted fields on existing `search.json` presets), appends missing default `keyboard.json` bindings whose `(context, action)` has not been customized and whose `(context, keys)` is not already configured, refreshes all `schemas/*.schema.json` files, and never deletes existing or deprecated fields.
 
@@ -141,7 +143,7 @@ Files and individual fields may be omitted. Objects overlay defaults; arrays rep
 | `search.json` | Default search mode, case/word/inversion/match highlighting, context lines, match limit, named presets (mutually exclusive `pattern` or `snippet`, mode, `highlight_match`, `match_case` & `whole_word` (`"leave"`/`"off"`/`"on"`), optional `select_text` for `pattern` presets) |
 | `highlighting.json` | Enable highlighting; ordered regex rules with colors and case sensitivity (first match wins) |
 | `files.json` | Startup paths, favorites, session restore/save, session path, recent-file limit |
-| `keyboard.json` | Key sequences, typed action names, and `Workspace`, `Log`, `FilterLog`, `Selection`, `TextSelected`, `TextSelected && RegexMode`, `RegexMode`, `TextInput`, `Search`, `Snippet`, `FilePath`, `GoTo`, `Presets`, or `Presets && RegexMode` contexts |
+| `keyboard.json` | Key sequences, typed action names, and `Workspace`, `Settings`, `Log`, `FilterLog`, `Selection`, `TextSelected`, `TextSelected && RegexMode`, `RegexMode`, `TextInput`, `Search`, `Snippet`, `FilePath`, `GoTo`, `Presets`, or `Presets && RegexMode` contexts |
 
 Each JSON file has a `$schema` link for editor completion and validation. Schemas are generated from the same Rust types used to deserialize configuration, with shared definitions (such as `SearchConfig`, `SearchMode`, `Preset`, and `HexColor`) stored once in `schemas/common.schema.json` and referenced via `$ref`. Top-level properties are optional because files are overlays; objects inside replacement arrays require their fields. Additional semantic checks (for example regex syntax and shortcut conflicts) run in the application.
 
@@ -185,13 +187,13 @@ Set `NOX_STATE_DIR` or `files.state_file` to change it (`state_file` takes prior
 
 ## Architecture and limits
 
-`src/config.rs` owns typed configuration, validation, and schema generation. `src/logfile.rs` indexes byte offsets and reads source data on demand using positioned reads. `src/search.rs` streams through the file and returns matching/context line indices. `src/session.rs` manages persisted state. `src/ui/` owns GPUI presentation (`mod.rs`), vector icons (`icons.rs`), design tokens and font resolution (`theme.rs`), filter-pane resize math and hold acceleration (`resize.rs`), custom scrollbars (`scrollbar.rs`), and reusable icon-first controls (`components.rs`). The executable entry point handles command-line startup.
+`src/config.rs` owns typed configuration, validation, and schema generation. `src/logfile.rs` indexes byte offsets and reads source data on demand using positioned reads. `src/search.rs` streams through the file and returns matching/context line indices. `src/session.rs` manages persisted state. `src/ui/` owns GPUI presentation (`mod.rs`), the standalone Settings window (`settings.rs`), vector icons (`icons.rs`), design tokens and font resolution (`theme.rs`), filter-pane resize math and hold acceleration (`resize.rs`), custom scrollbars (`scrollbar.rs`), and reusable icon-first controls (`components.rs`). The executable entry point handles command-line startup.
 
 The line index uses approximately eight bytes per line (plus allocation overhead). Search buffers one complete line at a time; pathological single-line files can still use substantial memory. Display text is bounded by `max_display_chars`, while matching, copying, and export use complete lines. Search uses Rust's Unicode regex engine, not Klogg's Hyperscan/PCRE engine: lookaround and backreferences are unsupported. `max_results` caps matching lines, not additional context/bookmark rows.
 
 Files are treated as UTF-8 with replacement characters for invalid sequences. Live monitoring polls metadata and rebuilds the index in the background when a change is detected; it does not yet incrementally index appends. A scan reads up to the file length captured at its start. In-place rewrites during reading can temporarily show inconsistent content until the next refresh. Large scans finish before another automatic reload starts, avoiding search starvation on continuously growing files.
 
-This version covers Klogg's core local-file workflow, not complete feature parity. Remaining differences include encoding detection/selection, archives and URL loading, boolean expression parsing, scratchpads, in-app settings editors, configurable highlighter sets, and Klogg's SIMD search optimizations.
+This version covers Klogg's core local-file workflow, not complete feature parity. Remaining differences include encoding detection/selection, archives and URL loading, boolean expression parsing, scratchpads, configurable highlighter sets, and Klogg's SIMD search optimizations.
 
 ## Development, packaging, and releases
 

@@ -3,6 +3,7 @@ mod icons;
 mod resize;
 mod scrollbar;
 mod selectable_text;
+mod settings;
 mod sticky_row;
 mod theme;
 
@@ -20,7 +21,10 @@ use gpui_ce_elements::editable_text::{
 };
 use icons::Icon;
 use nox::{
-    config::{self, Command, Config, PresetToggle, SearchConfig, SearchMode},
+    config::{
+        self, Command, Config, ConfigSection, HighlightConfig, PresetToggle, SearchConfig,
+        SearchMode,
+    },
     fuzzy::{self, PresetMatch},
     logfile::{LogFile, Stamp},
     path_complete::{
@@ -55,6 +59,7 @@ use scrollbar::{
 };
 use selectable_text::{RowLayoutCache, SelectableRowText, TextPressEvent};
 use serde::Deserialize;
+use settings::SettingsModal;
 use std::{
     cell::Cell,
     collections::{BTreeSet, HashSet, VecDeque},
@@ -72,8 +77,8 @@ use theme::{ICON_HERO, ICON_MD, ICON_SM, ICON_XS, Theme};
 
 #[derive(Clone, PartialEq, Deserialize, schemars::JsonSchema, Action)]
 #[action(namespace = nox)]
-struct Execute {
-    command: Command,
+pub(super) struct Execute {
+    pub(super) command: Command,
 }
 
 pub fn keybindings(config: &Config) -> anyhow::Result<Vec<KeyBinding>> {
@@ -450,10 +455,162 @@ enum Message {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StatusTone {
+pub(super) enum StatusTone {
     Success,
     Warning,
     Error,
+}
+
+#[derive(Clone)]
+struct SharedAppConfig {
+    config: Config,
+    config_dir: Option<PathBuf>,
+}
+
+impl Global for SharedAppConfig {}
+
+struct SettingsWindowState {
+    handle: Option<WindowHandle<SettingsModal>>,
+    last_section: ConfigSection,
+    sidebar_collapsed: bool,
+}
+
+impl Default for SettingsWindowState {
+    fn default() -> Self {
+        Self {
+            handle: None,
+            last_section: ConfigSection::Highlighting,
+            sidebar_collapsed: false,
+        }
+    }
+}
+
+impl Global for SettingsWindowState {}
+
+fn is_settings_window_open(cx: &App) -> bool {
+    cx.try_global::<SettingsWindowState>()
+        .and_then(|state| state.handle)
+        .is_some_and(|handle| cx.windows().contains(&handle.into()))
+}
+
+fn notify_workspace_windows(cx: &mut App) {
+    for win in cx.windows() {
+        if let Some(ws) = win.downcast::<Workspace>() {
+            let _ = ws.update(cx, |_, _, cx| cx.notify());
+        }
+    }
+}
+
+pub(super) fn on_settings_window_closed(
+    last_section: ConfigSection,
+    sidebar_collapsed: bool,
+    cx: &mut App,
+) {
+    cx.set_global(SettingsWindowState {
+        handle: None,
+        last_section,
+        sidebar_collapsed,
+    });
+    notify_workspace_windows(cx);
+}
+
+pub(super) fn apply_text_input_command(
+    input: &Entity<EditableTextState>,
+    command: Command,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    input.update(cx, |state, cx| match command {
+        Command::MoveToLineStart => {
+            state.nav_line_start(&input_actions::NavLineStart, window, cx);
+        }
+        Command::MoveToLineEnd => {
+            state.nav_line_end(&input_actions::NavLineEnd, window, cx);
+        }
+        Command::SelectToLineStart => {
+            state.select_linear(NavigationDirection::Back, TextBoundary::HardLine, cx);
+        }
+        Command::SelectToLineEnd => {
+            state.select_linear(NavigationDirection::Forward, TextBoundary::HardLine, cx);
+        }
+        Command::DeleteToLineStart => {
+            state.delete_to_line_start(&input_actions::DeleteToLineStart, window, cx);
+        }
+        Command::DeleteToLineEnd => {
+            state.delete_to_line_end(&input_actions::DeleteToLineEnd, window, cx);
+        }
+        _ => {}
+    });
+}
+
+pub(super) fn apply_settings_update(
+    config: Config,
+    dirty_sections: Vec<ConfigSection>,
+    persist_now: bool,
+    cx: &mut App,
+) -> Result<(), String> {
+    config.validate().map_err(|err| err.to_string())?;
+    let config_dir = cx
+        .try_global::<SharedAppConfig>()
+        .and_then(|shared| shared.config_dir.clone());
+    cx.set_global(SharedAppConfig {
+        config: config.clone(),
+        config_dir: config_dir.clone(),
+    });
+
+    if dirty_sections.contains(&ConfigSection::Keyboard)
+        && let Ok(bindings) = keybindings(&config)
+    {
+        cx.clear_key_bindings();
+        cx.bind_keys(text_input_default_bindings());
+        cx.bind_keys(bindings);
+    }
+
+    for win in cx.windows() {
+        if let Some(ws) = win.downcast::<Workspace>() {
+            let _ = ws.update(cx, |workspace, window, cx| {
+                workspace.apply_config_update(config.clone(), &dirty_sections, window, cx);
+            });
+        }
+    }
+
+    if persist_now && let Some(dir) = config_dir {
+        for &section in &dirty_sections {
+            if let Err(err) = config.save_section(section, &dir) {
+                let message = err.to_string();
+                for win in cx.windows() {
+                    if let Some(ws) = win.downcast::<Workspace>() {
+                        let _ = ws.update(cx, |workspace, _, cx| {
+                            workspace.status =
+                                Some(StatusMessage::error(format!("Save failed: {message}")));
+                            cx.notify();
+                        });
+                    }
+                }
+                return Err(message);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn compile_highlights(highlighting: &HighlightConfig) -> Vec<(Regex, u32)> {
+    if !highlighting.enabled {
+        return Vec::new();
+    }
+    highlighting
+        .rules
+        .iter()
+        .filter_map(|rule| {
+            let regex = regex::RegexBuilder::new(&rule.pattern)
+                .case_insensitive(!rule.case_sensitive)
+                .build()
+                .ok()?;
+            let color = config::color(&rule.color).ok()?;
+            Some((regex, color))
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -495,6 +652,7 @@ impl StatusMessage {
 
 pub struct Workspace {
     config: Config,
+    config_dir: Option<PathBuf>,
     theme: Theme,
     highlights: Vec<(Regex, u32)>,
     tabs: Vec<Tab>,
@@ -568,9 +726,25 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_with_inputs(
+        Self::new_with_config_dir(config, None, paths, window, cx)
+    }
+
+    #[cfg(test)]
+    fn new_with_config_dir(
+        config: Config,
+        config_dir: Option<PathBuf>,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let inputs: Vec<InputSource> = paths.into_iter().map(InputSource::File).collect();
+        let explicit_launch = !inputs.is_empty();
+        Self::new_with_launch_and_channel(
             config,
-            paths.into_iter().map(InputSource::File).collect(),
+            config_dir,
+            WindowLaunch::Initial(inputs),
+            explicit_launch,
+            mpsc::channel(),
             window,
             cx,
         )
@@ -586,6 +760,7 @@ impl Workspace {
         let explicit_launch = !inputs.is_empty();
         Self::new_with_launch_and_channel(
             config,
+            None,
             WindowLaunch::Initial(inputs),
             explicit_launch,
             mpsc::channel(),
@@ -605,6 +780,7 @@ impl Workspace {
     ) -> Self {
         Self::new_with_launch_and_channel(
             config,
+            None,
             WindowLaunch::Initial(inputs),
             explicit_launch,
             channel,
@@ -615,6 +791,7 @@ impl Workspace {
 
     fn new_with_launch(
         config: Config,
+        config_dir: Option<PathBuf>,
         launch: WindowLaunch,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -625,6 +802,7 @@ impl Workspace {
         };
         Self::new_with_launch_and_channel(
             config,
+            config_dir,
             launch,
             explicit_launch,
             mpsc::channel(),
@@ -635,6 +813,7 @@ impl Workspace {
 
     fn new_with_launch_and_channel(
         config: Config,
+        config_dir: Option<PathBuf>,
         launch: WindowLaunch,
         explicit_launch: bool,
         channel: (Sender<Message>, Receiver<Message>),
@@ -656,24 +835,7 @@ impl Workspace {
                 }
             }
         });
-        let highlights = if config.highlighting.enabled {
-            config
-                .highlighting
-                .rules
-                .iter()
-                .map(|rule| {
-                    (
-                        regex::RegexBuilder::new(&rule.pattern)
-                            .case_insensitive(!rule.case_sensitive)
-                            .build()
-                            .unwrap(),
-                        config::color(&rule.color).unwrap(),
-                    )
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let highlights = compile_highlights(&config.highlighting);
         let state_path = session::state_path(&config.files);
         let mut session_error = None;
         let saved = if config.files.save_session || config.files.restore_session {
@@ -803,10 +965,17 @@ impl Workspace {
                 }
             }),
         ];
+        if cx.try_global::<SharedAppConfig>().is_none() {
+            cx.set_global(SharedAppConfig {
+                config: config.clone(),
+                config_dir: config_dir.clone(),
+            });
+        }
         let theme = Theme::from_config(&config, cx);
         let mut this = Self {
             theme,
             config,
+            config_dir,
             highlights,
             tabs: Vec::new(),
             closed_tabs: VecDeque::new(),
@@ -1623,13 +1792,127 @@ impl Workspace {
 
     fn open_new_window(&self, window: &Window, cx: &mut Context<Self>) {
         let config = self.config.clone();
+        let config_dir = self.config_dir.clone();
         let options = workspace_window_options(&config, Some(window), cx);
         let launch = WindowLaunch::NewWindow {
             recent: Some(self.recent.clone()),
             results_height: Some(self.target_results_height),
             zoom_percent: Some(self.zoom_percent),
         };
-        spawn_new_workspace_window(config, launch, options, cx);
+        spawn_new_workspace_window(config, config_dir, launch, options, cx);
+    }
+
+    fn open_settings(&self, window: &Window, cx: &mut Context<Self>) {
+        open_or_focus_settings_window(
+            self.config.clone(),
+            self.config_dir.clone(),
+            Some(window),
+            cx,
+        );
+    }
+
+    fn refresh_visible_rows_for_all_tabs(&mut self) {
+        let include_bookmarks = self.config.viewer.include_bookmarks;
+        for tab in &mut self.tabs {
+            let Some(log) = &tab.log else {
+                continue;
+            };
+            if tab.error.is_some() && !tab.query.is_empty() {
+                continue;
+            }
+            let marks = if include_bookmarks {
+                tab.bookmarks.clone()
+            } else {
+                BTreeSet::new()
+            };
+            let (visible, widest_row) =
+                search::visible_rows(log, &tab.results.matches, tab.options.context_lines, &marks);
+            tab.result_selection
+                .remap_sorted(&tab.results.visible, &visible);
+            if let Some(sel) = &mut tab.result_text_selection
+                && !sel.remap_sorted(&tab.results.visible, &visible)
+            {
+                tab.result_text_selection = None;
+            }
+            tab.results.visible = visible;
+            tab.results.widest_row = widest_row;
+        }
+    }
+
+    fn apply_config_update(
+        &mut self,
+        config: Config,
+        dirty_sections: &[ConfigSection],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_include_bookmarks = self.config.viewer.include_bookmarks;
+        let prev_title = self.config.window.title.clone();
+        let prev_metrics = self.zoom_metrics();
+
+        self.config = config;
+
+        let mut rebuild_theme = false;
+        let mut clear_layouts = false;
+        for &section in dirty_sections {
+            match section {
+                ConfigSection::Highlighting => {
+                    self.highlights = compile_highlights(&self.config.highlighting);
+                }
+                ConfigSection::Appearance => {
+                    rebuild_theme = true;
+                    clear_layouts = true;
+                }
+                ConfigSection::Viewer => {
+                    clear_layouts = true;
+                    if self.config.viewer.include_bookmarks != prev_include_bookmarks {
+                        self.refresh_visible_rows_for_all_tabs();
+                    }
+                }
+                ConfigSection::Search => {
+                    self.refresh_filtered_presets(false, cx);
+                }
+                ConfigSection::Window => {
+                    if self.config.window.title != prev_title {
+                        window.set_window_title(&self.config.window.title);
+                    }
+                }
+                ConfigSection::Files => {
+                    self.state_path = session::state_path(&self.config.files);
+                    self.recent.truncate(self.config.files.recent_limit);
+                }
+                ConfigSection::Keyboard => {
+                    rebuild_theme = true;
+                }
+            }
+        }
+
+        if rebuild_theme {
+            self.theme = Theme::from_config(&self.config, cx);
+        }
+        if clear_layouts {
+            self.clear_row_layouts();
+            let new_metrics = self.zoom_metrics();
+            if (new_metrics.line_height - prev_metrics.line_height).abs() > 0.01 {
+                for tab in &mut self.tabs {
+                    let main_rows = tab.log.as_ref().map_or(0, |log| log.len());
+                    Self::scale_uniform_list_scroll(
+                        &tab.scroll,
+                        prev_metrics,
+                        new_metrics,
+                        main_rows,
+                    );
+                    let result_rows = tab.results.visible.len();
+                    Self::scale_uniform_list_scroll(
+                        &tab.result_scroll,
+                        prev_metrics,
+                        new_metrics,
+                        result_rows,
+                    );
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn choose_file(&mut self, cx: &mut Context<Self>) {
@@ -2662,6 +2945,13 @@ impl Workspace {
     fn command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         self.launched_without_explicit_inputs = None;
         match command {
+            Command::OpenSettings => {
+                self.open_settings(window, cx);
+                return;
+            }
+            Command::CloseSettings => {
+                return;
+            }
             Command::ShowFiles => {
                 self.dismiss_presets(cx);
                 self.show_files = !self.show_files;
@@ -3307,39 +3597,7 @@ impl Workspace {
             | Command::DeleteToLineStart
             | Command::DeleteToLineEnd => {
                 if let Some(input) = self.focused_text_input(window, cx) {
-                    input.update(cx, |state, cx| match command {
-                        Command::MoveToLineStart => {
-                            state.nav_line_start(&input_actions::NavLineStart, window, cx);
-                        }
-                        Command::MoveToLineEnd => {
-                            state.nav_line_end(&input_actions::NavLineEnd, window, cx);
-                        }
-                        Command::SelectToLineStart => {
-                            state.select_linear(
-                                NavigationDirection::Back,
-                                TextBoundary::HardLine,
-                                cx,
-                            );
-                        }
-                        Command::SelectToLineEnd => {
-                            state.select_linear(
-                                NavigationDirection::Forward,
-                                TextBoundary::HardLine,
-                                cx,
-                            );
-                        }
-                        Command::DeleteToLineStart => {
-                            state.delete_to_line_start(
-                                &input_actions::DeleteToLineStart,
-                                window,
-                                cx,
-                            );
-                        }
-                        Command::DeleteToLineEnd => {
-                            state.delete_to_line_end(&input_actions::DeleteToLineEnd, window, cx);
-                        }
-                        _ => unreachable!(),
-                    });
+                    apply_text_input_command(&input, command, window, cx);
                 }
                 return;
             }
@@ -5614,7 +5872,23 @@ impl Workspace {
                                 self.zoom_percent >= MAX_ZOOM_PERCENT,
                                 cx,
                             ))
-                    }),
+                    })
+                    .child(toolbar_divider(t))
+                    .child(
+                        self.cmd_icon(
+                            "settings",
+                            Icon::Settings,
+                            "Settings",
+                            Command::OpenSettings,
+                            if is_settings_window_open(cx) {
+                                ButtonTone::Active
+                            } else {
+                                ButtonTone::Ghost
+                            },
+                            cx,
+                        )
+                        .debug_selector(|| "header-settings".into()),
+                    ),
             )
     }
 
@@ -8097,6 +8371,7 @@ impl Render for Workspace {
         };
 
         div()
+            .relative()
             .size_full()
             .when(self.results_resize_drag.is_some(), |root| {
                 root.cursor_row_resize()
@@ -8420,17 +8695,19 @@ fn workspace_window_options(config: &Config, parent: Option<&Window>, cx: &App) 
 
 fn open_workspace_window(
     config: Config,
+    config_dir: Option<PathBuf>,
     launch: WindowLaunch,
     options: WindowOptions,
     cx: &mut App,
 ) -> anyhow::Result<WindowHandle<Workspace>> {
     cx.open_window(options, |window, cx| {
-        cx.new(|cx| Workspace::new_with_launch(config, launch, window, cx))
+        cx.new(|cx| Workspace::new_with_launch(config, config_dir, launch, window, cx))
     })
 }
 
 fn spawn_new_workspace_window(
     config: Config,
+    config_dir: Option<PathBuf>,
     launch: WindowLaunch,
     options: WindowOptions,
     cx: &mut App,
@@ -8440,7 +8717,7 @@ fn spawn_new_workspace_window(
     // is borrowed. Schedule creation on the next foreground turn.
     cx.spawn(async move |cx| {
         cx.update(move |cx| {
-            if let Err(error) = open_workspace_window(config, launch, options, cx) {
+            if let Err(error) = open_workspace_window(config, config_dir, launch, options, cx) {
                 eprintln!("Cannot open window: {error}");
             } else {
                 cx.activate(true);
@@ -8450,13 +8727,148 @@ fn spawn_new_workspace_window(
     .detach();
 }
 
-fn register_global_actions(config: Config, cx: &mut App) {
+fn settings_window_options(parent: Option<&Window>, cx: &App) -> WindowOptions {
+    let default_size = size(px(900.0), px(640.0));
+    let (display_id, bounds) = if let Some(parent) = parent {
+        let display = parent.display(cx);
+        let display_id = display.as_ref().map(|d| d.id());
+        let visible = display.as_ref().map(|d| d.visible_bounds());
+        let target_size = visible
+            .map(|v| default_size.min(&v.size))
+            .unwrap_or(default_size);
+        let centered = match parent.window_bounds() {
+            WindowBounds::Windowed(pb)
+            | WindowBounds::Maximized(pb)
+            | WindowBounds::Fullscreen(pb)
+                if pb.size.width > px(0.0) && pb.size.height > px(0.0) =>
+            {
+                let mut origin = point(
+                    pb.origin.x + (pb.size.width - target_size.width) * 0.5,
+                    pb.origin.y + (pb.size.height - target_size.height) * 0.5,
+                );
+                if let Some(vis) = visible {
+                    let max_x = (vis.right() - target_size.width).max(vis.left());
+                    let max_y = (vis.bottom() - target_size.height).max(vis.top());
+                    origin.x = origin.x.clamp(vis.left(), max_x);
+                    origin.y = origin.y.clamp(vis.top(), max_y);
+                }
+                Bounds {
+                    origin,
+                    size: target_size,
+                }
+            }
+            _ => Bounds::centered(display_id, target_size, cx),
+        };
+        (display_id, WindowBounds::Windowed(centered))
+    } else {
+        (
+            None,
+            WindowBounds::Windowed(Bounds::centered(None, default_size, cx)),
+        )
+    };
+
+    WindowOptions {
+        window_bounds: Some(bounds),
+        display_id,
+        window_min_size: Some(size(px(580.0), px(420.0))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Settings".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(14.0), px(16.0))),
+        }),
+        ..Default::default()
+    }
+}
+
+fn open_or_focus_settings_window(
+    config: Config,
+    config_dir: Option<PathBuf>,
+    parent: Option<&Window>,
+    cx: &mut App,
+) {
+    if let Some(existing) = cx
+        .try_global::<SettingsWindowState>()
+        .and_then(|state| state.handle)
+        && cx.windows().contains(&existing.into())
+    {
+        let _ = existing.update(cx, |_, window, cx| {
+            window.activate();
+            cx.activate(true);
+        });
+        return;
+    }
+
+    let options = settings_window_options(parent, cx);
+    cx.spawn(async move |cx| {
+        cx.update(move |cx| {
+            if let Some(existing) = cx
+                .try_global::<SettingsWindowState>()
+                .and_then(|state| state.handle)
+                && cx.windows().contains(&existing.into())
+            {
+                let _ = existing.update(cx, |_, window, cx| {
+                    window.activate();
+                    cx.activate(true);
+                });
+                return;
+            }
+            let (last_section, sidebar_collapsed) = cx
+                .try_global::<SettingsWindowState>()
+                .map(|state| (state.last_section, state.sidebar_collapsed))
+                .unwrap_or((ConfigSection::Highlighting, false));
+            match cx.open_window(options, |window, cx| {
+                cx.new(|cx| {
+                    SettingsModal::new(
+                        config,
+                        config_dir,
+                        last_section,
+                        sidebar_collapsed,
+                        window,
+                        cx,
+                    )
+                })
+            }) {
+                Ok(handle) => {
+                    cx.set_global(SettingsWindowState {
+                        handle: Some(handle),
+                        last_section,
+                        sidebar_collapsed,
+                    });
+                    notify_workspace_windows(cx);
+                    cx.activate(true);
+                }
+                Err(error) => {
+                    eprintln!("Cannot open settings window: {error}");
+                }
+            }
+        });
+    })
+    .detach();
+}
+
+fn register_global_actions(config: Config, config_dir: Option<PathBuf>, cx: &mut App) {
+    cx.set_global(SharedAppConfig {
+        config: config.clone(),
+        config_dir: config_dir.clone(),
+    });
     cx.on_action(move |action: &Execute, cx| match action.command {
         Command::Quit => cx.quit(),
+        Command::OpenSettings => {
+            let (current_config, current_dir) = cx
+                .try_global::<SharedAppConfig>()
+                .map(|shared| (shared.config.clone(), shared.config_dir.clone()))
+                .unwrap_or_else(|| (config.clone(), config_dir.clone()));
+            open_or_focus_settings_window(current_config, current_dir, None, cx);
+        }
         Command::NewWindow => {
-            let options = workspace_window_options(&config, None, cx);
+            let (current_config, current_dir) = cx
+                .try_global::<SharedAppConfig>()
+                .map(|shared| (shared.config.clone(), shared.config_dir.clone()))
+                .unwrap_or_else(|| (config.clone(), config_dir.clone()));
+            let options = workspace_window_options(&current_config, None, cx);
             spawn_new_workspace_window(
-                config.clone(),
+                current_config,
+                current_dir,
                 WindowLaunch::NewWindow {
                     recent: None,
                     results_height: None,
@@ -8470,7 +8882,11 @@ fn register_global_actions(config: Config, cx: &mut App) {
     });
 }
 
-pub fn run(config: Config, inputs: Vec<InputSource>) -> anyhow::Result<()> {
+pub fn run(
+    config: Config,
+    config_dir: Option<PathBuf>,
+    inputs: Vec<InputSource>,
+) -> anyhow::Result<()> {
     let bindings = keybindings(&config)?;
     let open_urls_state = Arc::new(Mutex::new(OpenUrlsState::BeforeWindow(Vec::new())));
     let app = gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed);
@@ -8498,9 +8914,16 @@ pub fn run(config: Config, inputs: Vec<InputSource>) -> anyhow::Result<()> {
             cx.update(move |cx| {
                 cx.bind_keys(text_input_default_bindings());
                 cx.bind_keys(bindings);
-                register_global_actions(config.clone(), cx);
+                register_global_actions(config.clone(), config_dir.clone(), cx);
                 cx.set_menus([
                     Menu::new("Nox").items([
+                        MenuItem::action(
+                            "Settings…",
+                            Execute {
+                                command: Command::OpenSettings,
+                            },
+                        ),
+                        MenuItem::separator(),
                         MenuItem::os_submenu("Services", SystemMenuType::Services),
                         MenuItem::separator(),
                         MenuItem::action(
@@ -8532,6 +8955,7 @@ pub fn run(config: Config, inputs: Vec<InputSource>) -> anyhow::Result<()> {
                     cx.new(|cx| {
                         Workspace::new_with_launch_and_channel(
                             config,
+                            config_dir,
                             WindowLaunch::Initial(startup_inputs),
                             explicit_launch,
                             (sender, receiver),
@@ -19742,7 +20166,7 @@ mod tests {
         cx.update(|cx| {
             cx.bind_keys(text_input_default_bindings());
             cx.bind_keys(keybindings(&config).unwrap());
-            register_global_actions(config.clone(), cx);
+            register_global_actions(config.clone(), None, cx);
         });
 
         let new_window_key = if cfg!(target_os = "macos") {
@@ -19754,6 +20178,7 @@ mod tests {
         let (view, vcx) = cx.add_window_view(|window, cx| {
             Workspace::new_with_launch(
                 config.clone(),
+                None,
                 WindowLaunch::Initial(Vec::new()),
                 window,
                 cx,
@@ -19888,7 +20313,7 @@ mod tests {
         cx.update(|cx| {
             cx.bind_keys(text_input_default_bindings());
             cx.bind_keys(keybindings(&config).unwrap());
-            register_global_actions(config.clone(), cx);
+            register_global_actions(config.clone(), None, cx);
         });
         assert!(cx.windows().is_empty());
 
@@ -19911,5 +20336,675 @@ mod tests {
                 assert!(ws.ephemeral_only);
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn settings_window_opens_from_button_and_shortcut_reuses_singleton_and_closes_on_escape(
+        cx: &mut TestAppContext,
+    ) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        std::fs::write(&path, "ERROR boom\nWARN careful\nINFO ok\n").unwrap();
+        let log = Arc::new(LogFile::open(&path, &AtomicBool::new(false)).unwrap());
+
+        let ws_handle =
+            cx.add_window(|window, cx| Workspace::new(config.clone(), Vec::new(), window, cx));
+        let settings_key = if cfg!(target_os = "macos") {
+            "cmd-,"
+        } else {
+            "ctrl-,"
+        };
+        let close_key = if cfg!(target_os = "macos") {
+            "cmd-w"
+        } else {
+            "ctrl-w"
+        };
+
+        let settings_handle = {
+            let mut ws_cx = VisualTestContext::from_window(ws_handle.into(), cx);
+            ws_cx.run_until_parked();
+
+            // Header settings button is visible on the Welcome screen and formats secondary-, properly.
+            assert!(ws_cx.debug_bounds("header-settings").is_some());
+            ws_handle
+                .read_with(&ws_cx, |view, _| {
+                    #[cfg(target_os = "macos")]
+                    assert_eq!(
+                        view.theme.shortcut(Command::OpenSettings).as_deref(),
+                        Some("⌘,")
+                    );
+                    #[cfg(not(target_os = "macos"))]
+                    assert_eq!(
+                        view.theme.shortcut(Command::OpenSettings).as_deref(),
+                        Some("Ctrl+,")
+                    );
+                })
+                .unwrap();
+
+            ws_handle
+                .update(&mut ws_cx, |view, _, cx| {
+                    view.open(path.clone(), cx);
+                    view.tabs[0].log = Some(log);
+                })
+                .unwrap();
+            ws_cx.run_until_parked();
+
+            // Clicking the header Settings button opens a separate native Settings window.
+            let btn = ws_cx
+                .debug_bounds("header-settings")
+                .expect("header settings button")
+                .center();
+            ws_cx.simulate_click(btn, Modifiers::none());
+            ws_cx.run_until_parked();
+
+            assert_eq!(ws_cx.windows().len(), 2);
+
+            // Pressing secondary-, again from the Workspace window reuses the singleton window.
+            ws_cx.simulate_keystrokes(settings_key);
+            ws_cx.run_until_parked();
+            assert_eq!(ws_cx.windows().len(), 2);
+
+            ws_cx
+                .windows()
+                .into_iter()
+                .find_map(|w| w.downcast::<SettingsModal>())
+                .expect("standalone SettingsModal window")
+        };
+
+        // Escape inside the Settings window closes it cleanly.
+        {
+            let mut settings_cx = VisualTestContext::from_window(settings_handle.into(), cx);
+            settings_cx.run_until_parked();
+            assert!(settings_cx.debug_bounds("settings-modal").is_some());
+            assert!(settings_cx.debug_bounds("settings-header").is_some());
+            assert!(settings_cx.debug_bounds("settings-sidebar").is_some());
+            settings_cx.simulate_keystrokes("escape");
+            settings_cx.run_until_parked();
+        }
+        assert_eq!(cx.windows().len(), 1);
+
+        // Reopen with secondary-, from Workspace, then close with secondary-w inside Settings.
+        let reopened_handle = {
+            let mut ws_cx = VisualTestContext::from_window(ws_handle.into(), cx);
+            ws_cx.simulate_keystrokes(settings_key);
+            ws_cx.run_until_parked();
+            assert_eq!(ws_cx.windows().len(), 2);
+            ws_cx
+                .windows()
+                .into_iter()
+                .find_map(|w| w.downcast::<SettingsModal>())
+                .expect("reopened SettingsModal window")
+        };
+        {
+            let mut settings_cx = VisualTestContext::from_window(reopened_handle.into(), cx);
+            settings_cx.run_until_parked();
+            settings_cx.simulate_keystrokes(close_key);
+            settings_cx.run_until_parked();
+        }
+        assert_eq!(cx.windows().len(), 1);
+    }
+
+    #[gpui::test]
+    fn settings_sidebar_collapses_to_icon_rail_and_switches_all_sections(cx: &mut TestAppContext) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let ws_handle = cx.add_window(|window, cx| Workspace::new(config, Vec::new(), window, cx));
+        let open_settings_window = |cx: &mut TestAppContext| -> WindowHandle<SettingsModal> {
+            ws_handle
+                .update(cx, |view, window, cx| {
+                    view.command(Command::OpenSettings, window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            cx.windows()
+                .into_iter()
+                .find_map(|w| w.downcast::<SettingsModal>())
+                .expect("SettingsModal window")
+        };
+
+        let settings_handle = open_settings_window(cx);
+        {
+            let mut scx = VisualTestContext::from_window(settings_handle.into(), cx);
+            scx.run_until_parked();
+
+            // Starts on Highlighting with expanded sidebar.
+            let expanded_width = f32::from(
+                scx.debug_bounds("settings-sidebar")
+                    .expect("sidebar")
+                    .size
+                    .width,
+            );
+            assert!(
+                expanded_width > 150.0,
+                "expected expanded sidebar, got {expanded_width}"
+            );
+            settings_handle
+                .read_with(&scx, |modal, _| {
+                    assert_eq!(modal.active_section(), ConfigSection::Highlighting);
+                    assert!(!modal.sidebar_collapsed());
+                })
+                .unwrap();
+
+            // Collapse sidebar to compact icon-only rail.
+            let toggle = scx
+                .debug_bounds("settings-sidebar-toggle")
+                .expect("sidebar toggle")
+                .center();
+            scx.simulate_click(toggle, Modifiers::none());
+            scx.run_until_parked();
+
+            let collapsed_width = f32::from(
+                scx.debug_bounds("settings-sidebar")
+                    .expect("collapsed sidebar")
+                    .size
+                    .width,
+            );
+            assert!(
+                (40.0..=60.0).contains(&collapsed_width),
+                "expected compact ~48px rail, got {collapsed_width}"
+            );
+            settings_handle
+                .read_with(&scx, |modal, _| assert!(modal.sidebar_collapsed()))
+                .unwrap();
+
+            // Every section remains one click away while collapsed.
+            let nav_cases = [
+                (ConfigSection::Highlighting, "settings-nav-highlighting"),
+                (ConfigSection::Appearance, "settings-nav-appearance"),
+                (ConfigSection::Viewer, "settings-nav-viewer"),
+                (ConfigSection::Search, "settings-nav-search"),
+                (ConfigSection::Window, "settings-nav-window"),
+                (ConfigSection::Files, "settings-nav-files"),
+                (ConfigSection::Keyboard, "settings-nav-keyboard"),
+            ];
+            for (section, nav_id) in nav_cases {
+                let pos = scx
+                    .debug_bounds(nav_id)
+                    .unwrap_or_else(|| panic!("missing nav item {nav_id}"))
+                    .center();
+                scx.simulate_click(pos, Modifiers::none());
+                scx.run_until_parked();
+                settings_handle
+                    .read_with(&scx, |modal, _| {
+                        assert_eq!(modal.active_section(), section);
+                    })
+                    .unwrap();
+            }
+
+            // Close via header close button.
+            let close_btn = scx
+                .debug_bounds("settings-close")
+                .expect("close button")
+                .center();
+            scx.simulate_click(close_btn, Modifiers::none());
+            scx.run_until_parked();
+        }
+        assert_eq!(cx.windows().len(), 1);
+
+        // Last section (Keyboard) and collapsed state persist across closing and reopening.
+        let reopened = open_settings_window(cx);
+        {
+            let mut scx = VisualTestContext::from_window(reopened.into(), cx);
+            scx.run_until_parked();
+            reopened
+                .read_with(&scx, |modal, _| {
+                    assert_eq!(modal.active_section(), ConfigSection::Keyboard);
+                    assert!(modal.sidebar_collapsed());
+                })
+                .unwrap();
+
+            // Expanding restores full sidebar width.
+            let toggle = scx
+                .debug_bounds("settings-sidebar-toggle")
+                .expect("sidebar toggle")
+                .center();
+            scx.simulate_click(toggle, Modifiers::none());
+            scx.run_until_parked();
+            let re_expanded_width = f32::from(
+                scx.debug_bounds("settings-sidebar")
+                    .expect("re-expanded sidebar")
+                    .size
+                    .width,
+            );
+            assert!(re_expanded_width > 150.0);
+        }
+    }
+
+    #[gpui::test]
+    fn settings_highlighting_table_edits_recolors_reorders_adds_deletes_and_persists(
+        cx: &mut TestAppContext,
+    ) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        let log_path = dir.path().join("sample.log");
+        std::fs::write(&log_path, "ERROR failed\nWARN slow\nNOTICE ready\n").unwrap();
+        let log = Arc::new(LogFile::open(&log_path, &AtomicBool::new(false)).unwrap());
+
+        let ws_handle = cx.add_window(|window, cx| {
+            Workspace::new_with_config_dir(
+                config,
+                Some(cfg_dir.clone()),
+                vec![log_path.clone()],
+                window,
+                cx,
+            )
+        });
+        ws_handle
+            .update(cx, |view, window, cx| {
+                view.tabs[0].log = Some(log);
+                view.command(Command::OpenSettings, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let settings_handle = cx
+            .windows()
+            .into_iter()
+            .find_map(|w| w.downcast::<SettingsModal>())
+            .expect("SettingsModal window");
+
+        {
+            let mut scx = VisualTestContext::from_window(settings_handle.into(), cx);
+            scx.run_until_parked();
+
+            // Highlighting table, sticky footer, scrollable rows body, and solid color swatches are rendered.
+            let table_before = scx
+                .debug_bounds("settings-hl-table")
+                .expect("highlighting table");
+            let footer_before = scx
+                .debug_bounds("settings-hl-footer")
+                .expect("sticky highlighting footer");
+            assert!(footer_before.origin.y >= table_before.bottom());
+            let swatch0_bounds = scx
+                .debug_bounds("settings-hl-color-swatch-0")
+                .expect("row 0 color swatch");
+            assert_eq!(swatch0_bounds.size.height, components::CONTROL_HEIGHT);
+            assert_eq!(swatch0_bounds.size.width, components::CONTROL_HEIGHT);
+            assert!(scx.debug_bounds("settings-hl-color-swatch-1").is_some());
+            assert!(scx.debug_bounds("settings-hl-color-swatch-2").is_some());
+
+            // Click the color swatch on row 0, pick Teal (#5EEAD4) from the inline palette.
+            scx.simulate_click(swatch0_bounds.center(), Modifiers::none());
+            scx.run_until_parked();
+            assert!(scx.debug_bounds("settings-color-palette").is_some());
+
+            let teal = scx
+                .debug_bounds("settings-palette-swatch-5EEAD4")
+                .expect("teal swatch")
+                .center();
+            scx.simulate_click(teal, Modifiers::none());
+            scx.run_until_parked();
+
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(view.config.highlighting.rules[0].color, "#5EEAD4");
+                    assert_eq!(view.highlights[0].1, 0x5EEAD4);
+                })
+                .unwrap();
+            let persisted = Config::load(Some(&cfg_dir)).unwrap();
+            assert_eq!(persisted.highlighting.rules[0].color, "#5EEAD4");
+
+            // Toggle case-sensitivity on row 0 and move row 0 down below row 1.
+            let case0 = scx
+                .debug_bounds("settings-hl-case-0")
+                .expect("case toggle 0")
+                .center();
+            scx.simulate_click(case0, Modifiers::none());
+            scx.run_until_parked();
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert!(view.config.highlighting.rules[0].case_sensitive);
+                })
+                .unwrap();
+
+            let down0 = scx
+                .debug_bounds("settings-hl-down-0")
+                .expect("move down 0")
+                .center();
+            scx.simulate_click(down0, Modifiers::none());
+            scx.run_until_parked();
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(view.config.highlighting.rules[0].name, "Warnings");
+                    assert_eq!(view.config.highlighting.rules[1].name, "Errors");
+                    assert!(view.config.highlighting.rules[1].case_sensitive);
+                })
+                .unwrap();
+
+            // Add a new rule, enter an invalid regex first (must not break live config), then fix it.
+            let add_btn = scx
+                .debug_bounds("settings-hl-add")
+                .expect("add rule button")
+                .center();
+            scx.simulate_click(add_btn, Modifiers::none());
+            scx.run_until_parked();
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(view.config.highlighting.rules.len(), 4);
+                })
+                .unwrap();
+
+            let pattern3 = scx
+                .debug_bounds("settings-hl-pattern-3")
+                .expect("pattern input 3")
+                .center();
+            scx.simulate_click(pattern3, Modifiers::none());
+            let select_all = if cfg!(target_os = "macos") {
+                "cmd-a"
+            } else {
+                "ctrl-a"
+            };
+            scx.simulate_keystrokes(select_all);
+            scx.simulate_input("[invalid");
+            scx.run_until_parked();
+            // Live rule keeps its previous valid regex when draft is invalid.
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(view.config.highlighting.rules[3].pattern, r"\bINFO\b");
+                })
+                .unwrap();
+
+            scx.simulate_keystrokes(select_all);
+            scx.simulate_input("NOTICE");
+            scx.run_until_parked();
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(view.config.highlighting.rules[3].pattern, "NOTICE");
+                    assert!(view.highlights[3].0.is_match("NOTICE ready"));
+                })
+                .unwrap();
+
+            // Add 10 more rules to overflow the fixed table height: table stays fixed height and footer stays pinned.
+            for _ in 0..10 {
+                scx.simulate_click(add_btn, Modifiers::none());
+                scx.run_until_parked();
+            }
+            let table_after = scx
+                .debug_bounds("settings-hl-table")
+                .expect("table after many rules");
+            let footer_after = scx
+                .debug_bounds("settings-hl-footer")
+                .expect("footer after many rules");
+            assert_eq!(table_after.size.height, table_before.size.height);
+            assert_eq!(footer_after.origin.y, footer_before.origin.y);
+
+            // Scrolling back up inside settings-hl-rows-scroll reveals row 0 cleanly.
+            let scroll_box = scx
+                .debug_bounds("settings-hl-rows-scroll")
+                .expect("hl rows scroll container");
+            scx.simulate_event(ScrollWheelEvent {
+                position: scroll_box.center(),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(1200.0))),
+                modifiers: Modifiers::none(),
+                touch_phase: TouchPhase::Moved,
+            });
+            scx.run_until_parked();
+            let row0_after_scroll = scx.debug_bounds("settings-hl-row-0").expect("row 0");
+            assert!(
+                row0_after_scroll.origin.y >= scroll_box.origin.y - px(1.0)
+                    && row0_after_scroll.bottom() <= scroll_box.bottom() + px(1.0)
+            );
+
+            // Toggle master highlighting OFF then ON.
+            let master = scx
+                .debug_bounds("settings-hl-enabled")
+                .expect("master highlight toggle")
+                .center();
+            scx.simulate_click(master, Modifiers::none());
+            scx.run_until_parked();
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert!(!view.config.highlighting.enabled);
+                    assert!(view.highlights.is_empty());
+                })
+                .unwrap();
+            scx.simulate_click(master, Modifiers::none());
+            scx.run_until_parked();
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert!(view.config.highlighting.enabled);
+                    assert_eq!(view.highlights.len(), 14);
+                })
+                .unwrap();
+
+            // Delete the 11 added rules (index 3..14) by scrolling to row 3 repeatedly, then close.
+            for _ in 0..11 {
+                let del3 = scx
+                    .debug_bounds("settings-hl-delete-3")
+                    .expect("delete rule 3")
+                    .center();
+                scx.simulate_click(del3, Modifiers::none());
+                scx.run_until_parked();
+            }
+            scx.simulate_keystrokes("escape");
+            scx.run_until_parked();
+        }
+
+        let final_disk = Config::load(Some(&cfg_dir)).unwrap();
+        assert!(final_disk.highlighting.enabled);
+        assert_eq!(final_disk.highlighting.rules.len(), 3);
+        assert_eq!(final_disk.highlighting.rules[0].name, "Warnings");
+        assert_eq!(final_disk.highlighting.rules[1].name, "Errors");
+        assert_eq!(final_disk.highlighting.rules[1].color, "#5EEAD4");
+    }
+
+    #[gpui::test]
+    fn settings_other_sections_apply_live_reset_and_persist(cx: &mut TestAppContext) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        let log_path = dir.path().join("demo.log");
+        std::fs::write(&log_path, "first line\nsecond line\n").unwrap();
+        let log = Arc::new(LogFile::open(&log_path, &AtomicBool::new(false)).unwrap());
+
+        let ws_handle = cx.add_window(|window, cx| {
+            Workspace::new_with_config_dir(
+                config,
+                Some(cfg_dir.clone()),
+                vec![log_path.clone()],
+                window,
+                cx,
+            )
+        });
+        ws_handle
+            .update(cx, |view, window, cx| {
+                view.tabs[0].log = Some(log);
+                view.toggle_bookmark_line(0, cx);
+                assert_eq!(view.tabs[0].results.visible, vec![0]);
+                view.command(Command::OpenSettings, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let settings_handle = cx
+            .windows()
+            .into_iter()
+            .find_map(|w| w.downcast::<SettingsModal>())
+            .expect("SettingsModal window");
+
+        {
+            let mut scx = VisualTestContext::from_window(settings_handle.into(), cx);
+            scx.run_until_parked();
+
+            let click_id = |scx: &mut VisualTestContext, id: &'static str| {
+                let mut bounds = scx
+                    .debug_bounds(id)
+                    .unwrap_or_else(|| panic!("expected element {id}"));
+                if let Some(content) = scx.debug_bounds("settings-content")
+                    && bounds.origin.x >= content.origin.x
+                {
+                    if bounds.bottom() > content.bottom() {
+                        let delta = f32::from(bounds.bottom() - content.bottom()) + 40.0;
+                        scx.simulate_event(ScrollWheelEvent {
+                            position: content.center(),
+                            delta: ScrollDelta::Pixels(point(px(0.0), px(-delta))),
+                            modifiers: Modifiers::none(),
+                            touch_phase: TouchPhase::Moved,
+                        });
+                        scx.run_until_parked();
+                        bounds = scx
+                            .debug_bounds(id)
+                            .unwrap_or_else(|| panic!("expected scrolled element {id}"));
+                    } else if bounds.origin.y < content.origin.y {
+                        let delta = f32::from(content.origin.y - bounds.origin.y) + 40.0;
+                        scx.simulate_event(ScrollWheelEvent {
+                            position: content.center(),
+                            delta: ScrollDelta::Pixels(point(px(0.0), px(delta))),
+                            modifiers: Modifiers::none(),
+                            touch_phase: TouchPhase::Moved,
+                        });
+                        scx.run_until_parked();
+                        bounds = scx
+                            .debug_bounds(id)
+                            .unwrap_or_else(|| panic!("expected scrolled element {id}"));
+                    }
+                }
+                scx.simulate_click(bounds.center(), Modifiers::none());
+                scx.run_until_parked();
+            };
+
+            // Appearance: verify solid color swatch size matches CONTROL_HEIGHT and pick Blue (#89B4FA) for accent.
+            click_id(&mut scx, "settings-nav-appearance");
+            let accent_swatch = scx
+                .debug_bounds("settings-color-swatch-accent")
+                .expect("accent color swatch");
+            assert_eq!(accent_swatch.size.height, components::CONTROL_HEIGHT);
+            assert_eq!(accent_swatch.size.width, components::CONTROL_HEIGHT);
+            click_id(&mut scx, "settings-color-swatch-accent");
+            click_id(&mut scx, "settings-palette-swatch-89B4FA");
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(view.config.appearance.accent, "#89B4FA");
+                })
+                .unwrap();
+            assert_eq!(
+                Config::load(Some(&cfg_dir)).unwrap().appearance.accent,
+                "#89B4FA"
+            );
+
+            // Viewer: toggle line numbers and include_bookmarks (live updates parent Workspace filter pane!).
+            click_id(&mut scx, "settings-nav-viewer");
+            click_id(&mut scx, "settings-viewer-line-numbers");
+            click_id(&mut scx, "settings-viewer-include-bookmarks");
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert!(!view.config.viewer.line_numbers);
+                    assert!(!view.config.viewer.include_bookmarks);
+                    assert!(view.tabs[0].results.visible.is_empty());
+                })
+                .unwrap();
+
+            // Search: switch default mode to Literal, toggle preset mode via Literal button, and add a preset.
+            click_id(&mut scx, "settings-nav-search");
+            click_id(&mut scx, "settings-search-mode-literal");
+            click_id(&mut scx, "settings-preset-mode-lit-0");
+            click_id(&mut scx, "settings-preset-add");
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(view.config.search.mode, SearchMode::Literal);
+                    assert_eq!(view.config.search.presets[0].mode, SearchMode::Literal);
+                    assert_eq!(view.config.search.presets.len(), 4);
+                    assert_eq!(view.filtered_presets.len(), 4);
+                })
+                .unwrap();
+
+            // Window: toggle status bar visibility.
+            click_id(&mut scx, "settings-nav-window");
+            click_id(&mut scx, "settings-window-status-bar");
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert!(!view.config.window.show_status_bar);
+                })
+                .unwrap();
+
+            // Files: toggle save_session and add a favorite entry.
+            click_id(&mut scx, "settings-nav-files");
+            click_id(&mut scx, "settings-files-save-session");
+            click_id(&mut scx, "settings-fav-add");
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert!(view.config.files.save_session);
+                    assert_eq!(view.config.files.favorites.len(), 1);
+                })
+                .unwrap();
+
+            // Keyboard: filter shortcuts for open_settings, verify Context height matches Key Sequence height, and rebind live.
+            click_id(&mut scx, "settings-nav-keyboard");
+            click_id(&mut scx, "settings-kb-filter");
+            scx.simulate_input("open_settings");
+            scx.run_until_parked();
+            let ctx_bounds = scx
+                .debug_bounds("settings-kb-context-1")
+                .expect("keyboard context badge");
+            let keys_box_bounds = scx
+                .debug_bounds("settings-kb-keys-1-box")
+                .expect("keyboard keys input container");
+            assert_eq!(ctx_bounds.size.height, components::CONTROL_HEIGHT);
+            assert_eq!(ctx_bounds.size.height, keys_box_bounds.size.height);
+            let select_all = if cfg!(target_os = "macos") {
+                "cmd-a"
+            } else {
+                "ctrl-a"
+            };
+            click_id(&mut scx, "settings-kb-keys-1");
+            scx.simulate_keystrokes(select_all);
+            scx.simulate_input("secondary-;");
+            scx.run_until_parked();
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(view.config.keyboard.bindings[1].keys, "secondary-;");
+                    #[cfg(target_os = "macos")]
+                    assert_eq!(
+                        view.theme.shortcut(Command::OpenSettings).as_deref(),
+                        Some("⌘;")
+                    );
+                    #[cfg(not(target_os = "macos"))]
+                    assert_eq!(
+                        view.theme.shortcut(Command::OpenSettings).as_deref(),
+                        Some("Ctrl+;")
+                    );
+                })
+                .unwrap();
+
+            // Reset Appearance back to defaults and verify only Appearance reset.
+            click_id(&mut scx, "settings-nav-appearance");
+            click_id(&mut scx, "settings-reset-section");
+            let reloaded = Config::load(Some(&cfg_dir)).unwrap();
+            assert_eq!(reloaded.appearance, Config::defaults().appearance);
+            assert!(!reloaded.viewer.line_numbers);
+            assert_eq!(reloaded.search.mode, SearchMode::Literal);
+            assert!(!reloaded.window.show_status_bar);
+            assert_eq!(reloaded.files.favorites.len(), 1);
+            assert_eq!(reloaded.keyboard.bindings[1].keys, "secondary-;");
+        }
     }
 }

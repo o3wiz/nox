@@ -7,6 +7,9 @@ use std::time::Duration;
 
 pub const TOOLTIP_DELAY: Duration = Duration::from_millis(220);
 
+/// Standard height for single-line settings inputs, badges, and swatch buttons.
+pub const CONTROL_HEIGHT: Pixels = px(28.0);
+
 /// Floating tooltip pairing a concise action label with an optional keyboard shortcut keycap.
 pub struct Tooltip {
     label: SharedString,
@@ -204,6 +207,126 @@ pub fn toolbar_divider(theme: &Theme) -> Div {
         .mx_1()
         .flex_shrink_0()
         .bg(theme.border)
+}
+
+/// Compact pill toggle switch for boolean settings.
+pub fn toggle_switch(id: impl Into<ElementId>, checked: bool, theme: &Theme) -> Stateful<Div> {
+    let track_bg = if checked {
+        theme.accent
+    } else {
+        theme.elevated
+    };
+    let track_border = if checked { theme.accent } else { theme.border };
+    let thumb_bg = if checked {
+        theme.on_accent
+    } else {
+        theme.muted
+    };
+    let hover_border = if checked {
+        theme.accent
+    } else {
+        theme.accent_border
+    };
+
+    div()
+        .id(id)
+        .w(px(34.0))
+        .h(px(18.0))
+        .px(px(2.0))
+        .flex_shrink_0()
+        .rounded_full()
+        .border_1()
+        .border_color(track_border)
+        .bg(track_bg)
+        .flex()
+        .items_center()
+        .when(checked, |el| el.justify_end())
+        .when(!checked, |el| el.justify_start())
+        .cursor_pointer()
+        .hover(move |s| s.border_color(hover_border))
+        .child(div().size(px(12.0)).rounded_full().bg(thumb_bg))
+}
+
+/// Compact pill button for segmented controls (e.g. `Regex` / `Literal`).
+pub fn segmented_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let (bg, border, fg, hover_bg) = if active {
+        (
+            theme.accent_subtle,
+            theme.accent_border,
+            theme.accent,
+            theme.accent_subtle,
+        )
+    } else {
+        (
+            gpui::transparent_black(),
+            gpui::transparent_black(),
+            theme.muted,
+            theme.hover,
+        )
+    };
+    let hover_fg = if active {
+        theme.accent
+    } else {
+        theme.foreground
+    };
+
+    div()
+        .id(id)
+        .h(px(24.0))
+        .px_2()
+        .rounded_sm()
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_size(theme.xs_size)
+        .font_weight(if active {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(fg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+        .child(label.into())
+}
+
+/// Solid full-bleed color swatch button used in Highlighting rows and Appearance color grids.
+pub fn color_swatch_badge(
+    id: impl Into<ElementId>,
+    color_hex: &str,
+    active: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let parsed = nox::config::color(color_hex)
+        .map(|hex| rgb_to_hsla(rgb(hex)))
+        .unwrap_or(theme.danger);
+    let border = if active {
+        theme.foreground
+    } else {
+        theme.border
+    };
+    let hover_border = theme.foreground;
+
+    div()
+        .id(id)
+        .size(CONTROL_HEIGHT)
+        .flex_shrink_0()
+        .rounded_md()
+        .when(active, |el| el.border_2())
+        .when(!active, |el| el.border_1())
+        .border_color(border)
+        .bg(parsed)
+        .cursor_pointer()
+        .hover(move |s| s.border_color(hover_border))
 }
 
 /// Human-friendly byte count (`4.2 KB`, `12.8 MB`, `512 B`).

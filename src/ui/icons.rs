@@ -39,6 +39,15 @@ pub enum Icon {
     PanelShrink,
     ZoomIn,
     ZoomOut,
+    Settings,
+    PanelLeft,
+    Palette,
+    Sliders,
+    AppWindow,
+    Keyboard,
+    Trash,
+    RotateCcw,
+    Minus,
 }
 
 impl Icon {
@@ -78,6 +87,15 @@ impl Icon {
         Icon::PanelShrink,
         Icon::ZoomIn,
         Icon::ZoomOut,
+        Icon::Settings,
+        Icon::PanelLeft,
+        Icon::Palette,
+        Icon::Sliders,
+        Icon::AppWindow,
+        Icon::Keyboard,
+        Icon::Trash,
+        Icon::RotateCcw,
+        Icon::Minus,
     ];
 
     pub fn svg_bytes(self) -> &'static [u8] {
@@ -149,6 +167,24 @@ impl Icon {
             Icon::ZoomIn => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.75" cy="10.75" r="6.75"/><line x1="15.8" y1="15.8" x2="20.5" y2="20.5"/><line x1="10.75" y1="8" x2="10.75" y2="13.5"/><line x1="8" y1="10.75" x2="13.5" y2="10.75"/></svg>"##,
 
             Icon::ZoomOut => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.75" cy="10.75" r="6.75"/><line x1="15.8" y1="15.8" x2="20.5" y2="20.5"/><line x1="8" y1="10.75" x2="13.5" y2="10.75"/></svg>"##,
+
+            Icon::Settings => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>"##,
+
+            Icon::PanelLeft => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>"##,
+
+            Icon::Palette => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a9 9 0 1 0 0 18h1.2a2.3 2.3 0 0 0 2.3-2.3c0-.58-.22-1.12-.58-1.52a1.7 1.7 0 0 1 1.28-2.83H18a3 3 0 0 0 3-3A8.35 8.35 0 0 0 12 3Z"/><circle cx="7.5" cy="10.5" r="1" fill="#ffffff" stroke="none"/><circle cx="10.5" cy="7.5" r="1" fill="#ffffff" stroke="none"/><circle cx="14.5" cy="7.5" r="1" fill="#ffffff" stroke="none"/><circle cx="16.5" cy="10.5" r="1" fill="#ffffff" stroke="none"/></svg>"##,
+
+            Icon::Sliders => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="7" x2="20" y2="7"/><circle cx="9" cy="7" r="2" fill="#ffffff"/><line x1="4" y1="12" x2="20" y2="12"/><circle cx="15" cy="12" r="2" fill="#ffffff"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="10" cy="17" r="2" fill="#ffffff"/></svg>"##,
+
+            Icon::AppWindow => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><circle cx="6.5" cy="6.5" r="0.8" fill="#ffffff" stroke="none"/><circle cx="9.5" cy="6.5" r="0.8" fill="#ffffff" stroke="none"/></svg>"##,
+
+            Icon::Keyboard => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="5.5" width="19" height="13" rx="2"/><line x1="6.5" y1="9.5" x2="7.5" y2="9.5"/><line x1="10.5" y1="9.5" x2="11.5" y2="9.5"/><line x1="14.5" y1="9.5" x2="15.5" y2="9.5"/><line x1="17.5" y1="9.5" x2="17.5" y2="9.5"/><line x1="6.5" y1="13" x2="7.5" y2="13"/><line x1="10.5" y1="13" x2="13.5" y2="13"/><line x1="16.5" y1="13" x2="17.5" y2="13"/><line x1="8" y1="15.5" x2="16" y2="15.5"/></svg>"##,
+
+            Icon::Trash => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 7 20 7"/><path d="M9 7V5a1.5 1.5 0 0 1 1.5-1.5h3A1.5 1.5 0 0 1 15 5v2"/><path d="M6.5 7 7.5 19a2 2 0 0 0 2 1.8h5a2 2 0 0 0 2-1.8L17.5 7"/><line x1="10" y1="11" x2="10" y2="16.5"/><line x1="14" y1="11" x2="14" y2="16.5"/></svg>"##,
+
+            Icon::RotateCcw => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>"##,
+
+            Icon::Minus => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="5.5" y1="12" x2="18.5" y2="12"/></svg>"##,
         }
     }
 

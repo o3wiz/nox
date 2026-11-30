@@ -1,0 +1,4396 @@
+use super::{
+    Execute, StatusTone, apply_settings_update, apply_text_input_command,
+    components::{
+        ButtonTone, CONTROL_HEIGHT, TOOLTIP_DELAY, Tooltip, color_swatch_badge, icon_button,
+        segmented_button, toggle_switch,
+    },
+    icons::Icon,
+    keybindings, on_settings_window_closed,
+    theme::{ICON_SM, ICON_XS, Theme, format_shortcut},
+};
+use gpui::{prelude::*, *};
+use gpui_ce_elements::editable_text::{
+    EditableTextState, StringStorage, TextChanged, actions::DEFAULT_INPUT_CONTEXT, text_input,
+};
+use nox::{
+    config::{
+        self, Binding, Command, Config, ConfigSection, HighlightRule, KeyContext,
+        MAX_FILTER_RESIZE_SENSITIVITY, MIN_FILTER_RESIZE_SENSITIVITY, Preset, PresetToggle,
+        SearchMode,
+    },
+    snippet::ParsedSnippet,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    time::Duration,
+};
+
+const SIDEBAR_EXPANDED_WIDTH: f32 = 196.0;
+const SIDEBAR_COLLAPSED_WIDTH: f32 = 48.0;
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
+
+const COLOR_PALETTE: &[(&str, &str)] = &[
+    ("Rose", "#F38BA8"),
+    ("Amber", "#F9D58B"),
+    ("Gold", "#E0AF4B"),
+    ("Peach", "#FAB387"),
+    ("Mint", "#A6E3A1"),
+    ("Teal", "#5EEAD4"),
+    ("Sky", "#38BDF8"),
+    ("Blue", "#89B4FA"),
+    ("Lavender", "#CBA6F7"),
+    ("Pink", "#F5C2E7"),
+    ("Slate", "#8B9BB4"),
+    ("Snow", "#E2E8F0"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum AppearanceColorField {
+    Background,
+    Panel,
+    Foreground,
+    Muted,
+    Accent,
+    Border,
+    Selection,
+    TextSelectionColor,
+    MatchForeground,
+    MatchBackground,
+}
+
+impl AppearanceColorField {
+    const ALL: &'static [AppearanceColorField] = &[
+        Self::Background,
+        Self::Panel,
+        Self::Foreground,
+        Self::Muted,
+        Self::Accent,
+        Self::Border,
+        Self::Selection,
+        Self::TextSelectionColor,
+        Self::MatchForeground,
+        Self::MatchBackground,
+    ];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Background => "background",
+            Self::Panel => "panel",
+            Self::Foreground => "foreground",
+            Self::Muted => "muted",
+            Self::Accent => "accent",
+            Self::Border => "border",
+            Self::Selection => "selection",
+            Self::TextSelectionColor => "text-selection-color",
+            Self::MatchForeground => "match-foreground",
+            Self::MatchBackground => "match-background",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Background => "Background",
+            Self::Panel => "Panel surface",
+            Self::Foreground => "Primary text",
+            Self::Muted => "Muted text",
+            Self::Accent => "Accent",
+            Self::Border => "Border",
+            Self::Selection => "Line selection",
+            Self::TextSelectionColor => "Text selection",
+            Self::MatchForeground => "Match text",
+            Self::MatchBackground => "Match highlight",
+        }
+    }
+
+    fn get(self, config: &Config) -> &str {
+        let a = &config.appearance;
+        match self {
+            Self::Background => &a.background,
+            Self::Panel => &a.panel,
+            Self::Foreground => &a.foreground,
+            Self::Muted => &a.muted,
+            Self::Accent => &a.accent,
+            Self::Border => &a.border,
+            Self::Selection => &a.selection,
+            Self::TextSelectionColor => &a.text_selection_color,
+            Self::MatchForeground => &a.match_foreground,
+            Self::MatchBackground => &a.match_background,
+        }
+    }
+
+    fn set(self, config: &mut Config, value: String) {
+        let a = &mut config.appearance;
+        match self {
+            Self::Background => a.background = value,
+            Self::Panel => a.panel = value,
+            Self::Foreground => a.foreground = value,
+            Self::Muted => a.muted = value,
+            Self::Accent => a.accent = value,
+            Self::Border => a.border = value,
+            Self::Selection => a.selection = value,
+            Self::TextSelectionColor => a.text_selection_color = value,
+            Self::MatchForeground => a.match_foreground = value,
+            Self::MatchBackground => a.match_background = value,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum FieldKey {
+    HighlightName(usize),
+    HighlightPattern(usize),
+    HighlightColor(usize),
+    UiFontFamily,
+    UiFontSize,
+    FontFamily,
+    FontSize,
+    ColorToken(AppearanceColorField),
+    TextSelectionOpacity,
+    OverviewWidth,
+    LineHeight,
+    TabWidth,
+    MaxDisplayChars,
+    PollIntervalMs,
+    CursorSurroundingLines,
+    ContextLines,
+    MaxResults,
+    PresetName(usize),
+    PresetExpr(usize),
+    PresetSelectText(usize),
+    WindowTitle,
+    WindowWidth,
+    WindowHeight,
+    ResultsHeight,
+    FilterResizeSensitivity,
+    RecentLimit,
+    StateFile,
+    FavoritePath(usize),
+    StartupPath(usize),
+    BindingKeys(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColorPickerTarget {
+    Highlight(usize),
+    Appearance(AppearanceColorField),
+}
+
+struct FieldSlot {
+    state: Entity<EditableTextState>,
+    last_version: u16,
+    _subscriptions: Vec<Subscription>,
+}
+
+struct NewBindingDraft {
+    action_index: usize,
+    context_index: usize,
+    keys: Entity<EditableTextState>,
+    error: Option<String>,
+}
+
+pub struct SettingsModal {
+    config: Config,
+    theme: Theme,
+    config_dir: Option<PathBuf>,
+    active_section: ConfigSection,
+    sidebar_collapsed: bool,
+    focus_handle: FocusHandle,
+    content_scroll: ScrollHandle,
+    hl_table_scroll: ScrollHandle,
+    fields: HashMap<FieldKey, FieldSlot>,
+    field_errors: HashMap<FieldKey, String>,
+    active_color_picker: Option<ColorPickerTarget>,
+    keyboard_filter: Entity<EditableTextState>,
+    new_binding: Option<NewBindingDraft>,
+    pending_persist: HashSet<ConfigSection>,
+    persist_task: Option<Task<()>>,
+    status_notice: Option<(StatusTone, String)>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl SettingsModal {
+    pub fn new(
+        config: Config,
+        config_dir: Option<PathBuf>,
+        initial_section: ConfigSection,
+        sidebar_collapsed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let theme = Theme::from_config(&config, cx);
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+        let keyboard_filter = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
+        let subscriptions = vec![
+            cx.subscribe_in(&keyboard_filter, window, |_, _, _: &TextChanged, _, cx| {
+                cx.notify();
+            }),
+            cx.on_focus_lost(window, |this, window, cx| {
+                this.focus_handle.focus(window, cx);
+            }),
+            cx.on_app_quit(|this, cx| {
+                let dirty = this.take_pending_persist();
+                if !dirty.is_empty() {
+                    let _ = apply_settings_update(this.config.clone(), dirty, true, cx);
+                }
+                async {}
+            }),
+            cx.on_release(|this, cx| {
+                let dirty = this.take_pending_persist();
+                if !dirty.is_empty() {
+                    let _ = apply_settings_update(this.config.clone(), dirty, true, cx);
+                }
+                on_settings_window_closed(this.active_section, this.sidebar_collapsed, cx);
+            }),
+        ];
+
+        let mut this = Self {
+            config,
+            theme,
+            config_dir,
+            active_section: initial_section,
+            sidebar_collapsed,
+            focus_handle,
+            content_scroll: ScrollHandle::new(),
+            hl_table_scroll: ScrollHandle::new(),
+            fields: HashMap::new(),
+            field_errors: HashMap::new(),
+            active_color_picker: None,
+            keyboard_filter,
+            new_binding: None,
+            pending_persist: HashSet::new(),
+            persist_task: None,
+            status_notice: None,
+            _subscriptions: subscriptions,
+        };
+        this.rebuild_section_fields(window, cx);
+        this
+    }
+
+    #[cfg(test)]
+    pub fn active_section(&self) -> ConfigSection {
+        self.active_section
+    }
+
+    #[cfg(test)]
+    pub fn sidebar_collapsed(&self) -> bool {
+        self.sidebar_collapsed
+    }
+
+    fn take_pending_persist(&mut self) -> Vec<ConfigSection> {
+        self.persist_task = None;
+        self.pending_persist.drain().collect()
+    }
+
+    pub fn focused_text_input(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<Entity<EditableTextState>> {
+        if self.active_section == ConfigSection::Keyboard
+            && self
+                .keyboard_filter
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            return Some(self.keyboard_filter.clone());
+        }
+        if let Some(draft) = &self.new_binding
+            && draft.keys.read(cx).focus_handle(cx).is_focused(window)
+        {
+            return Some(draft.keys.clone());
+        }
+        self.fields
+            .values()
+            .find(|slot| slot.state.read(cx).focus_handle(cx).is_focused(window))
+            .map(|slot| slot.state.clone())
+    }
+
+    fn handle_action(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        match command {
+            Command::CloseSettings => self.handle_escape(window, cx),
+            Command::OpenSettings | Command::CloseTab => self.close_window(window, cx),
+            Command::Quit => {
+                self.flush_pending_persist(cx);
+                cx.quit();
+            }
+            Command::MoveToLineStart
+            | Command::MoveToLineEnd
+            | Command::SelectToLineStart
+            | Command::SelectToLineEnd
+            | Command::DeleteToLineStart
+            | Command::DeleteToLineEnd => {
+                if let Some(input) = self.focused_text_input(window, cx) {
+                    apply_text_input_command(&input, command, window, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_color_picker.take().is_some() {
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.new_binding.take().is_some() {
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        self.close_window(window, cx);
+    }
+
+    fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_pending_persist(cx);
+        on_settings_window_closed(self.active_section, self.sidebar_collapsed, cx);
+        window.remove_window();
+    }
+
+    fn dispatch_update(
+        &mut self,
+        dirty_sections: Vec<ConfigSection>,
+        persist_now: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match apply_settings_update(self.config.clone(), dirty_sections, persist_now, cx) {
+            Ok(()) => {
+                if persist_now && self.config_dir.is_some() {
+                    self.status_notice = Some((StatusTone::Success, "Saved".to_owned()));
+                }
+                true
+            }
+            Err(error) => {
+                self.status_notice = Some((StatusTone::Error, format!("Save failed: {error}")));
+                false
+            }
+        }
+    }
+
+    pub fn flush_pending_persist(&mut self, cx: &mut Context<Self>) {
+        let dirty_sections = self.take_pending_persist();
+        if dirty_sections.is_empty() {
+            return;
+        }
+        self.dispatch_update(dirty_sections, true, cx);
+        cx.notify();
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        cx.notify();
+    }
+
+    fn select_section(
+        &mut self,
+        section: ConfigSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_section == section {
+            return;
+        }
+        self.flush_pending_persist(cx);
+        self.active_section = section;
+        self.active_color_picker = None;
+        self.new_binding = None;
+        self.content_scroll.set_offset(point(px(0.), px(0.)));
+        self.hl_table_scroll.set_offset(point(px(0.), px(0.)));
+        self.rebuild_section_fields(window, cx);
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn reset_active_section(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let section = self.active_section;
+        self.config.reset_section(section);
+        self.active_color_picker = None;
+        self.new_binding = None;
+        self.refresh_theme(cx);
+        self.rebuild_section_fields(window, cx);
+        if self.emit_change(section, true, cx) {
+            self.status_notice = Some((
+                StatusTone::Success,
+                format!("Reset {} to defaults", section_label(section)),
+            ));
+        }
+        cx.notify();
+    }
+
+    fn refresh_theme(&mut self, cx: &App) {
+        self.theme = Theme::from_config(&self.config, cx);
+    }
+
+    fn emit_change(
+        &mut self,
+        section: ConfigSection,
+        persist_now: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if persist_now {
+            self.pending_persist.remove(&section);
+            if self.pending_persist.is_empty() {
+                self.persist_task = None;
+            }
+            self.dispatch_update(vec![section], true, cx)
+        } else {
+            self.pending_persist.insert(section);
+            let ok = self.dispatch_update(vec![section], false, cx);
+            self.persist_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SAVE_DEBOUNCE).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.flush_pending_persist(cx);
+                });
+            }));
+            ok
+        }
+    }
+
+    fn insert_field(
+        &mut self,
+        key: FieldKey,
+        initial: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = cx.new(|cx| EditableTextState::new(StringStorage::from(initial), cx));
+        let last_version = state.read(cx).version();
+        let focus = state.read(cx).focus_handle(cx);
+        let sub_change = cx.subscribe_in(&state, window, move |this, _, _: &TextChanged, w, cx| {
+            this.on_field_changed(key, w, cx);
+        });
+        let sub_blur = cx.on_blur(&focus, window, |this, _, cx| {
+            this.flush_pending_persist(cx);
+        });
+        self.fields.insert(
+            key,
+            FieldSlot {
+                state,
+                last_version,
+                _subscriptions: vec![sub_change, sub_blur],
+            },
+        );
+    }
+
+    fn set_field_silently(&mut self, key: FieldKey, value: &str, cx: &mut Context<Self>) {
+        if let Some(slot) = self.fields.get_mut(&key) {
+            let version = slot.state.update(cx, |state, cx| {
+                if state.as_str() != value {
+                    state.emplace(value, cx);
+                }
+                state.version()
+            });
+            slot.last_version = version;
+        }
+        self.field_errors.remove(&key);
+    }
+
+    fn rebuild_section_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fields.clear();
+        self.field_errors.clear();
+        match self.active_section {
+            ConfigSection::Highlighting => {
+                let rules = self.config.highlighting.rules.clone();
+                for (index, rule) in rules.into_iter().enumerate() {
+                    self.insert_field(FieldKey::HighlightName(index), rule.name, window, cx);
+                    self.insert_field(FieldKey::HighlightPattern(index), rule.pattern, window, cx);
+                    self.insert_field(FieldKey::HighlightColor(index), rule.color, window, cx);
+                }
+            }
+            ConfigSection::Appearance => {
+                let a = self.config.appearance.clone();
+                self.insert_field(FieldKey::UiFontFamily, a.ui_font_family, window, cx);
+                self.insert_field(
+                    FieldKey::UiFontSize,
+                    format_float(a.ui_font_size),
+                    window,
+                    cx,
+                );
+                self.insert_field(FieldKey::FontFamily, a.font_family, window, cx);
+                self.insert_field(FieldKey::FontSize, format_float(a.font_size), window, cx);
+                self.insert_field(
+                    FieldKey::TextSelectionOpacity,
+                    format!("{:.2}", a.text_selection_opacity),
+                    window,
+                    cx,
+                );
+                for token in AppearanceColorField::ALL {
+                    let val = token.get(&self.config).to_owned();
+                    self.insert_field(FieldKey::ColorToken(*token), val, window, cx);
+                }
+            }
+            ConfigSection::Viewer => {
+                let v = self.config.viewer.clone();
+                self.insert_field(
+                    FieldKey::OverviewWidth,
+                    format_float(v.overview_width),
+                    window,
+                    cx,
+                );
+                self.insert_field(
+                    FieldKey::LineHeight,
+                    format_float(v.line_height),
+                    window,
+                    cx,
+                );
+                self.insert_field(FieldKey::TabWidth, v.tab_width.to_string(), window, cx);
+                self.insert_field(
+                    FieldKey::MaxDisplayChars,
+                    v.max_display_chars.to_string(),
+                    window,
+                    cx,
+                );
+                self.insert_field(
+                    FieldKey::PollIntervalMs,
+                    v.poll_interval_ms.to_string(),
+                    window,
+                    cx,
+                );
+                self.insert_field(
+                    FieldKey::CursorSurroundingLines,
+                    v.cursor_surrounding_lines.to_string(),
+                    window,
+                    cx,
+                );
+            }
+            ConfigSection::Search => {
+                let s = self.config.search.clone();
+                self.insert_field(
+                    FieldKey::ContextLines,
+                    s.context_lines.to_string(),
+                    window,
+                    cx,
+                );
+                self.insert_field(FieldKey::MaxResults, s.max_results.to_string(), window, cx);
+                for (index, preset) in s.presets.into_iter().enumerate() {
+                    let expr = preset
+                        .snippet
+                        .clone()
+                        .or(preset.pattern.clone())
+                        .unwrap_or_default();
+                    let select_text = preset.select_text.unwrap_or_default();
+                    self.insert_field(FieldKey::PresetName(index), preset.name, window, cx);
+                    self.insert_field(FieldKey::PresetExpr(index), expr, window, cx);
+                    self.insert_field(FieldKey::PresetSelectText(index), select_text, window, cx);
+                }
+            }
+            ConfigSection::Window => {
+                let w = self.config.window.clone();
+                self.insert_field(FieldKey::WindowTitle, w.title, window, cx);
+                self.insert_field(FieldKey::WindowWidth, format_float(w.width), window, cx);
+                self.insert_field(FieldKey::WindowHeight, format_float(w.height), window, cx);
+                self.insert_field(
+                    FieldKey::ResultsHeight,
+                    format_float(w.results_height),
+                    window,
+                    cx,
+                );
+                self.insert_field(
+                    FieldKey::FilterResizeSensitivity,
+                    format!("{:.1}", w.filter_resize_sensitivity),
+                    window,
+                    cx,
+                );
+            }
+            ConfigSection::Files => {
+                let f = self.config.files.clone();
+                self.insert_field(
+                    FieldKey::RecentLimit,
+                    f.recent_limit.to_string(),
+                    window,
+                    cx,
+                );
+                self.insert_field(
+                    FieldKey::StateFile,
+                    f.state_file.unwrap_or_default(),
+                    window,
+                    cx,
+                );
+                for (index, path) in f.favorites.into_iter().enumerate() {
+                    self.insert_field(FieldKey::FavoritePath(index), path, window, cx);
+                }
+                for (index, path) in f.startup.into_iter().enumerate() {
+                    self.insert_field(FieldKey::StartupPath(index), path, window, cx);
+                }
+            }
+            ConfigSection::Keyboard => {
+                let bindings = self.config.keyboard.bindings.clone();
+                for (index, binding) in bindings.into_iter().enumerate() {
+                    self.insert_field(FieldKey::BindingKeys(index), binding.keys, window, cx);
+                }
+            }
+        }
+    }
+
+    fn on_field_changed(&mut self, key: FieldKey, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(slot) = self.fields.get_mut(&key) else {
+            return;
+        };
+        let (version, raw_text) = {
+            let state = slot.state.read(cx);
+            (state.version(), state.as_str().to_owned())
+        };
+        if version == slot.last_version {
+            return;
+        }
+        slot.last_version = version;
+        let text = raw_text.replace(['\r', '\n'], "");
+        if text != raw_text {
+            self.set_field_silently(key, &text, cx);
+        }
+
+        match self.apply_field_text(key, &text, cx) {
+            Ok(Some(section)) => {
+                self.field_errors.remove(&key);
+                if matches!(section, ConfigSection::Appearance | ConfigSection::Keyboard) {
+                    self.refresh_theme(cx);
+                }
+                self.emit_change(section, false, cx);
+            }
+            Ok(None) => {
+                self.field_errors.remove(&key);
+            }
+            Err(error) => {
+                self.field_errors.insert(key, error);
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_field_text(
+        &mut self,
+        key: FieldKey,
+        text: &str,
+        _cx: &App,
+    ) -> Result<Option<ConfigSection>, String> {
+        let trimmed = text.trim();
+        match key {
+            FieldKey::HighlightName(index) => {
+                let Some(rule) = self.config.highlighting.rules.get_mut(index) else {
+                    return Ok(None);
+                };
+                rule.name = text.to_owned();
+                Ok(Some(ConfigSection::Highlighting))
+            }
+            FieldKey::HighlightPattern(index) => {
+                let Some(rule) = self.config.highlighting.rules.get(index) else {
+                    return Ok(None);
+                };
+                regex::RegexBuilder::new(text)
+                    .case_insensitive(!rule.case_sensitive)
+                    .build()
+                    .map_err(|err| format!("Invalid regex: {err}"))?;
+                self.config.highlighting.rules[index].pattern = text.to_owned();
+                Ok(Some(ConfigSection::Highlighting))
+            }
+            FieldKey::HighlightColor(index) => {
+                if index >= self.config.highlighting.rules.len() {
+                    return Ok(None);
+                }
+                config::color(trimmed).map_err(|_| "Expected #RRGGBB color".to_owned())?;
+                self.config.highlighting.rules[index].color = trimmed.to_ascii_uppercase();
+                Ok(Some(ConfigSection::Highlighting))
+            }
+            FieldKey::UiFontFamily => {
+                if trimmed.is_empty() {
+                    return Err("Font family cannot be empty".to_owned());
+                }
+                self.config.appearance.ui_font_family = trimmed.to_owned();
+                Ok(Some(ConfigSection::Appearance))
+            }
+            FieldKey::UiFontSize => {
+                let val = parse_f32_range(trimmed, 8.0, 32.0, "UI font size")?;
+                self.config.appearance.ui_font_size = val;
+                Ok(Some(ConfigSection::Appearance))
+            }
+            FieldKey::FontFamily => {
+                if trimmed.is_empty() {
+                    return Err("Font family cannot be empty".to_owned());
+                }
+                self.config.appearance.font_family = trimmed.to_owned();
+                Ok(Some(ConfigSection::Appearance))
+            }
+            FieldKey::FontSize => {
+                let val = parse_f32_range(trimmed, 8.0, 32.0, "Mono font size")?;
+                self.config.appearance.font_size = val;
+                Ok(Some(ConfigSection::Appearance))
+            }
+            FieldKey::ColorToken(token) => {
+                config::color(trimmed).map_err(|_| "Expected #RRGGBB color".to_owned())?;
+                token.set(&mut self.config, trimmed.to_ascii_uppercase());
+                Ok(Some(ConfigSection::Appearance))
+            }
+            FieldKey::TextSelectionOpacity => {
+                let val = parse_f32_range(trimmed, 0.0, 1.0, "Opacity")?;
+                self.config.appearance.text_selection_opacity = val;
+                Ok(Some(ConfigSection::Appearance))
+            }
+            FieldKey::OverviewWidth => {
+                let val = parse_f32_range(trimmed, 8.0, 64.0, "Overview width")?;
+                self.config.viewer.overview_width = val;
+                Ok(Some(ConfigSection::Viewer))
+            }
+            FieldKey::LineHeight => {
+                let val = parse_f32_range(trimmed, 16.0, 64.0, "Line height")?;
+                self.config.viewer.line_height = val;
+                Ok(Some(ConfigSection::Viewer))
+            }
+            FieldKey::TabWidth => {
+                let val = parse_usize_range(trimmed, 1, 16, "Tab width")?;
+                self.config.viewer.tab_width = val;
+                Ok(Some(ConfigSection::Viewer))
+            }
+            FieldKey::MaxDisplayChars => {
+                let val = parse_usize_range(trimmed, 256, 1_000_000, "Max display chars")?;
+                self.config.viewer.max_display_chars = val;
+                Ok(Some(ConfigSection::Viewer))
+            }
+            FieldKey::PollIntervalMs => {
+                let val = parse_u64_range(trimmed, 100, 60_000, "Poll interval")?;
+                self.config.viewer.poll_interval_ms = val;
+                Ok(Some(ConfigSection::Viewer))
+            }
+            FieldKey::CursorSurroundingLines => {
+                let val = parse_usize_range(trimmed, 0, 1000, "Surrounding lines")?;
+                self.config.viewer.cursor_surrounding_lines = val;
+                Ok(Some(ConfigSection::Viewer))
+            }
+            FieldKey::ContextLines => {
+                let val = parse_usize_range(trimmed, 0, 100, "Context lines")?;
+                self.config.search.context_lines = val;
+                Ok(Some(ConfigSection::Search))
+            }
+            FieldKey::MaxResults => {
+                let val = parse_usize_range(trimmed, 1, 10_000_000, "Max results")?;
+                self.config.search.max_results = val;
+                Ok(Some(ConfigSection::Search))
+            }
+            FieldKey::PresetName(index) => {
+                let Some(preset) = self.config.search.presets.get_mut(index) else {
+                    return Ok(None);
+                };
+                preset.name = text.to_owned();
+                Ok(Some(ConfigSection::Search))
+            }
+            FieldKey::PresetExpr(index) => {
+                let Some(existing) = self.config.search.presets.get(index).cloned() else {
+                    return Ok(None);
+                };
+                let mut candidate = existing;
+                if candidate.is_snippet() {
+                    candidate.snippet = Some(text.to_owned());
+                    candidate.pattern = None;
+                } else {
+                    candidate.pattern = Some(text.to_owned());
+                    candidate.snippet = None;
+                }
+                validate_preset(&candidate)?;
+                self.config.search.presets[index] = candidate;
+                Ok(Some(ConfigSection::Search))
+            }
+            FieldKey::PresetSelectText(index) => {
+                let Some(preset) = self.config.search.presets.get_mut(index) else {
+                    return Ok(None);
+                };
+                if preset.is_snippet() {
+                    preset.select_text = None;
+                    return Ok(None);
+                }
+                preset.select_text = if text.is_empty() {
+                    None
+                } else {
+                    Some(text.to_owned())
+                };
+                Ok(Some(ConfigSection::Search))
+            }
+            FieldKey::WindowTitle => {
+                self.config.window.title = text.to_owned();
+                Ok(Some(ConfigSection::Window))
+            }
+            FieldKey::WindowWidth => {
+                let val = parse_f32_range(trimmed, 640.0, 7680.0, "Width")?;
+                self.config.window.width = val;
+                Ok(Some(ConfigSection::Window))
+            }
+            FieldKey::WindowHeight => {
+                let val = parse_f32_range(trimmed, 480.0, 4320.0, "Height")?;
+                self.config.window.height = val;
+                Ok(Some(ConfigSection::Window))
+            }
+            FieldKey::ResultsHeight => {
+                let val = parse_f32_range(trimmed, 100.0, 1200.0, "Results height")?;
+                self.config.window.results_height = val;
+                Ok(Some(ConfigSection::Window))
+            }
+            FieldKey::FilterResizeSensitivity => {
+                let val = parse_f32_range(
+                    trimmed,
+                    MIN_FILTER_RESIZE_SENSITIVITY,
+                    MAX_FILTER_RESIZE_SENSITIVITY,
+                    "Sensitivity",
+                )?;
+                self.config.window.filter_resize_sensitivity = val;
+                Ok(Some(ConfigSection::Window))
+            }
+            FieldKey::RecentLimit => {
+                let val = parse_usize_range(trimmed, 0, 1000, "Recent limit")?;
+                self.config.files.recent_limit = val;
+                Ok(Some(ConfigSection::Files))
+            }
+            FieldKey::StateFile => {
+                self.config.files.state_file = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                };
+                Ok(Some(ConfigSection::Files))
+            }
+            FieldKey::FavoritePath(index) => {
+                let Some(entry) = self.config.files.favorites.get_mut(index) else {
+                    return Ok(None);
+                };
+                *entry = text.to_owned();
+                Ok(Some(ConfigSection::Files))
+            }
+            FieldKey::StartupPath(index) => {
+                let Some(entry) = self.config.files.startup.get_mut(index) else {
+                    return Ok(None);
+                };
+                *entry = text.to_owned();
+                Ok(Some(ConfigSection::Files))
+            }
+            FieldKey::BindingKeys(index) => {
+                if index >= self.config.keyboard.bindings.len() {
+                    return Ok(None);
+                }
+                if trimmed.is_empty() {
+                    return Err("Key sequence cannot be empty".to_owned());
+                }
+                let mut candidate = self.config.clone();
+                candidate.keyboard.bindings[index].keys = trimmed.to_owned();
+                candidate.validate().map_err(|err| err.to_string())?;
+                keybindings(&candidate).map_err(|err| format!("Invalid keystroke: {err}"))?;
+                self.config.keyboard.bindings[index].keys = trimmed.to_owned();
+                Ok(Some(ConfigSection::Keyboard))
+            }
+        }
+    }
+
+    fn apply_palette_color(
+        &mut self,
+        target: ColorPickerTarget,
+        hex: &str,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            ColorPickerTarget::Highlight(index) => {
+                if let Some(rule) = self.config.highlighting.rules.get_mut(index) {
+                    rule.color = hex.to_owned();
+                    self.set_field_silently(FieldKey::HighlightColor(index), hex, cx);
+                    self.active_color_picker = None;
+                    self.emit_change(ConfigSection::Highlighting, true, cx);
+                }
+            }
+            ColorPickerTarget::Appearance(token) => {
+                token.set(&mut self.config, hex.to_owned());
+                self.set_field_silently(FieldKey::ColorToken(token), hex, cx);
+                self.active_color_picker = None;
+                self.refresh_theme(cx);
+                self.emit_change(ConfigSection::Appearance, true, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn add_highlight_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next_index = self.config.highlighting.rules.len();
+        let color = COLOR_PALETTE[next_index % COLOR_PALETTE.len()].1.to_owned();
+        self.config.highlighting.rules.push(HighlightRule {
+            name: format!("Rule {}", next_index + 1),
+            pattern: r"\bINFO\b".to_owned(),
+            color,
+            case_sensitive: false,
+        });
+        self.active_color_picker = None;
+        self.rebuild_section_fields(window, cx);
+        if let Some(slot) = self.fields.get(&FieldKey::HighlightName(next_index)) {
+            slot.state.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        cx.on_next_frame(window, |this, _, cx| {
+            let max_y = this.hl_table_scroll.max_offset().y;
+            this.hl_table_scroll.set_offset(point(px(0.), -max_y));
+            cx.notify();
+        });
+        self.emit_change(ConfigSection::Highlighting, true, cx);
+        cx.notify();
+    }
+
+    fn move_highlight_rule(
+        &mut self,
+        index: usize,
+        up: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let len = self.config.highlighting.rules.len();
+        let target = if up {
+            if index == 0 {
+                return;
+            }
+            index - 1
+        } else {
+            if index + 1 >= len {
+                return;
+            }
+            index + 1
+        };
+        self.config.highlighting.rules.swap(index, target);
+        self.active_color_picker = None;
+        self.rebuild_section_fields(window, cx);
+        self.emit_change(ConfigSection::Highlighting, true, cx);
+        cx.notify();
+    }
+
+    fn delete_highlight_rule(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.config.highlighting.rules.len() {
+            return;
+        }
+        self.config.highlighting.rules.remove(index);
+        self.active_color_picker = None;
+        self.rebuild_section_fields(window, cx);
+        self.emit_change(ConfigSection::Highlighting, true, cx);
+        cx.notify();
+    }
+
+    fn add_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next_index = self.config.search.presets.len();
+        self.config.search.presets.push(Preset {
+            name: format!("Preset {}", next_index + 1),
+            pattern: Some("error".to_owned()),
+            snippet: None,
+            mode: SearchMode::Regex,
+            highlight_match: true,
+            match_case: PresetToggle::Leave,
+            whole_word: PresetToggle::Leave,
+            select_text: None,
+        });
+        self.rebuild_section_fields(window, cx);
+        if let Some(slot) = self.fields.get(&FieldKey::PresetName(next_index)) {
+            slot.state.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        self.emit_change(ConfigSection::Search, true, cx);
+        cx.notify();
+    }
+
+    fn move_preset(&mut self, index: usize, up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let len = self.config.search.presets.len();
+        let target = if up {
+            if index == 0 {
+                return;
+            }
+            index - 1
+        } else {
+            if index + 1 >= len {
+                return;
+            }
+            index + 1
+        };
+        self.config.search.presets.swap(index, target);
+        self.rebuild_section_fields(window, cx);
+        self.emit_change(ConfigSection::Search, true, cx);
+        cx.notify();
+    }
+
+    fn delete_preset(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.config.search.presets.len() {
+            return;
+        }
+        self.config.search.presets.remove(index);
+        self.rebuild_section_fields(window, cx);
+        self.emit_change(ConfigSection::Search, true, cx);
+        cx.notify();
+    }
+
+    fn toggle_preset_kind(
+        &mut self,
+        index: usize,
+        make_snippet: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(existing) = self.config.search.presets.get(index).cloned() else {
+            return;
+        };
+        if existing.is_snippet() == make_snippet {
+            return;
+        }
+        let mut candidate = existing;
+        let current_expr = candidate
+            .snippet
+            .clone()
+            .or(candidate.pattern.clone())
+            .unwrap_or_default();
+        if make_snippet {
+            candidate.pattern = None;
+            candidate.snippet = Some(if current_expr.is_empty() {
+                "${1:term}$0".to_owned()
+            } else {
+                current_expr
+            });
+            candidate.select_text = None;
+        } else {
+            candidate.snippet = None;
+            candidate.pattern = Some(current_expr);
+        }
+        if let Err(err) = validate_preset(&candidate) {
+            self.field_errors.insert(FieldKey::PresetExpr(index), err);
+            cx.notify();
+            return;
+        }
+        self.config.search.presets[index] = candidate;
+        self.rebuild_section_fields(window, cx);
+        self.emit_change(ConfigSection::Search, true, cx);
+        cx.notify();
+    }
+
+    fn set_preset_mode(&mut self, index: usize, mode: SearchMode, cx: &mut Context<Self>) {
+        let Some(mut candidate) = self.config.search.presets.get(index).cloned() else {
+            return;
+        };
+        if candidate.mode == mode {
+            return;
+        }
+        candidate.mode = mode;
+        if let Err(err) = validate_preset(&candidate) {
+            self.field_errors.insert(FieldKey::PresetExpr(index), err);
+            cx.notify();
+            return;
+        }
+        self.field_errors.remove(&FieldKey::PresetExpr(index));
+        self.config.search.presets[index] = candidate;
+        self.emit_change(ConfigSection::Search, true, cx);
+        cx.notify();
+    }
+
+    fn cycle_preset_toggle(&mut self, index: usize, is_match_case: bool, cx: &mut Context<Self>) {
+        let Some(mut candidate) = self.config.search.presets.get(index).cloned() else {
+            return;
+        };
+        let next = |current| match current {
+            PresetToggle::Leave => PresetToggle::On,
+            PresetToggle::On => PresetToggle::Off,
+            PresetToggle::Off => PresetToggle::Leave,
+        };
+        if is_match_case {
+            candidate.match_case = next(candidate.match_case);
+        } else {
+            candidate.whole_word = next(candidate.whole_word);
+        }
+        if let Err(err) = validate_preset(&candidate) {
+            self.field_errors.insert(FieldKey::PresetExpr(index), err);
+            cx.notify();
+            return;
+        }
+        self.field_errors.remove(&FieldKey::PresetExpr(index));
+        self.config.search.presets[index] = candidate;
+        self.emit_change(ConfigSection::Search, true, cx);
+        cx.notify();
+    }
+
+    fn add_file_path_entry(
+        &mut self,
+        favorites: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let list = if favorites {
+            &mut self.config.files.favorites
+        } else {
+            &mut self.config.files.startup
+        };
+        let next_index = list.len();
+        list.push(String::new());
+        self.rebuild_section_fields(window, cx);
+        let key = if favorites {
+            FieldKey::FavoritePath(next_index)
+        } else {
+            FieldKey::StartupPath(next_index)
+        };
+        if let Some(slot) = self.fields.get(&key) {
+            slot.state.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        self.emit_change(ConfigSection::Files, true, cx);
+        cx.notify();
+    }
+
+    fn delete_file_path_entry(
+        &mut self,
+        favorites: bool,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let list = if favorites {
+            &mut self.config.files.favorites
+        } else {
+            &mut self.config.files.startup
+        };
+        if index >= list.len() {
+            return;
+        }
+        list.remove(index);
+        self.rebuild_section_fields(window, cx);
+        self.emit_change(ConfigSection::Files, true, cx);
+        cx.notify();
+    }
+
+    fn toggle_new_binding_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.new_binding.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let keys = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
+        keys.read(cx).focus_handle(cx).focus(window, cx);
+        self.new_binding = Some(NewBindingDraft {
+            action_index: 0,
+            context_index: 0,
+            keys,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    fn commit_new_binding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = &mut self.new_binding else {
+            return;
+        };
+        let keys_str = draft.keys.read(cx).as_str().trim().to_owned();
+        if keys_str.is_empty() {
+            draft.error = Some("Enter a key sequence (e.g. secondary-k)".to_owned());
+            cx.notify();
+            return;
+        }
+        let action = Command::ALL[draft.action_index % Command::ALL.len()];
+        let context = KeyContext::ALL[draft.context_index % KeyContext::ALL.len()];
+        let mut candidate = self.config.clone();
+        candidate.keyboard.bindings.push(Binding {
+            keys: keys_str.clone(),
+            context,
+            action,
+        });
+        if let Err(err) = candidate.validate() {
+            draft.error = Some(err.to_string());
+            cx.notify();
+            return;
+        }
+        if let Err(err) = keybindings(&candidate) {
+            draft.error = Some(format!("Invalid keystroke: {err}"));
+            cx.notify();
+            return;
+        }
+        self.config.keyboard.bindings = candidate.keyboard.bindings;
+        self.new_binding = None;
+        self.refresh_theme(cx);
+        self.rebuild_section_fields(window, cx);
+        self.emit_change(ConfigSection::Keyboard, true, cx);
+        cx.notify();
+    }
+
+    fn delete_binding(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.config.keyboard.bindings.len() {
+            return;
+        }
+        self.config.keyboard.bindings.remove(index);
+        self.refresh_theme(cx);
+        self.rebuild_section_fields(window, cx);
+        self.emit_change(ConfigSection::Keyboard, true, cx);
+        cx.notify();
+    }
+
+    fn step_f32(
+        &mut self,
+        key: FieldKey,
+        delta: f32,
+        bounds: std::ops::RangeInclusive<f32>,
+        decimals: usize,
+        field: impl FnOnce(&mut Config) -> &mut f32,
+        cx: &mut Context<Self>,
+    ) {
+        let section = self.active_section;
+        let factor = 10f32.powi(decimals as i32);
+        let slot = field(&mut self.config);
+        let next = ((*slot + delta) * factor).round() / factor;
+        let next = next.clamp(*bounds.start(), *bounds.end());
+        *slot = next;
+        let formatted = if decimals == 0 {
+            format_float(next)
+        } else {
+            format!("{next:.decimals$}")
+        };
+        self.set_field_silently(key, &formatted, cx);
+        if section == ConfigSection::Appearance {
+            self.refresh_theme(cx);
+        }
+        self.emit_change(section, true, cx);
+        cx.notify();
+    }
+
+    fn step_usize(
+        &mut self,
+        key: FieldKey,
+        delta: isize,
+        bounds: std::ops::RangeInclusive<usize>,
+        field: impl FnOnce(&mut Config) -> &mut usize,
+        cx: &mut Context<Self>,
+    ) {
+        let section = self.active_section;
+        let slot = field(&mut self.config);
+        let next = (*slot as isize + delta).clamp(*bounds.start() as isize, *bounds.end() as isize)
+            as usize;
+        *slot = next;
+        self.set_field_silently(key, &next.to_string(), cx);
+        self.emit_change(section, true, cx);
+        cx.notify();
+    }
+
+    fn step_u64(
+        &mut self,
+        key: FieldKey,
+        delta: i64,
+        bounds: std::ops::RangeInclusive<u64>,
+        field: impl FnOnce(&mut Config) -> &mut u64,
+        cx: &mut Context<Self>,
+    ) {
+        let section = self.active_section;
+        let slot = field(&mut self.config);
+        let next =
+            (*slot as i64 + delta).clamp(*bounds.start() as i64, *bounds.end() as i64) as u64;
+        *slot = next;
+        self.set_field_silently(key, &next.to_string(), cx);
+        self.emit_change(section, true, cx);
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_field_input(
+        &self,
+        id: impl Into<ElementId>,
+        selector: String,
+        key: FieldKey,
+        placeholder: &'static str,
+        mono: bool,
+        width: Option<Pixels>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let t = &self.theme;
+        let slot = self.fields.get(&key);
+        let invalid = self.field_errors.contains_key(&key);
+        let focused = slot.is_some_and(|s| s.state.read(cx).focus_handle(cx).is_focused(window));
+        let border = if invalid {
+            t.danger
+        } else if focused {
+            t.accent_border
+        } else {
+            t.border
+        };
+
+        let box_selector = format!("{selector}-box");
+        let mut box_el = div()
+            .debug_selector(move || box_selector.clone())
+            .h(CONTROL_HEIGHT)
+            .px_2()
+            .rounded_md()
+            .bg(t.background)
+            .border_1()
+            .border_color(border)
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .when_some(width, |el, w| el.w(w).flex_shrink_0())
+            .when(width.is_none(), |el| el.flex_1().min_w_0());
+
+        if let Some(slot) = slot {
+            let state = slot.state.clone();
+            box_el = box_el
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |_, _, window, cx| {
+                        state.read(cx).focus_handle(cx).focus(window, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    text_input(id)
+                        .debug_selector(move || selector.clone())
+                        .key_context(format!("{DEFAULT_INPUT_CONTEXT} Settings").as_str())
+                        .state(slot.state.downgrade())
+                        .placeholder(placeholder)
+                        .caret_color(t.accent)
+                        .placeholder_color(t.muted)
+                        .font(if mono {
+                            t.mono_font_spec()
+                        } else {
+                            t.ui_font_spec()
+                        })
+                        .text_size(t.small_size)
+                        .line_height(relative(1.35))
+                        .min_w_0()
+                        .w_full()
+                        .whitespace_nowrap()
+                        .overflow_x_scroll(),
+                );
+        }
+        box_el
+    }
+
+    fn render_stepper(
+        &self,
+        id_prefix: &'static str,
+        key: FieldKey,
+        width: Pixels,
+        on_step: impl Fn(&mut Self, i8, &mut Context<Self>) + Clone + 'static,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let t = &self.theme;
+        let err = self.field_errors.get(&key).cloned();
+        let on_dec = on_step.clone();
+        let on_inc = on_step;
+        div()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id(format!("{id_prefix}-dec"))
+                            .debug_selector(move || format!("settings-{id_prefix}-dec"))
+                            .size(px(26.0))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(t.border)
+                            .bg(t.elevated)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover({
+                                let hover = t.hover;
+                                move |s| s.bg(hover)
+                            })
+                            .child(Icon::Minus.element(px(12.0), t.muted))
+                            .on_click(cx.listener(move |this, _, _, cx| on_dec(this, -1, cx))),
+                    )
+                    .child(self.render_field_input(
+                        format!("{id_prefix}-input"),
+                        format!("settings-{id_prefix}-input"),
+                        key,
+                        "",
+                        true,
+                        Some(width),
+                        window,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id(format!("{id_prefix}-inc"))
+                            .debug_selector(move || format!("settings-{id_prefix}-inc"))
+                            .size(px(26.0))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(t.border)
+                            .bg(t.elevated)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover({
+                                let hover = t.hover;
+                                move |s| s.bg(hover)
+                            })
+                            .child(Icon::Plus.element(px(12.0), t.muted))
+                            .on_click(cx.listener(move |this, _, _, cx| on_inc(this, 1, cx))),
+                    ),
+            )
+            .when_some(err, |el, message| {
+                el.child(
+                    div()
+                        .text_size(t.xs_size)
+                        .text_color(t.danger)
+                        .child(message),
+                )
+            })
+    }
+
+    fn render_palette_strip(
+        &self,
+        target: ColorPickerTarget,
+        current_hex: &str,
+        cx: &Context<Self>,
+    ) -> Div {
+        let t = &self.theme;
+        let mut strip = div()
+            .debug_selector(|| "settings-color-palette".into())
+            .px_3()
+            .py_2()
+            .bg(t.elevated)
+            .border_b_1()
+            .border_color(t.border)
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_1p5()
+            .child(
+                div()
+                    .text_size(t.xs_size)
+                    .text_color(t.muted)
+                    .mr_1()
+                    .child("Palette:"),
+            );
+
+        for (name, hex) in COLOR_PALETTE {
+            let selected = current_hex.eq_ignore_ascii_case(hex);
+            let color = config::color(hex)
+                .map(|c| rgb_to_hsla(rgb(c)))
+                .unwrap_or(t.accent);
+            let tip_theme = t.clone();
+            let tip_label = SharedString::from(format!("{name} · {hex}"));
+            let hex_owned = (*hex).to_owned();
+            let swatch_id = format!("swatch-{hex}");
+            let selector = format!("settings-palette-swatch-{}", &hex[1..]);
+            strip = strip.child(
+                div()
+                    .id(swatch_id)
+                    .debug_selector(move || selector.clone())
+                    .size(px(22.0))
+                    .rounded_md()
+                    .bg(color)
+                    .border_2()
+                    .border_color(if selected {
+                        t.foreground
+                    } else {
+                        t.border.opacity(0.6)
+                    })
+                    .cursor_pointer()
+                    .hover({
+                        let fg = t.foreground;
+                        move |s| s.border_color(fg)
+                    })
+                    .tooltip_show_delay(TOOLTIP_DELAY)
+                    .tooltip(move |_, cx| {
+                        Tooltip::view(tip_label.clone(), None, tip_theme.clone(), cx)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.apply_palette_color(target, &hex_owned, cx);
+                    })),
+            );
+        }
+        strip
+    }
+
+    fn render_header(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let t = &self.theme;
+        let dir_label = self
+            .config_dir
+            .as_ref()
+            .map(|dir| compact_path_display(dir))
+            .unwrap_or_else(|| "In-memory only".to_owned());
+        let dir_tooltip = self
+            .config_dir
+            .as_ref()
+            .map(|dir| dir.display().to_string())
+            .unwrap_or_else(|| "Changes apply live for this session".to_owned());
+        let tip_theme = t.clone();
+        let reset_tip_theme = t.clone();
+        let sidebar_tip = if self.sidebar_collapsed {
+            "Expand sidebar"
+        } else {
+            "Collapse sidebar"
+        };
+        let header_left_padding = if cfg!(target_os = "macos") && !window.is_fullscreen() {
+            px(80.0)
+        } else {
+            px(12.0)
+        };
+
+        div()
+            .debug_selector(|| "settings-header".into())
+            .h(px(46.0))
+            .pl(header_left_padding)
+            .pr_3()
+            .window_control_area(WindowControlArea::Drag)
+            .flex_shrink_0()
+            .bg(t.elevated)
+            .border_b_1()
+            .border_color(t.border)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        icon_button(
+                            "settings-sidebar-toggle",
+                            Icon::PanelLeft,
+                            sidebar_tip,
+                            None,
+                            if self.sidebar_collapsed {
+                                ButtonTone::Active
+                            } else {
+                                ButtonTone::Ghost
+                            },
+                            t,
+                        )
+                        .debug_selector(|| "settings-sidebar-toggle".into())
+                        .size(CONTROL_HEIGHT)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+                    )
+                    .child(Icon::Settings.element(ICON_SM, t.accent))
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.foreground)
+                            .child("Settings"),
+                    )
+                    .child(
+                        div()
+                            .id("settings-config-dir")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(t.background)
+                            .border_1()
+                            .border_color(t.border)
+                            .font(t.mono_font_spec())
+                            .text_size(t.xs_size)
+                            .text_color(t.muted)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .max_w(px(260.0))
+                            .child(dir_label)
+                            .tooltip_show_delay(TOOLTIP_DELAY)
+                            .tooltip(move |_, cx| {
+                                Tooltip::view(dir_tooltip.clone(), None, tip_theme.clone(), cx)
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(!self.field_errors.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(t.danger_subtle)
+                                .border_1()
+                                .border_color(t.danger.opacity(0.45))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_size(t.xs_size)
+                                .text_color(t.danger)
+                                .child(Icon::AlertTriangle.element(px(12.0), t.danger))
+                                .child(format!("{} invalid", self.field_errors.len())),
+                        )
+                    })
+                    .when(self.field_errors.is_empty(), |el| {
+                        el.when_some(self.status_notice.clone(), |el, (tone, message)| {
+                            let (icon, color) = match tone {
+                                StatusTone::Success => (Icon::Check, t.accent),
+                                StatusTone::Warning => (Icon::AlertTriangle, t.warning),
+                                StatusTone::Error => (Icon::AlertTriangle, t.danger),
+                            };
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_size(t.xs_size)
+                                    .text_color(color)
+                                    .child(icon.element(px(12.0), color))
+                                    .child(message),
+                            )
+                        })
+                    })
+                    .child(
+                        div()
+                            .id("settings-reset-section")
+                            .debug_selector(|| "settings-reset-section".into())
+                            .h(CONTROL_HEIGHT)
+                            .px_2p5()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(t.border)
+                            .bg(t.background)
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_size(t.xs_size)
+                            .text_color(t.muted)
+                            .cursor_pointer()
+                            .hover({
+                                let hover = t.hover;
+                                let fg = t.foreground;
+                                move |s| s.bg(hover).text_color(fg)
+                            })
+                            .child(Icon::RotateCcw.element(px(12.0), t.muted))
+                            .child("Reset section")
+                            .tooltip_show_delay(TOOLTIP_DELAY)
+                            .tooltip(move |_, cx| {
+                                Tooltip::view(
+                                    "Restore default values for this section",
+                                    None,
+                                    reset_tip_theme.clone(),
+                                    cx,
+                                )
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.reset_active_section(window, cx);
+                            })),
+                    )
+                    .child(
+                        icon_button(
+                            "settings-close",
+                            Icon::Close,
+                            "Close settings",
+                            Some("Esc".into()),
+                            ButtonTone::Ghost,
+                            t,
+                        )
+                        .debug_selector(|| "settings-close".into())
+                        .size(CONTROL_HEIGHT)
+                        .on_click(cx.listener(|this, _, window, cx| this.close_window(window, cx))),
+                    ),
+            )
+    }
+
+    fn render_sidebar(&self, cx: &Context<Self>) -> Div {
+        let t = &self.theme;
+        let collapsed = self.sidebar_collapsed;
+        let width = if collapsed {
+            px(SIDEBAR_COLLAPSED_WIDTH)
+        } else {
+            px(SIDEBAR_EXPANDED_WIDTH)
+        };
+
+        let mut sidebar = div()
+            .debug_selector(|| "settings-sidebar".into())
+            .w(width)
+            .h_full()
+            .flex_shrink_0()
+            .bg(t.background)
+            .border_r_1()
+            .border_color(t.border)
+            .py_2()
+            .when(collapsed, |el| el.px_1p5())
+            .when(!collapsed, |el| el.px_2())
+            .flex()
+            .flex_col()
+            .gap_1();
+
+        for &section in ConfigSection::ALL {
+            let active = self.active_section == section;
+            let icon = section_icon(section);
+            let label = section_label(section);
+            let count = self.section_badge_count(section);
+            let key_name = section.key_name();
+            let selector = format!("settings-nav-{key_name}");
+            let tip_theme = t.clone();
+            let tip_label = if let Some(n) = count {
+                format!("{label} ({n})")
+            } else {
+                label.to_owned()
+            };
+            let hover = t.hover;
+            let fg = t.foreground;
+
+            let item = div()
+                .id(format!("settings-nav-{key_name}"))
+                .debug_selector(move || selector.clone())
+                .h(px(34.0))
+                .rounded_md()
+                .border_1()
+                .border_color(if active {
+                    t.accent_border
+                } else {
+                    gpui::transparent_black()
+                })
+                .bg(if active {
+                    t.accent_subtle
+                } else {
+                    gpui::transparent_black()
+                })
+                .text_color(if active { t.accent } else { t.muted })
+                .flex()
+                .items_center()
+                .when(collapsed, |el| el.justify_center())
+                .when(!collapsed, |el| el.px_2p5().gap_2p5())
+                .cursor_pointer()
+                .hover(move |s| {
+                    if active {
+                        s
+                    } else {
+                        s.bg(hover).text_color(fg)
+                    }
+                })
+                .child(icon.element(ICON_SM, if active { t.accent } else { t.muted }))
+                .when(!collapsed, |el| {
+                    el.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(t.small_size)
+                            .font_weight(if active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .child(label),
+                    )
+                    .when_some(count, |el, n| {
+                        el.child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(if active {
+                                    t.background.opacity(0.6)
+                                } else {
+                                    t.elevated
+                                })
+                                .font(t.mono_font_spec())
+                                .text_size(px(10.0))
+                                .text_color(if active { t.accent } else { t.muted })
+                                .child(n.to_string()),
+                        )
+                    })
+                })
+                .when(collapsed, |el| {
+                    el.tooltip_show_delay(TOOLTIP_DELAY).tooltip(move |_, cx| {
+                        Tooltip::view(tip_label.clone(), None, tip_theme.clone(), cx)
+                    })
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_section(section, window, cx);
+                }));
+
+            sidebar = sidebar.child(item);
+        }
+
+        sidebar
+    }
+
+    fn section_badge_count(&self, section: ConfigSection) -> Option<usize> {
+        match section {
+            ConfigSection::Highlighting => Some(self.config.highlighting.rules.len()),
+            ConfigSection::Search => Some(self.config.search.presets.len()),
+            ConfigSection::Keyboard => Some(self.config.keyboard.bindings.len()),
+            _ => None,
+        }
+    }
+
+    fn render_section_header(&self, section: ConfigSection, right: Option<AnyElement>) -> Div {
+        let t = &self.theme;
+        div()
+            .pb_3()
+            .border_b_1()
+            .border_color(t.border)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.foreground)
+                                    .child(section_label(section)),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(t.background)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .font(t.mono_font_spec())
+                                    .text_size(t.xs_size)
+                                    .text_color(t.muted)
+                                    .child(section.file_name()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(t.xs_size)
+                            .text_color(t.muted)
+                            .child(section_description(section)),
+                    ),
+            )
+            .when_some(right, |el, extra| el.child(extra))
+    }
+
+    fn render_card(&self, title: &'static str, rows: Vec<AnyElement>) -> Div {
+        let t = &self.theme;
+        let mut card = div()
+            .rounded_lg()
+            .border_1()
+            .border_color(t.border)
+            .bg(t.background)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(32.0))
+                    .px_3()
+                    .bg(t.elevated)
+                    .border_b_1()
+                    .border_color(t.border)
+                    .flex()
+                    .items_center()
+                    .text_size(t.xs_size)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.muted)
+                    .child(title),
+            );
+        let len = rows.len();
+        for (idx, row) in rows.into_iter().enumerate() {
+            card = card.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .when(idx + 1 < len, |el| {
+                        el.border_b_1().border_color(t.border.opacity(0.6))
+                    })
+                    .child(row),
+            );
+        }
+        card
+    }
+
+    fn render_setting_row(
+        &self,
+        label: &'static str,
+        description: &'static str,
+        control: AnyElement,
+    ) -> AnyElement {
+        let t = &self.theme;
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .text_size(t.small_size)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.foreground)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .text_size(t.xs_size)
+                            .text_color(t.muted)
+                            .child(description),
+                    ),
+            )
+            .child(control)
+            .into_any_element()
+    }
+
+    fn render_highlighting_section(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let t = &self.theme;
+        let enabled = self.config.highlighting.enabled;
+        let rule_count = self.config.highlighting.rules.len();
+
+        let header_controls = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(t.small_size)
+                            .text_color(if enabled { t.foreground } else { t.muted })
+                            .child("Enabled"),
+                    )
+                    .child(
+                        toggle_switch("settings-hl-enabled", enabled, t)
+                            .debug_selector(|| "settings-hl-enabled".into())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.config.highlighting.enabled =
+                                    !this.config.highlighting.enabled;
+                                this.emit_change(ConfigSection::Highlighting, true, cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("settings-hl-add")
+                    .debug_selector(|| "settings-hl-add".into())
+                    .h(CONTROL_HEIGHT)
+                    .px_2p5()
+                    .rounded_md()
+                    .bg(t.accent)
+                    .text_color(t.on_accent)
+                    .text_size(t.xs_size)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .cursor_pointer()
+                    .hover({
+                        let bg = t.accent.opacity(0.88);
+                        move |s| s.bg(bg)
+                    })
+                    .child(Icon::Plus.element(px(12.0), t.on_accent))
+                    .child("Add Rule")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.add_highlight_rule(window, cx);
+                    })),
+            )
+            .into_any_element();
+
+        let table_header = div()
+            .h(px(34.0))
+            .px_3p5()
+            .flex_shrink_0()
+            .bg(t.elevated)
+            .border_b_1()
+            .border_color(t.border)
+            .flex()
+            .items_center()
+            .gap_2p5()
+            .text_size(t.xs_size)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(t.muted)
+            .child(div().w(px(124.0)).flex_shrink_0().child("Color"))
+            .child(div().w(px(120.0)).flex_shrink_0().child("Name"))
+            .child(div().flex_1().min_w_0().child("Pattern (Regex)"))
+            .child(
+                div()
+                    .w(px(40.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_center()
+                    .child("Case"),
+            )
+            .child(
+                div()
+                    .w(px(82.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_end()
+                    .child("Actions"),
+            );
+
+        let mut rows_body = div()
+            .id("settings-hl-rows-scroll")
+            .debug_selector(|| "settings-hl-rows-scroll".into())
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.hl_table_scroll)
+            .flex()
+            .flex_col();
+
+        if rule_count == 0 {
+            rows_body = rows_body.child(
+                div()
+                    .py_6()
+                    .px_4()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .text_size(t.small_size)
+                    .text_color(t.muted)
+                    .child("No highlight rules configured.")
+                    .child("Click \"Add Rule\" above to highlight matching log lines."),
+            );
+        }
+
+        for (index, rule) in self.config.highlighting.rules.iter().enumerate() {
+            let picker_target = ColorPickerTarget::Highlight(index);
+            let picker_open = self.active_color_picker == Some(picker_target);
+            let pattern_err = self
+                .field_errors
+                .get(&FieldKey::HighlightPattern(index))
+                .cloned();
+            let color_err = self
+                .field_errors
+                .get(&FieldKey::HighlightColor(index))
+                .cloned();
+            let case_sensitive = rule.case_sensitive;
+            let is_first = index == 0;
+            let is_last = index + 1 == rule_count;
+            let tip_theme = t.clone();
+            let case_tip_theme = t.clone();
+            let up_tip_theme = t.clone();
+            let down_tip_theme = t.clone();
+            let del_tip_theme = t.clone();
+
+            let row = div()
+                .debug_selector(move || format!("settings-hl-row-{index}"))
+                .px_3p5()
+                .py_2p5()
+                .flex_shrink_0()
+                .border_b_1()
+                .border_color(t.border.opacity(0.6))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .w(px(124.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    color_swatch_badge(
+                                        ("hl-color-swatch", index),
+                                        &rule.color,
+                                        picker_open,
+                                        t,
+                                    )
+                                    .debug_selector(move || {
+                                        format!("settings-hl-color-swatch-{index}")
+                                    })
+                                    .tooltip_show_delay(TOOLTIP_DELAY)
+                                    .tooltip(move |_, cx| {
+                                        Tooltip::view(
+                                            "Pick highlight color",
+                                            None,
+                                            tip_theme.clone(),
+                                            cx,
+                                        )
+                                    })
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.active_color_picker = if this.active_color_picker
+                                                == Some(picker_target)
+                                            {
+                                                None
+                                            } else {
+                                                Some(picker_target)
+                                            };
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(self.render_field_input(
+                                    ("hl-hex", index),
+                                    format!("settings-hl-hex-{index}"),
+                                    FieldKey::HighlightColor(index),
+                                    "#RRGGBB",
+                                    true,
+                                    Some(px(88.0)),
+                                    window,
+                                    cx,
+                                )),
+                        )
+                        .child(self.render_field_input(
+                            ("hl-name", index),
+                            format!("settings-hl-name-{index}"),
+                            FieldKey::HighlightName(index),
+                            "Name",
+                            false,
+                            Some(px(120.0)),
+                            window,
+                            cx,
+                        ))
+                        .child(self.render_field_input(
+                            ("hl-pattern", index),
+                            format!("settings-hl-pattern-{index}"),
+                            FieldKey::HighlightPattern(index),
+                            "Regex pattern…",
+                            true,
+                            None,
+                            window,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .w(px(40.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .id(("hl-case", index))
+                                        .debug_selector(move || format!("settings-hl-case-{index}"))
+                                        .size(CONTROL_HEIGHT)
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(if case_sensitive {
+                                            t.accent_border
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .bg(if case_sensitive {
+                                            t.accent_subtle
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover({
+                                            let hover = t.hover;
+                                            let active_bg = t.accent_subtle;
+                                            move |s| {
+                                                s.bg(if case_sensitive { active_bg } else { hover })
+                                            }
+                                        })
+                                        .child(Icon::CaseSensitive.element(
+                                            px(14.0),
+                                            if case_sensitive { t.accent } else { t.muted },
+                                        ))
+                                        .tooltip_show_delay(TOOLTIP_DELAY)
+                                        .tooltip(move |_, cx| {
+                                            Tooltip::view(
+                                                if case_sensitive {
+                                                    "Case sensitive: On"
+                                                } else {
+                                                    "Case sensitive: Off"
+                                                },
+                                                None,
+                                                case_tip_theme.clone(),
+                                                cx,
+                                            )
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(r) =
+                                                this.config.highlighting.rules.get_mut(index)
+                                            {
+                                                r.case_sensitive = !r.case_sensitive;
+                                                this.emit_change(
+                                                    ConfigSection::Highlighting,
+                                                    true,
+                                                    cx,
+                                                );
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(82.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap_0p5()
+                                .child(self.render_row_action_button(
+                                    ("hl-up", index),
+                                    format!("settings-hl-up-{index}"),
+                                    Icon::ChevronUp,
+                                    "Move rule up",
+                                    is_first,
+                                    false,
+                                    up_tip_theme,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.move_highlight_rule(index, true, window, cx);
+                                    }),
+                                ))
+                                .child(self.render_row_action_button(
+                                    ("hl-down", index),
+                                    format!("settings-hl-down-{index}"),
+                                    Icon::ChevronDown,
+                                    "Move rule down",
+                                    is_last,
+                                    false,
+                                    down_tip_theme,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.move_highlight_rule(index, false, window, cx);
+                                    }),
+                                ))
+                                .child(self.render_row_action_button(
+                                    ("hl-del", index),
+                                    format!("settings-hl-delete-{index}"),
+                                    Icon::Trash,
+                                    "Delete rule",
+                                    false,
+                                    true,
+                                    del_tip_theme,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.delete_highlight_rule(index, window, cx);
+                                    }),
+                                )),
+                        ),
+                )
+                .when_some(color_err.or(pattern_err), |el, msg| {
+                    el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(t.xs_size)
+                            .text_color(t.danger)
+                            .child(Icon::AlertTriangle.element(px(11.0), t.danger))
+                            .child(msg),
+                    )
+                });
+
+            rows_body = rows_body.child(row);
+            if picker_open {
+                rows_body =
+                    rows_body.child(self.render_palette_strip(picker_target, &rule.color, cx));
+            }
+        }
+
+        let table = div()
+            .debug_selector(|| "settings-hl-table".into())
+            .flex_1()
+            .min_h_0()
+            .rounded_lg()
+            .border_1()
+            .border_color(t.border)
+            .bg(t.background)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .when(!enabled, |el| el.opacity(0.65))
+            .child(table_header)
+            .child(rows_body);
+
+        div()
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(self.render_section_header(ConfigSection::Highlighting, Some(header_controls)))
+            .child(table)
+            .child(
+                div()
+                    .debug_selector(|| "settings-hl-footer".into())
+                    .flex_shrink_0()
+                    .text_size(t.xs_size)
+                    .text_color(t.muted)
+                    .child("Rules are evaluated top-to-bottom; the first matching regex determines the line text color."),
+            )
+    }
+
+    fn render_appearance_section(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let t = &self.theme;
+
+        let typography_card = self.render_card(
+            "Typography",
+            vec![
+                self.render_setting_row(
+                    "UI font family",
+                    "Sans-serif font used for chrome, menus, and tooltips",
+                    self.render_field_input(
+                        "ui-font-family",
+                        "settings-ui-font-family".into(),
+                        FieldKey::UiFontFamily,
+                        "SF Pro Text",
+                        false,
+                        Some(px(210.0)),
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "UI font size",
+                    "Base interface font size in pixels (8–32)",
+                    self.render_stepper(
+                        "ui-font-size",
+                        FieldKey::UiFontSize,
+                        px(62.0),
+                        |this, dir, cx| {
+                            this.step_f32(
+                                FieldKey::UiFontSize,
+                                f32::from(dir),
+                                8.0..=32.0,
+                                0,
+                                |c| &mut c.appearance.ui_font_size,
+                                cx,
+                            );
+                        },
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Log monospace font",
+                    "Fixed-width font used for log lines and patterns",
+                    self.render_field_input(
+                        "mono-font-family",
+                        "settings-mono-font-family".into(),
+                        FieldKey::FontFamily,
+                        "JetBrains Mono",
+                        true,
+                        Some(px(210.0)),
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Log font size",
+                    "Base log row font size in pixels (8–32)",
+                    self.render_stepper(
+                        "mono-font-size",
+                        FieldKey::FontSize,
+                        px(62.0),
+                        |this, dir, cx| {
+                            this.step_f32(
+                                FieldKey::FontSize,
+                                f32::from(dir),
+                                8.0..=32.0,
+                                0,
+                                |c| &mut c.appearance.font_size,
+                                cx,
+                            );
+                        },
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Text selection opacity",
+                    "Alpha opacity applied to inline text selection (0.00–1.00)",
+                    self.render_stepper(
+                        "text-sel-opacity",
+                        FieldKey::TextSelectionOpacity,
+                        px(68.0),
+                        |this, dir, cx| {
+                            this.step_f32(
+                                FieldKey::TextSelectionOpacity,
+                                f32::from(dir) * 0.05,
+                                0.0..=1.0,
+                                2,
+                                |c| &mut c.appearance.text_selection_opacity,
+                                cx,
+                            );
+                        },
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                ),
+            ],
+        );
+
+        let mut color_table = div()
+            .rounded_lg()
+            .border_1()
+            .border_color(t.border)
+            .bg(t.background)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(32.0))
+                    .px_3()
+                    .bg(t.elevated)
+                    .border_b_1()
+                    .border_color(t.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(t.xs_size)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.muted)
+                            .child("Theme Colors"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_size(t.xs_size)
+                                    .text_color(t.muted)
+                                    .child("Match preview:"),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(t.match_highlight_bg)
+                                    .text_color(t.match_highlight_fg)
+                                    .font(t.mono_font_spec())
+                                    .text_size(t.xs_size)
+                                    .child("ERROR"),
+                            ),
+                    ),
+            );
+
+        let pairs: Vec<&[AppearanceColorField]> = AppearanceColorField::ALL.chunks(2).collect();
+        let pair_count = pairs.len();
+        for (row_idx, pair) in pairs.into_iter().enumerate() {
+            let active_in_row = pair.iter().copied().find(|&token| {
+                self.active_color_picker == Some(ColorPickerTarget::Appearance(token))
+            });
+            let mut row = div()
+                .px_3()
+                .py_2()
+                .when(row_idx + 1 < pair_count || active_in_row.is_some(), |el| {
+                    el.border_b_1().border_color(t.border.opacity(0.6))
+                })
+                .flex()
+                .items_start()
+                .gap_4();
+
+            for &token in pair {
+                let current_hex = token.get(&self.config);
+                let target = ColorPickerTarget::Appearance(token);
+                let picker_open = self.active_color_picker == Some(target);
+                let err = self.field_errors.get(&FieldKey::ColorToken(token)).cloned();
+                let token_id = token.id();
+
+                row =
+                    row.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .min_w_0()
+                                            .child(
+                                                color_swatch_badge(
+                                                    format!("color-swatch-{token_id}"),
+                                                    current_hex,
+                                                    picker_open,
+                                                    t,
+                                                )
+                                                .debug_selector(move || {
+                                                    format!("settings-color-swatch-{token_id}")
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.active_color_picker =
+                                                        if this.active_color_picker == Some(target)
+                                                        {
+                                                            None
+                                                        } else {
+                                                            Some(target)
+                                                        };
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(t.small_size)
+                                                    .text_color(t.foreground)
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .child(token.label()),
+                                            ),
+                                    )
+                                    .child(self.render_field_input(
+                                        format!("color-hex-{token_id}"),
+                                        format!("settings-color-hex-{token_id}"),
+                                        FieldKey::ColorToken(token),
+                                        "#RRGGBB",
+                                        true,
+                                        Some(px(86.0)),
+                                        window,
+                                        cx,
+                                    )),
+                            )
+                            .when_some(err, |el, msg| {
+                                el.child(div().text_size(t.xs_size).text_color(t.danger).child(msg))
+                            }),
+                    );
+            }
+
+            color_table = color_table.child(row);
+            if let Some(active_token) = active_in_row {
+                color_table = color_table.child(self.render_palette_strip(
+                    ColorPickerTarget::Appearance(active_token),
+                    active_token.get(&self.config),
+                    cx,
+                ));
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(self.render_section_header(ConfigSection::Appearance, None))
+            .child(typography_card)
+            .child(color_table)
+    }
+
+    fn render_viewer_section(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let t = &self.theme;
+        let v = &self.config.viewer;
+        let line_numbers = v.line_numbers;
+        let show_overview = v.show_overview;
+        let follow = v.follow;
+        let include_bookmarks = v.include_bookmarks;
+
+        let display_card = self.render_card(
+            "Display",
+            vec![
+                self.render_setting_row(
+                    "Show line numbers",
+                    "Display sticky line number gutter on both log panes",
+                    toggle_switch("viewer-line-numbers", line_numbers, t)
+                        .debug_selector(|| "settings-viewer-line-numbers".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.viewer.line_numbers = !this.config.viewer.line_numbers;
+                            this.emit_change(ConfigSection::Viewer, true, cx);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Show match overview lane",
+                    "Render clickable match and bookmark minimap alongside the main scrollbar",
+                    toggle_switch("viewer-show-overview", show_overview, t)
+                        .debug_selector(|| "settings-viewer-show-overview".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.viewer.show_overview = !this.config.viewer.show_overview;
+                            this.emit_change(ConfigSection::Viewer, true, cx);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Overview lane width",
+                    "Width in pixels of the match overview lane (8–64)",
+                    self.render_stepper(
+                        "viewer-overview-width",
+                        FieldKey::OverviewWidth,
+                        px(64.0),
+                        |this, dir, cx| {
+                            this.step_f32(
+                                FieldKey::OverviewWidth,
+                                f32::from(dir) * 2.0,
+                                8.0..=64.0,
+                                0,
+                                |c| &mut c.viewer.overview_width,
+                                cx,
+                            );
+                        },
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Line height",
+                    "Base log row height in pixels at 100% zoom (16–64)",
+                    self.render_stepper(
+                        "viewer-line-height",
+                        FieldKey::LineHeight,
+                        px(64.0),
+                        |this, dir, cx| {
+                            this.step_f32(
+                                FieldKey::LineHeight,
+                                f32::from(dir),
+                                16.0..=64.0,
+                                0,
+                                |c| &mut c.viewer.line_height,
+                                cx,
+                            );
+                        },
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Tab width",
+                    "Number of spaces used to expand tab characters (1–16)",
+                    self.render_stepper(
+                        "viewer-tab-width",
+                        FieldKey::TabWidth,
+                        px(64.0),
+                        |this, dir, cx| {
+                            this.step_usize(
+                                FieldKey::TabWidth,
+                                isize::from(dir),
+                                1..=16,
+                                |c| &mut c.viewer.tab_width,
+                                cx,
+                            );
+                        },
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Max display characters",
+                    "Per-line render truncation threshold (256–1,000,000)",
+                    self.render_stepper(
+                        "viewer-max-chars",
+                        FieldKey::MaxDisplayChars,
+                        px(88.0),
+                        |this, dir, cx| {
+                            this.step_usize(
+                                FieldKey::MaxDisplayChars,
+                                isize::from(dir) * 1000,
+                                256..=1_000_000,
+                                |c| &mut c.viewer.max_display_chars,
+                                cx,
+                            );
+                        },
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                ),
+            ],
+        );
+
+        let behavior_card = self.render_card(
+            "Behavior & Polling",
+            vec![
+                self.render_setting_row(
+                    "Follow new lines by default",
+                    "Automatically enable tail following on newly opened log tabs",
+                    toggle_switch("viewer-follow", follow, t)
+                        .debug_selector(|| "settings-viewer-follow".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.viewer.follow = !this.config.viewer.follow;
+                            this.emit_change(ConfigSection::Viewer, true, cx);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Include bookmarks in filter pane",
+                    "Always display bookmarked lines in the filtered results pane",
+                    toggle_switch("viewer-include-bookmarks", include_bookmarks, t)
+                        .debug_selector(|| "settings-viewer-include-bookmarks".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.viewer.include_bookmarks =
+                                !this.config.viewer.include_bookmarks;
+                            this.emit_change(ConfigSection::Viewer, true, cx);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Cursor surrounding lines",
+                    "Minimum lines kept visible above and below the active line (0–1000)",
+                    self.render_stepper(
+                        "viewer-surrounding-lines",
+                        FieldKey::CursorSurroundingLines,
+                        px(64.0),
+                        |this, dir, cx| {
+                            this.step_usize(
+                                FieldKey::CursorSurroundingLines,
+                                isize::from(dir),
+                                0..=1000,
+                                |c| &mut c.viewer.cursor_surrounding_lines,
+                                cx,
+                            );
+                        },
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "File poll interval (ms)",
+                    "How frequently open log files check for appended bytes (100–60,000)",
+                    self.render_stepper(
+                        "viewer-poll-interval",
+                        FieldKey::PollIntervalMs,
+                        px(76.0),
+                        |this, dir, cx| {
+                            this.step_u64(
+                                FieldKey::PollIntervalMs,
+                                i64::from(dir) * 100,
+                                100..=60_000,
+                                |c| &mut c.viewer.poll_interval_ms,
+                                cx,
+                            );
+                        },
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                ),
+            ],
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(self.render_section_header(ConfigSection::Viewer, None))
+            .child(display_card)
+            .child(behavior_card)
+    }
+
+    fn render_search_section(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let t = &self.theme;
+        let s = &self.config.search;
+        let mode = s.mode;
+        let case_sensitive = s.case_sensitive;
+        let whole_word = s.whole_word;
+        let invert = s.invert;
+        let highlight_matches = s.highlight_matches;
+        let preset_count = s.presets.len();
+
+        let add_preset_btn = div()
+            .id("settings-preset-add")
+            .debug_selector(|| "settings-preset-add".into())
+            .h(CONTROL_HEIGHT)
+            .px_2p5()
+            .rounded_md()
+            .bg(t.accent)
+            .text_color(t.on_accent)
+            .text_size(t.xs_size)
+            .font_weight(FontWeight::SEMIBOLD)
+            .flex()
+            .items_center()
+            .gap_1()
+            .cursor_pointer()
+            .hover({
+                let bg = t.accent.opacity(0.88);
+                move |s| s.bg(bg)
+            })
+            .child(Icon::Plus.element(px(12.0), t.on_accent))
+            .child("Add Preset")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.add_preset(window, cx);
+            }))
+            .into_any_element();
+
+        let defaults_card = self.render_card(
+            "Default Search Options (New Tabs)",
+            vec![
+                self.render_setting_row(
+                    "Default search mode",
+                    "Initial query interpretation for newly opened tabs",
+                    div()
+                        .p_0p5()
+                        .rounded_md()
+                        .bg(t.elevated)
+                        .border_1()
+                        .border_color(t.border)
+                        .flex()
+                        .items_center()
+                        .gap_0p5()
+                        .child(
+                            segmented_button(
+                                "search-mode-regex",
+                                "Regex",
+                                mode == SearchMode::Regex,
+                                t,
+                            )
+                            .debug_selector(|| "settings-search-mode-regex".into())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.config.search.mode = SearchMode::Regex;
+                                this.emit_change(ConfigSection::Search, true, cx);
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            segmented_button(
+                                "search-mode-literal",
+                                "Literal",
+                                mode == SearchMode::Literal,
+                                t,
+                            )
+                            .debug_selector(|| "settings-search-mode-literal".into())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.config.search.mode = SearchMode::Literal;
+                                this.emit_change(ConfigSection::Search, true, cx);
+                                cx.notify();
+                            })),
+                        )
+                        .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Match case",
+                    "Enable case-sensitive search by default",
+                    toggle_switch("search-case", case_sensitive, t)
+                        .debug_selector(|| "settings-search-case".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.search.case_sensitive = !this.config.search.case_sensitive;
+                            this.emit_change(ConfigSection::Search, true, cx);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Whole word",
+                    "Match whole word boundaries by default",
+                    toggle_switch("search-whole-word", whole_word, t)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.search.whole_word = !this.config.search.whole_word;
+                            this.emit_change(ConfigSection::Search, true, cx);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Exclude matches (invert)",
+                    "Show non-matching lines by default",
+                    toggle_switch("search-invert", invert, t)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.search.invert = !this.config.search.invert;
+                            this.emit_change(ConfigSection::Search, true, cx);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Highlight search matches",
+                    "Highlight matching text ranges across both panes by default",
+                    toggle_switch("search-highlight-matches", highlight_matches, t)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.search.highlight_matches =
+                                !this.config.search.highlight_matches;
+                            this.emit_change(ConfigSection::Search, true, cx);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Context lines",
+                    "Lines shown before and after each match in results (0–100)",
+                    self.render_stepper(
+                        "search-context-lines",
+                        FieldKey::ContextLines,
+                        px(64.0),
+                        |this, dir, cx| {
+                            this.step_usize(
+                                FieldKey::ContextLines,
+                                isize::from(dir),
+                                0..=100,
+                                |c| &mut c.search.context_lines,
+                                cx,
+                            );
+                        },
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Max results",
+                    "Maximum matching lines collected per search (1–10,000,000)",
+                    self.render_stepper(
+                        "search-max-results",
+                        FieldKey::MaxResults,
+                        px(96.0),
+                        |this, dir, cx| {
+                            this.step_usize(
+                                FieldKey::MaxResults,
+                                isize::from(dir) * 10_000,
+                                1..=10_000_000,
+                                |c| &mut c.search.max_results,
+                                cx,
+                            );
+                        },
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                ),
+            ],
+        );
+
+        let mut presets_table = div()
+            .rounded_lg()
+            .border_1()
+            .border_color(t.border)
+            .bg(t.background)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(32.0))
+                    .px_3()
+                    .bg(t.elevated)
+                    .border_b_1()
+                    .border_color(t.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(t.xs_size)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.muted)
+                            .child("Saved Patterns & Snippets"),
+                    )
+                    .child(
+                        div()
+                            .text_size(t.xs_size)
+                            .text_color(t.muted)
+                            .child(format!("{preset_count} preset(s)")),
+                    ),
+            );
+
+        if preset_count == 0 {
+            presets_table = presets_table.child(
+                div()
+                    .py_5()
+                    .px_4()
+                    .text_size(t.small_size)
+                    .text_color(t.muted)
+                    .child("No saved patterns yet. Click \"Add Preset\" above to create one."),
+            );
+        }
+
+        for (index, preset) in self.config.search.presets.iter().enumerate() {
+            let is_snippet = preset.is_snippet();
+            let is_regex = preset.mode == SearchMode::Regex;
+            let highlight_match = preset.highlight_match;
+            let match_case = preset.match_case;
+            let whole_word = preset.whole_word;
+            let is_first = index == 0;
+            let is_last = index + 1 == preset_count;
+            let expr_err = self.field_errors.get(&FieldKey::PresetExpr(index)).cloned();
+            let warning = preset.select_text_warning();
+            let hl_tip_theme = t.clone();
+            let case_tip_theme = t.clone();
+            let word_tip_theme = t.clone();
+            let up_tip_theme = t.clone();
+            let down_tip_theme = t.clone();
+            let del_tip_theme = t.clone();
+
+            presets_table = presets_table.child(
+                div()
+                    .px_3()
+                    .py_2p5()
+                    .when(index + 1 < preset_count, |el| {
+                        el.border_b_1().border_color(t.border.opacity(0.6))
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(self.render_field_input(
+                                ("preset-name", index),
+                                format!("settings-preset-name-{index}"),
+                                FieldKey::PresetName(index),
+                                "Preset name",
+                                false,
+                                Some(px(136.0)),
+                                window,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .p_0p5()
+                                    .rounded_md()
+                                    .bg(t.elevated)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .flex()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .child(
+                                        segmented_button(
+                                            ("preset-kind-pat", index),
+                                            "Pattern",
+                                            !is_snippet,
+                                            t,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.toggle_preset_kind(index, false, window, cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        segmented_button(
+                                            ("preset-kind-snip", index),
+                                            "Snippet",
+                                            is_snippet,
+                                            t,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.toggle_preset_kind(index, true, window, cx);
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .p_0p5()
+                                    .rounded_md()
+                                    .bg(t.elevated)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .flex()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .child(
+                                        segmented_button(
+                                            ("preset-mode-re", index),
+                                            "Regex",
+                                            is_regex,
+                                            t,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.set_preset_mode(index, SearchMode::Regex, cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        segmented_button(
+                                            ("preset-mode-lit", index),
+                                            "Literal",
+                                            !is_regex,
+                                            t,
+                                        )
+                                        .debug_selector(move || {
+                                            format!("settings-preset-mode-lit-{index}")
+                                        })
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.set_preset_mode(
+                                                    index,
+                                                    SearchMode::Literal,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .child(self.render_row_action_button(
+                                        ("preset-up", index),
+                                        format!("settings-preset-up-{index}"),
+                                        Icon::ChevronUp,
+                                        "Move preset up",
+                                        is_first,
+                                        false,
+                                        up_tip_theme,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.move_preset(index, true, window, cx);
+                                        }),
+                                    ))
+                                    .child(self.render_row_action_button(
+                                        ("preset-down", index),
+                                        format!("settings-preset-down-{index}"),
+                                        Icon::ChevronDown,
+                                        "Move preset down",
+                                        is_last,
+                                        false,
+                                        down_tip_theme,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.move_preset(index, false, window, cx);
+                                        }),
+                                    ))
+                                    .child(self.render_row_action_button(
+                                        ("preset-del", index),
+                                        format!("settings-preset-delete-{index}"),
+                                        Icon::Trash,
+                                        "Delete preset",
+                                        false,
+                                        true,
+                                        del_tip_theme,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.delete_preset(index, window, cx);
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(self.render_field_input(
+                                ("preset-expr", index),
+                                format!("settings-preset-expr-{index}"),
+                                FieldKey::PresetExpr(index),
+                                if is_snippet {
+                                    "Snippet template (e.g. ${1:PID}$0)…"
+                                } else {
+                                    "Search pattern…"
+                                },
+                                true,
+                                None,
+                                window,
+                                cx,
+                            ))
+                            .when(!is_snippet, |el| {
+                                el.child(self.render_field_input(
+                                    ("preset-select", index),
+                                    format!("settings-preset-select-{index}"),
+                                    FieldKey::PresetSelectText(index),
+                                    "Select text (opt.)",
+                                    true,
+                                    Some(px(124.0)),
+                                    window,
+                                    cx,
+                                ))
+                            })
+                            .child(
+                                div()
+                                    .id(("preset-hl", index))
+                                    .h(px(26.0))
+                                    .px_1p5()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(if highlight_match {
+                                        t.accent_border
+                                    } else {
+                                        t.border
+                                    })
+                                    .bg(if highlight_match {
+                                        t.accent_subtle
+                                    } else {
+                                        t.elevated
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .child(Icon::Highlighter.element(
+                                        px(13.0),
+                                        if highlight_match { t.accent } else { t.muted },
+                                    ))
+                                    .tooltip_show_delay(TOOLTIP_DELAY)
+                                    .tooltip(move |_, cx| {
+                                        Tooltip::view(
+                                            if highlight_match {
+                                                "Highlight match: On"
+                                            } else {
+                                                "Highlight match: Off"
+                                            },
+                                            None,
+                                            hl_tip_theme.clone(),
+                                            cx,
+                                        )
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(p) = this.config.search.presets.get_mut(index) {
+                                            p.highlight_match = !p.highlight_match;
+                                            this.emit_change(ConfigSection::Search, true, cx);
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(self.render_tristate_chip(
+                                ("preset-case", index),
+                                "Aa",
+                                match_case,
+                                "Match case",
+                                case_tip_theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.cycle_preset_toggle(index, true, cx);
+                                }),
+                            ))
+                            .child(self.render_tristate_chip(
+                                ("preset-word", index),
+                                "W",
+                                whole_word,
+                                "Whole word",
+                                word_tip_theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.cycle_preset_toggle(index, false, cx);
+                                }),
+                            )),
+                    )
+                    .when_some(expr_err, |el, msg| {
+                        el.child(div().text_size(t.xs_size).text_color(t.danger).child(msg))
+                    })
+                    .when_some(warning, |el, msg| {
+                        el.child(div().text_size(t.xs_size).text_color(t.warning).child(msg))
+                    }),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(self.render_section_header(ConfigSection::Search, Some(add_preset_btn)))
+            .child(defaults_card)
+            .child(presets_table)
+    }
+
+    fn render_tristate_chip(
+        &self,
+        id: impl Into<ElementId>,
+        badge: &'static str,
+        value: PresetToggle,
+        label: &'static str,
+        tip_theme: Theme,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Stateful<Div> {
+        let t = &self.theme;
+        let (suffix, fg, bg, border) = match value {
+            PresetToggle::Leave => ("Leave", t.muted, t.elevated, t.border),
+            PresetToggle::On => ("On", t.accent, t.accent_subtle, t.accent_border),
+            PresetToggle::Off => ("Off", t.warning, t.elevated, t.warning.opacity(0.55)),
+        };
+        let text = match value {
+            PresetToggle::Leave => format!("{badge}·"),
+            PresetToggle::On => format!("{badge}+"),
+            PresetToggle::Off => format!("{badge}-"),
+        };
+        let tip = format!("{label}: {suffix} (click to cycle)");
+        div()
+            .id(id)
+            .h(px(26.0))
+            .px_1p5()
+            .rounded_sm()
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .font(t.mono_font_spec())
+            .text_size(px(10.5))
+            .text_color(fg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .child(text)
+            .tooltip_show_delay(TOOLTIP_DELAY)
+            .tooltip(move |_, cx| Tooltip::view(tip.clone(), None, tip_theme.clone(), cx))
+            .on_click(on_click)
+    }
+
+    fn render_window_section(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let t = &self.theme;
+        let w = &self.config.window;
+        let maximized = w.maximized;
+        let show_status_bar = w.show_status_bar;
+
+        let card = self.render_card(
+            "Window & Layout",
+            vec![
+                self.render_setting_row(
+                    "Window title",
+                    "Title shown in the OS window switcher and titlebar",
+                    self.render_field_input(
+                        "window-title",
+                        "settings-window-title".into(),
+                        FieldKey::WindowTitle,
+                        "Nox — Log Explorer",
+                        false,
+                        Some(px(220.0)),
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Show status bar",
+                    "Display line telemetry, bookmarks, file size, and zoom badge at the bottom",
+                    toggle_switch("window-status-bar", show_status_bar, t)
+                        .debug_selector(|| "settings-window-status-bar".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.window.show_status_bar =
+                                !this.config.window.show_status_bar;
+                            this.emit_change(ConfigSection::Window, true, cx);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Start maximized",
+                    "Open new Nox windows maximized by default",
+                    toggle_switch("window-maximized", maximized, t)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.window.maximized = !this.config.window.maximized;
+                            this.emit_change(ConfigSection::Window, true, cx);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Default width",
+                    "Initial window width in pixels (640–7680)",
+                    self.render_stepper(
+                        "window-width",
+                        FieldKey::WindowWidth,
+                        px(76.0),
+                        |this, dir, cx| {
+                            this.step_f32(
+                                FieldKey::WindowWidth,
+                                f32::from(dir) * 40.0,
+                                640.0..=7680.0,
+                                0,
+                                |c| &mut c.window.width,
+                                cx,
+                            );
+                        },
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Default height",
+                    "Initial window height in pixels (480–4320)",
+                    self.render_stepper(
+                        "window-height",
+                        FieldKey::WindowHeight,
+                        px(76.0),
+                        |this, dir, cx| {
+                            this.step_f32(
+                                FieldKey::WindowHeight,
+                                f32::from(dir) * 40.0,
+                                480.0..=4320.0,
+                                0,
+                                |c| &mut c.window.height,
+                                cx,
+                            );
+                        },
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Default results height",
+                    "Height in pixels of the filtered results pane (100–1200)",
+                    self.render_stepper(
+                        "window-results-height",
+                        FieldKey::ResultsHeight,
+                        px(76.0),
+                        |this, dir, cx| {
+                            this.step_f32(
+                                FieldKey::ResultsHeight,
+                                f32::from(dir) * 20.0,
+                                100.0..=1200.0,
+                                0,
+                                |c| &mut c.window.results_height,
+                                cx,
+                            );
+                        },
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Filter resize sensitivity",
+                    "Keyboard resize step and hold-glide multiplier (0.1–10.0)",
+                    self.render_stepper(
+                        "window-resize-sens",
+                        FieldKey::FilterResizeSensitivity,
+                        px(68.0),
+                        |this, dir, cx| {
+                            this.step_f32(
+                                FieldKey::FilterResizeSensitivity,
+                                f32::from(dir) * 0.1,
+                                MIN_FILTER_RESIZE_SENSITIVITY..=MAX_FILTER_RESIZE_SENSITIVITY,
+                                1,
+                                |c| &mut c.window.filter_resize_sensitivity,
+                                cx,
+                            );
+                        },
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                ),
+            ],
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(self.render_section_header(ConfigSection::Window, None))
+            .child(card)
+    }
+
+    fn render_files_section(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let t = &self.theme;
+        let f = &self.config.files;
+        let restore_session = f.restore_session;
+        let save_session = f.save_session;
+
+        let session_card = self.render_card(
+            "Session & History",
+            vec![
+                self.render_setting_row(
+                    "Restore previous session",
+                    "Reopen previously active tabs and queries when launched without files",
+                    toggle_switch("files-restore-session", restore_session, t)
+                        .debug_selector(|| "settings-files-restore-session".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.files.restore_session = !this.config.files.restore_session;
+                            this.emit_change(ConfigSection::Files, true, cx);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Save session on exit",
+                    "Persist open tabs, bookmarks, filter height, and zoom level on quit",
+                    toggle_switch("files-save-session", save_session, t)
+                        .debug_selector(|| "settings-files-save-session".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.files.save_session = !this.config.files.save_session;
+                            this.emit_change(ConfigSection::Files, true, cx);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Recent files limit",
+                    "Maximum number of recent files remembered (0–1000)",
+                    self.render_stepper(
+                        "files-recent-limit",
+                        FieldKey::RecentLimit,
+                        px(68.0),
+                        |this, dir, cx| {
+                            this.step_usize(
+                                FieldKey::RecentLimit,
+                                isize::from(dir) * 5,
+                                0..=1000,
+                                |c| &mut c.files.recent_limit,
+                                cx,
+                            );
+                        },
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Custom session file path",
+                    "Leave blank to use the platform default session.json path",
+                    self.render_field_input(
+                        "files-state-file",
+                        "settings-files-state-file".into(),
+                        FieldKey::StateFile,
+                        "Platform default",
+                        true,
+                        Some(px(230.0)),
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                ),
+            ],
+        );
+
+        let favorites_card = self.render_path_list_card(
+            "Favorite Paths",
+            "Pinned log files displayed at the top of Recent & favorites.",
+            true,
+            &self.config.files.favorites,
+            window,
+            cx,
+        );
+        let startup_card = self.render_path_list_card(
+            "Startup Paths",
+            "Log files opened automatically when launched with no CLI arguments.",
+            false,
+            &self.config.files.startup,
+            window,
+            cx,
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(self.render_section_header(ConfigSection::Files, None))
+            .child(session_card)
+            .child(favorites_card)
+            .child(startup_card)
+    }
+
+    fn render_path_list_card(
+        &self,
+        title: &'static str,
+        empty_text: &'static str,
+        favorites: bool,
+        paths: &[String],
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let t = &self.theme;
+        let kind = if favorites { "fav" } else { "startup" };
+        let mut card = div()
+            .rounded_lg()
+            .border_1()
+            .border_color(t.border)
+            .bg(t.background)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(34.0))
+                    .px_3()
+                    .bg(t.elevated)
+                    .border_b_1()
+                    .border_color(t.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(t.xs_size)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.muted)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .id(format!("settings-{kind}-add"))
+                            .debug_selector(move || format!("settings-{kind}-add"))
+                            .h(px(24.0))
+                            .px_2()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(t.border)
+                            .bg(t.background)
+                            .text_size(t.xs_size)
+                            .text_color(t.foreground)
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .cursor_pointer()
+                            .hover({
+                                let hover = t.hover;
+                                move |s| s.bg(hover)
+                            })
+                            .child(Icon::Plus.element(px(11.0), t.accent))
+                            .child("Add path")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.add_file_path_entry(favorites, window, cx);
+                            })),
+                    ),
+            );
+
+        if paths.is_empty() {
+            card = card.child(
+                div()
+                    .px_3()
+                    .py_3()
+                    .text_size(t.xs_size)
+                    .text_color(t.muted)
+                    .child(empty_text),
+            );
+        }
+
+        for index in 0..paths.len() {
+            let key = if favorites {
+                FieldKey::FavoritePath(index)
+            } else {
+                FieldKey::StartupPath(index)
+            };
+            let tip_theme = t.clone();
+            card = card.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .when(index + 1 < paths.len(), |el| {
+                        el.border_b_1().border_color(t.border.opacity(0.6))
+                    })
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        (if favorites {
+                            Icon::StarFilled
+                        } else {
+                            Icon::FileText
+                        })
+                        .element(ICON_XS, if favorites { t.warning } else { t.muted }),
+                    )
+                    .child(self.render_field_input(
+                        format!("files-{kind}-{index}"),
+                        format!("settings-{kind}-path-{index}"),
+                        key,
+                        "/path/to/app.log",
+                        true,
+                        None,
+                        window,
+                        cx,
+                    ))
+                    .child(self.render_row_action_button(
+                        format!("files-{kind}-del-{index}"),
+                        format!("settings-{kind}-delete-{index}"),
+                        Icon::Trash,
+                        "Remove path",
+                        false,
+                        true,
+                        tip_theme,
+                        cx.listener(move |this, _, window, cx| {
+                            this.delete_file_path_entry(favorites, index, window, cx);
+                        }),
+                    )),
+            );
+        }
+        card
+    }
+
+    fn render_keyboard_section(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let t = &self.theme;
+        let query = self
+            .keyboard_filter
+            .read(cx)
+            .as_str()
+            .trim()
+            .to_ascii_lowercase();
+        let total = self.config.keyboard.bindings.len();
+
+        let filtered: Vec<(usize, &Binding)> = self
+            .config
+            .keyboard
+            .bindings
+            .iter()
+            .enumerate()
+            .filter(|(_, binding)| {
+                if query.is_empty() {
+                    return true;
+                }
+                binding.keys.to_ascii_lowercase().contains(&query)
+                    || binding.action.as_str().contains(&query)
+                    || binding.action.label().to_ascii_lowercase().contains(&query)
+                    || binding
+                        .context
+                        .as_str()
+                        .to_ascii_lowercase()
+                        .contains(&query)
+                    || format_shortcut(&binding.keys)
+                        .to_ascii_lowercase()
+                        .contains(&query)
+            })
+            .collect();
+
+        let add_btn = div()
+            .id("settings-kb-add")
+            .debug_selector(|| "settings-kb-add".into())
+            .h(CONTROL_HEIGHT)
+            .px_2p5()
+            .rounded_md()
+            .bg(t.accent)
+            .text_color(t.on_accent)
+            .text_size(t.xs_size)
+            .font_weight(FontWeight::SEMIBOLD)
+            .flex()
+            .items_center()
+            .gap_1()
+            .cursor_pointer()
+            .hover({
+                let bg = t.accent.opacity(0.88);
+                move |s| s.bg(bg)
+            })
+            .child(Icon::Plus.element(px(12.0), t.on_accent))
+            .child(if self.new_binding.is_some() {
+                "Cancel"
+            } else {
+                "Add Binding"
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_new_binding_form(window, cx);
+            }))
+            .into_any_element();
+
+        let filter_focused = self
+            .keyboard_filter
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let filter_bar = div()
+            .h(px(32.0))
+            .px_2p5()
+            .rounded_md()
+            .bg(t.background)
+            .border_1()
+            .border_color(if filter_focused {
+                t.accent_border
+            } else {
+                t.border
+            })
+            .flex()
+            .items_center()
+            .gap_2()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.keyboard_filter
+                        .read(cx)
+                        .focus_handle(cx)
+                        .focus(window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .child(Icon::Search.element(ICON_XS, if filter_focused { t.accent } else { t.muted }))
+            .child(
+                div().flex_1().min_w_0().overflow_hidden().child(
+                    text_input("settings-kb-filter")
+                        .debug_selector(|| "settings-kb-filter".into())
+                        .key_context(format!("{DEFAULT_INPUT_CONTEXT} Settings").as_str())
+                        .state(self.keyboard_filter.downgrade())
+                        .placeholder("Filter shortcuts by action, key, or context…")
+                        .caret_color(t.accent)
+                        .placeholder_color(t.muted)
+                        .font(t.ui_font_spec())
+                        .text_size(t.small_size)
+                        .line_height(relative(1.35))
+                        .min_w_0()
+                        .w_full()
+                        .whitespace_nowrap()
+                        .overflow_x_scroll(),
+                ),
+            )
+            .child(
+                div()
+                    .font(t.mono_font_spec())
+                    .text_size(t.xs_size)
+                    .text_color(t.muted)
+                    .child(if query.is_empty() {
+                        format!("{total}")
+                    } else {
+                        format!("{}/{total}", filtered.len())
+                    }),
+            );
+
+        let new_binding_card = self.new_binding.as_ref().map(|draft| {
+            let action = Command::ALL[draft.action_index % Command::ALL.len()];
+            let context = KeyContext::ALL[draft.context_index % KeyContext::ALL.len()];
+            let keys_state = draft.keys.clone();
+            let keys_focused = keys_state.read(cx).focus_handle(cx).is_focused(window);
+            let error = draft.error.clone();
+
+            div()
+                .p_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(t.accent_border)
+                .bg(t.background)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(t.xs_size)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.accent)
+                        .child("New Keybinding"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("new-kb-action")
+                                .h(CONTROL_HEIGHT)
+                                .px_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(t.border)
+                                .bg(t.elevated)
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_size(t.xs_size)
+                                .text_color(t.foreground)
+                                .cursor_pointer()
+                                .hover({
+                                    let hover = t.hover;
+                                    move |s| s.bg(hover)
+                                })
+                                .child(format!("Action: {}", action.label()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(d) = &mut this.new_binding {
+                                        d.action_index = (d.action_index + 1) % Command::ALL.len();
+                                        d.error = None;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("new-kb-context")
+                                .h(CONTROL_HEIGHT)
+                                .px_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(t.border)
+                                .bg(t.elevated)
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_size(t.xs_size)
+                                .text_color(t.foreground)
+                                .cursor_pointer()
+                                .hover({
+                                    let hover = t.hover;
+                                    move |s| s.bg(hover)
+                                })
+                                .child(format!("Context: {}", context.as_str()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(d) = &mut this.new_binding {
+                                        d.context_index =
+                                            (d.context_index + 1) % KeyContext::ALL.len();
+                                        d.error = None;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            div()
+                                .h(CONTROL_HEIGHT)
+                                .w(px(160.0))
+                                .px_2()
+                                .rounded_md()
+                                .bg(t.background)
+                                .border_1()
+                                .border_color(if keys_focused {
+                                    t.accent_border
+                                } else {
+                                    t.border
+                                })
+                                .flex()
+                                .items_center()
+                                .overflow_hidden()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |_, _, window, cx| {
+                                        keys_state.read(cx).focus_handle(cx).focus(window, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(
+                                    text_input("new-kb-keys")
+                                        .debug_selector(|| "settings-new-kb-keys".into())
+                                        .key_context(
+                                            format!("{DEFAULT_INPUT_CONTEXT} Settings").as_str(),
+                                        )
+                                        .state(draft.keys.downgrade())
+                                        .placeholder("e.g. secondary-k")
+                                        .caret_color(t.accent)
+                                        .placeholder_color(t.muted)
+                                        .font(t.mono_font_spec())
+                                        .text_size(t.small_size)
+                                        .line_height(relative(1.35))
+                                        .min_w_0()
+                                        .w_full()
+                                        .whitespace_nowrap()
+                                        .overflow_x_scroll(),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("new-kb-save")
+                                .debug_selector(|| "settings-new-kb-save".into())
+                                .h(CONTROL_HEIGHT)
+                                .px_3()
+                                .rounded_md()
+                                .bg(t.accent)
+                                .text_color(t.on_accent)
+                                .text_size(t.xs_size)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .child("Add")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.commit_new_binding(window, cx);
+                                })),
+                        ),
+                )
+                .when_some(error, |el, msg| {
+                    el.child(div().text_size(t.xs_size).text_color(t.danger).child(msg))
+                })
+        });
+
+        let mut table = div()
+            .rounded_lg()
+            .border_1()
+            .border_color(t.border)
+            .bg(t.background)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(32.0))
+                    .px_3()
+                    .bg(t.elevated)
+                    .border_b_1()
+                    .border_color(t.border)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(t.xs_size)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.muted)
+                    .child(div().flex_1().min_w_0().child("Action"))
+                    .child(div().w(px(164.0)).flex_shrink_0().child("Context"))
+                    .child(div().w(px(168.0)).flex_shrink_0().child("Key Sequence"))
+                    .child(div().w(px(28.0)).flex_shrink_0()),
+            );
+
+        if filtered.is_empty() {
+            table = table.child(
+                div()
+                    .py_5()
+                    .px_4()
+                    .text_size(t.small_size)
+                    .text_color(t.muted)
+                    .child("No matching keyboard shortcuts."),
+            );
+        }
+
+        let filtered_len = filtered.len();
+        for (row_idx, (index, binding)) in filtered.into_iter().enumerate() {
+            let err = self
+                .field_errors
+                .get(&FieldKey::BindingKeys(index))
+                .cloned();
+            let tip_theme = t.clone();
+            table = table.child(
+                div()
+                    .px_3()
+                    .py_1p5()
+                    .when(row_idx + 1 < filtered_len, |el| {
+                        el.border_b_1().border_color(t.border.opacity(0.6))
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(t.small_size)
+                                            .text_color(t.foreground)
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .child(binding.action.label()),
+                                    )
+                                    .child(
+                                        div()
+                                            .font(t.mono_font_spec())
+                                            .text_size(px(10.0))
+                                            .text_color(t.muted)
+                                            .child(binding.action.as_str()),
+                                    ),
+                            )
+                            .child(
+                                div().w(px(164.0)).flex_shrink_0().child(
+                                    div()
+                                        .debug_selector(move || {
+                                            format!("settings-kb-context-{index}")
+                                        })
+                                        .h(CONTROL_HEIGHT)
+                                        .px_2()
+                                        .rounded_md()
+                                        .bg(t.elevated)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .flex()
+                                        .items_center()
+                                        .font(t.mono_font_spec())
+                                        .text_size(t.xs_size)
+                                        .text_color(t.muted)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(binding.context.as_str()),
+                                ),
+                            )
+                            .child(self.render_field_input(
+                                ("kb-keys", index),
+                                format!("settings-kb-keys-{index}"),
+                                FieldKey::BindingKeys(index),
+                                "secondary-…",
+                                true,
+                                Some(px(168.0)),
+                                window,
+                                cx,
+                            ))
+                            .child(self.render_row_action_button(
+                                ("kb-del", index),
+                                format!("settings-kb-delete-{index}"),
+                                Icon::Trash,
+                                "Delete binding",
+                                false,
+                                true,
+                                tip_theme,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.delete_binding(index, window, cx);
+                                }),
+                            )),
+                    )
+                    .when_some(err, |el, msg| {
+                        el.child(div().text_size(t.xs_size).text_color(t.danger).child(msg))
+                    }),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(self.render_section_header(ConfigSection::Keyboard, Some(add_btn)))
+            .child(filter_bar)
+            .when_some(new_binding_card, |el, card| el.child(card))
+            .child(table)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_row_action_button(
+        &self,
+        id: impl Into<ElementId>,
+        selector: String,
+        icon: Icon,
+        tooltip: &'static str,
+        disabled: bool,
+        danger: bool,
+        tip_theme: Theme,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Stateful<Div> {
+        let t = &self.theme;
+        let fg = if disabled {
+            t.muted.opacity(0.3)
+        } else {
+            t.muted
+        };
+        let hover_bg = if danger { t.danger_subtle } else { t.hover };
+        let hover_fg = if danger { t.danger } else { t.foreground };
+        let group_name = SharedString::from(selector.clone());
+
+        let mut btn = div()
+            .id(id)
+            .group(group_name.clone())
+            .debug_selector(move || selector.clone())
+            .size(px(24.0))
+            .flex_shrink_0()
+            .rounded_sm()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon.element(px(13.0), fg).when(!disabled, |el| {
+                el.group_hover(group_name, move |s| s.text_color(hover_fg))
+            }))
+            .tooltip_show_delay(TOOLTIP_DELAY)
+            .tooltip(move |_, cx| Tooltip::view(tooltip, None, tip_theme.clone(), cx));
+
+        if !disabled {
+            btn = btn
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(on_click);
+        }
+        btn
+    }
+}
+
+impl Render for SettingsModal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = &self.theme;
+        let is_highlighting = self.active_section == ConfigSection::Highlighting;
+
+        let content = match self.active_section {
+            ConfigSection::Highlighting => self.render_highlighting_section(window, cx),
+            ConfigSection::Appearance => self.render_appearance_section(window, cx),
+            ConfigSection::Viewer => self.render_viewer_section(window, cx),
+            ConfigSection::Search => self.render_search_section(window, cx),
+            ConfigSection::Window => self.render_window_section(window, cx),
+            ConfigSection::Files => self.render_files_section(window, cx),
+            ConfigSection::Keyboard => self.render_keyboard_section(window, cx),
+        };
+
+        let content_pane = if is_highlighting {
+            div()
+                .debug_selector(|| "settings-content".into())
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .px_5()
+                .py_4()
+                .child(content)
+                .into_any_element()
+        } else {
+            div()
+                .id("settings-content-scroll")
+                .debug_selector(|| "settings-content".into())
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.content_scroll)
+                .px_5()
+                .py_4()
+                .child(content)
+                .into_any_element()
+        };
+
+        div()
+            .id("settings-modal")
+            .debug_selector(|| "settings-modal".into())
+            .key_context("Workspace Settings")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .bg(t.panel)
+            .font(t.ui_font_spec())
+            .text_size(t.ui_size)
+            .text_color(t.foreground)
+            .flex()
+            .flex_col()
+            .on_action(cx.listener(|this, action: &Execute, window, cx| {
+                this.handle_action(action.command, window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if this.focused_text_input(window, cx).is_none() {
+                        this.focus_handle.focus(window, cx);
+                    }
+                }),
+            )
+            .child(self.render_header(window, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_row()
+                    .child(self.render_sidebar(cx))
+                    .child(content_pane),
+            )
+    }
+}
+
+fn section_label(section: ConfigSection) -> &'static str {
+    match section {
+        ConfigSection::Highlighting => "Highlighting",
+        ConfigSection::Appearance => "Appearance",
+        ConfigSection::Viewer => "Viewer",
+        ConfigSection::Search => "Search & Presets",
+        ConfigSection::Window => "Window",
+        ConfigSection::Files => "Files & Session",
+        ConfigSection::Keyboard => "Keyboard",
+    }
+}
+
+fn section_description(section: ConfigSection) -> &'static str {
+    match section {
+        ConfigSection::Highlighting => {
+            "Colorize matching log lines automatically using ordered regular expressions."
+        }
+        ConfigSection::Appearance => {
+            "Configure interface fonts, log monospace fonts, and semantic color tokens."
+        }
+        ConfigSection::Viewer => {
+            "Control gutters, line spacing, overview minimap, following, and file polling."
+        }
+        ConfigSection::Search => {
+            "Configure default search options and manage saved patterns and snippet presets."
+        }
+        ConfigSection::Window => {
+            "Configure window title, default size, filter pane layout, and status bar."
+        }
+        ConfigSection::Files => {
+            "Manage session persistence, recent file history, favorite paths, and startup logs."
+        }
+        ConfigSection::Keyboard => {
+            "Inspect, search, and customize keyboard shortcuts across all Nox contexts."
+        }
+    }
+}
+
+fn section_icon(section: ConfigSection) -> Icon {
+    match section {
+        ConfigSection::Highlighting => Icon::Highlighter,
+        ConfigSection::Appearance => Icon::Palette,
+        ConfigSection::Viewer => Icon::Sliders,
+        ConfigSection::Search => Icon::Search,
+        ConfigSection::Window => Icon::AppWindow,
+        ConfigSection::Files => Icon::Folder,
+        ConfigSection::Keyboard => Icon::Keyboard,
+    }
+}
+
+fn format_float(value: f32) -> String {
+    if (value - value.round()).abs() < 1e-4 {
+        format!("{}", value.round() as i64)
+    } else {
+        format!("{value:.1}")
+    }
+}
+
+fn compact_path_display(path: &std::path::Path) -> String {
+    if let Some(home) = std::env::var_os("HOME") {
+        let home_path = std::path::Path::new(&home);
+        if let Ok(rest) = path.strip_prefix(home_path) {
+            return format!("~/{}", rest.display());
+        }
+    }
+    path.display().to_string()
+}
+
+fn parse_f32_range(raw: &str, min: f32, max: f32, label: &str) -> Result<f32, String> {
+    let val = raw
+        .parse::<f32>()
+        .map_err(|_| format!("{label} must be a number"))?;
+    if !val.is_finite() || !(min..=max).contains(&val) {
+        return Err(format!("{label} must be {min}–{max}"));
+    }
+    Ok(val)
+}
+
+fn parse_usize_range(raw: &str, min: usize, max: usize, label: &str) -> Result<usize, String> {
+    let val = raw
+        .parse::<usize>()
+        .map_err(|_| format!("{label} must be a whole number"))?;
+    if !(min..=max).contains(&val) {
+        return Err(format!("{label} must be {min}–{max}"));
+    }
+    Ok(val)
+}
+
+fn parse_u64_range(raw: &str, min: u64, max: u64, label: &str) -> Result<u64, String> {
+    let val = raw
+        .parse::<u64>()
+        .map_err(|_| format!("{label} must be a whole number"))?;
+    if !(min..=max).contains(&val) {
+        return Err(format!("{label} must be {min}–{max}"));
+    }
+    Ok(val)
+}
+
+fn validate_preset(preset: &Preset) -> Result<(), String> {
+    match (&preset.pattern, &preset.snippet) {
+        (Some(pattern), None) => {
+            if preset.mode == SearchMode::Regex {
+                let compiled = if preset.whole_word == PresetToggle::On {
+                    format!(r"\b(?:{pattern})\b")
+                } else {
+                    pattern.clone()
+                };
+                regex::RegexBuilder::new(&compiled)
+                    .case_insensitive(preset.match_case == PresetToggle::Off)
+                    .build()
+                    .map_err(|err| format!("Invalid regex: {err}"))?;
+            }
+            Ok(())
+        }
+        (None, Some(snippet)) => {
+            let parsed =
+                ParsedSnippet::parse(snippet).map_err(|err| format!("Invalid snippet: {err}"))?;
+            if preset.mode == SearchMode::Regex {
+                let expanded = parsed.validation_regex_text();
+                let compiled = if preset.whole_word == PresetToggle::On {
+                    format!(r"\b(?:{expanded})\b")
+                } else {
+                    expanded
+                };
+                regex::RegexBuilder::new(&compiled)
+                    .case_insensitive(preset.match_case == PresetToggle::Off)
+                    .build()
+                    .map_err(|err| format!("Invalid regex: {err}"))?;
+            }
+            Ok(())
+        }
+        _ => Err("Preset must define either pattern or snippet".to_owned()),
+    }
+}

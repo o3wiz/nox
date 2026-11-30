@@ -2348,3 +2348,194 @@ fn new_window_default_binding_and_migration() {
         Command::NewWindow
     ));
 }
+
+#[test]
+fn open_settings_and_close_settings_default_bindings_and_migration() {
+    use nox::config::{Command, KeyContext};
+
+    let defaults = Config::load(None).unwrap();
+    let has_binding = |cfg: &Config, keys: &str, context: KeyContext, action: Command| {
+        cfg.keyboard
+            .bindings
+            .iter()
+            .any(|b| b.keys == keys && b.context == context && b.action == action)
+    };
+
+    assert!(has_binding(
+        &defaults,
+        "secondary-,",
+        KeyContext::Workspace,
+        Command::OpenSettings
+    ));
+    assert!(has_binding(
+        &defaults,
+        "escape",
+        KeyContext::Settings,
+        Command::CloseSettings
+    ));
+
+    // Migrating an older keyboard.json adds both Settings bindings.
+    let upgrade_dir = tempdir().unwrap();
+    fs::write(
+        upgrade_dir.path().join("keyboard.json"),
+        r#"{
+  "$schema": "schemas/keyboard.schema.json",
+  "bindings": [
+    { "keys": "secondary-o", "context": "Workspace", "action": "open" }
+  ]
+}"#,
+    )
+    .unwrap();
+    let report = config::migrate_config(upgrade_dir.path()).unwrap();
+    assert!(report.added_bindings > 0);
+    let upgraded = Config::load(Some(upgrade_dir.path())).unwrap();
+    assert!(has_binding(
+        &upgraded,
+        "secondary-,",
+        KeyContext::Workspace,
+        Command::OpenSettings
+    ));
+    assert!(has_binding(
+        &upgraded,
+        "escape",
+        KeyContext::Settings,
+        Command::CloseSettings
+    ));
+
+    // Custom rebindings for open_settings are preserved without adding secondary-,.
+    let custom_dir = tempdir().unwrap();
+    fs::write(
+        custom_dir.path().join("keyboard.json"),
+        r#"{
+  "$schema": "schemas/keyboard.schema.json",
+  "bindings": [
+    { "keys": "secondary-;", "context": "Workspace", "action": "open_settings" }
+  ]
+}"#,
+    )
+    .unwrap();
+    config::migrate_config(custom_dir.path()).unwrap();
+    let custom_migrated = Config::load(Some(custom_dir.path())).unwrap();
+    assert!(has_binding(
+        &custom_migrated,
+        "secondary-;",
+        KeyContext::Workspace,
+        Command::OpenSettings
+    ));
+    assert!(!has_binding(
+        &custom_migrated,
+        "secondary-,",
+        KeyContext::Workspace,
+        Command::OpenSettings
+    ));
+}
+
+#[test]
+fn save_section_writes_valid_atomic_json_with_schema_and_round_trips() {
+    use nox::config::{ConfigSection, HighlightRule, Preset, PresetToggle};
+
+    let root = tempdir().unwrap();
+    let cfg_dir = root.path().join("user-config");
+
+    let mut cfg = Config::defaults();
+    cfg.highlighting.enabled = false;
+    cfg.highlighting.rules.push(HighlightRule {
+        name: "Notice".into(),
+        pattern: r"\bNOTICE\b".into(),
+        color: "#5EEAD4".into(),
+        case_sensitive: true,
+    });
+    cfg.appearance.accent = "#89B4FA".into();
+    cfg.appearance.font_size = 15.0;
+    cfg.viewer.line_numbers = false;
+    cfg.viewer.cursor_surrounding_lines = 4;
+    cfg.search.mode = SearchMode::Literal;
+    cfg.search.presets.push(Preset {
+        name: "Custom".into(),
+        pattern: Some("timeout".into()),
+        snippet: None,
+        mode: SearchMode::Literal,
+        highlight_match: false,
+        match_case: PresetToggle::On,
+        whole_word: PresetToggle::Off,
+        select_text: Some("time".into()),
+    });
+    cfg.window.title = "Custom Nox".into();
+    cfg.window.show_status_bar = false;
+    cfg.files.favorites.push("/var/log/app.log".into());
+    cfg.files.recent_limit = 50;
+
+    // Saving a single section creates the directory + schemas and only writes that section file.
+    let saved_hl = cfg
+        .save_section(ConfigSection::Highlighting, &cfg_dir)
+        .unwrap();
+    assert_eq!(saved_hl, cfg_dir.join("highlighting.json"));
+    assert!(cfg_dir.join("schemas/highlighting.schema.json").is_file());
+    assert!(cfg_dir.join("schemas/common.schema.json").is_file());
+    assert!(!cfg_dir.join("appearance.json").exists());
+
+    let raw_hl = fs::read_to_string(&saved_hl).unwrap();
+    let parsed_hl: serde_json::Value = serde_json::from_str(&raw_hl).unwrap();
+    assert_eq!(parsed_hl["$schema"], "schemas/highlighting.schema.json");
+    assert_eq!(parsed_hl["enabled"], false);
+
+    // Invalid configs are rejected before touching an existing valid file on disk.
+    let mut invalid = cfg.clone();
+    invalid.highlighting.rules[0].pattern = "[unclosed".into();
+    assert!(
+        invalid
+            .save_section(ConfigSection::Highlighting, &cfg_dir)
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(&saved_hl).unwrap(), raw_hl);
+
+    // Saving every section round-trips identically through Config::load.
+    for &section in ConfigSection::ALL {
+        cfg.save_section(section, &cfg_dir).unwrap();
+    }
+    let reloaded = Config::load(Some(&cfg_dir)).unwrap();
+    assert_eq!(reloaded, cfg);
+
+    // Resetting a single section restores only that section to defaults.
+    let mut reset = cfg.clone();
+    reset.reset_section(ConfigSection::Appearance);
+    assert_eq!(reset.appearance, Config::defaults().appearance);
+    assert_eq!(reset.highlighting, cfg.highlighting);
+    assert_eq!(reset.window, cfg.window);
+}
+
+#[test]
+fn resolve_run_config_dirs_uses_existing_default_and_explicit_precedence() {
+    let dir = tempdir().unwrap();
+    let explicit = dir.path().join("explicit");
+    let missing_default = dir.path().join("missing-default");
+    let existing_default = dir.path().join("existing-default");
+    fs::create_dir_all(&existing_default).unwrap();
+
+    // Explicit directory takes precedence over default.
+    assert_eq!(
+        config::resolve_run_config_dirs_with_default(
+            Some(explicit.clone()),
+            Some(existing_default.clone())
+        ),
+        (Some(explicit.clone()), Some(explicit))
+    );
+
+    // Nonexistent default dir loads embedded defaults (None) but saves to default dir.
+    assert_eq!(
+        config::resolve_run_config_dirs_with_default(None, Some(missing_default.clone())),
+        (None, Some(missing_default))
+    );
+
+    // Existing default dir is used for both loading and saving.
+    assert_eq!(
+        config::resolve_run_config_dirs_with_default(None, Some(existing_default.clone())),
+        (Some(existing_default.clone()), Some(existing_default))
+    );
+
+    // Neither explicit nor default returns (None, None).
+    assert_eq!(
+        config::resolve_run_config_dirs_with_default(None, None),
+        (None, None)
+    );
+}

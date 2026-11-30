@@ -7,6 +7,16 @@
       "context": "Workspace"
     },
     {
+      "keys": "secondary-,",
+      "action": "open_settings",
+      "context": "Workspace"
+    },
+    {
+      "keys": "escape",
+      "action": "close_settings",
+      "context": "Settings"
+    },
+    {
       "keys": "secondary-o",
       "action": "open",
       "context": "Workspace"
