@@ -59,7 +59,7 @@ use scrollbar::{
 };
 use selectable_text::{RowLayoutCache, SelectableRowText, TextPressEvent};
 use serde::Deserialize;
-use settings::SettingsModal;
+use settings::{SettingsModal, SettingsSection};
 use std::{
     cell::Cell,
     collections::{BTreeSet, HashSet, VecDeque},
@@ -471,7 +471,7 @@ impl Global for SharedAppConfig {}
 
 struct SettingsWindowState {
     handle: Option<WindowHandle<SettingsModal>>,
-    last_section: ConfigSection,
+    last_section: SettingsSection,
     sidebar_collapsed: bool,
 }
 
@@ -479,7 +479,7 @@ impl Default for SettingsWindowState {
     fn default() -> Self {
         Self {
             handle: None,
-            last_section: ConfigSection::Highlighting,
+            last_section: SettingsSection::Highlighting,
             sidebar_collapsed: false,
         }
     }
@@ -502,7 +502,7 @@ fn notify_workspace_windows(cx: &mut App) {
 }
 
 pub(super) fn on_settings_window_closed(
-    last_section: ConfigSection,
+    last_section: SettingsSection,
     sidebar_collapsed: bool,
     cx: &mut App,
 ) {
@@ -8815,7 +8815,7 @@ fn open_or_focus_settings_window(
             let (last_section, sidebar_collapsed) = cx
                 .try_global::<SettingsWindowState>()
                 .map(|state| (state.last_section, state.sidebar_collapsed))
-                .unwrap_or((ConfigSection::Highlighting, false));
+                .unwrap_or((SettingsSection::Highlighting, false));
             match cx.open_window(options, |window, cx| {
                 cx.new(|cx| {
                     SettingsModal::new(
@@ -20494,10 +20494,13 @@ mod tests {
             );
             settings_handle
                 .read_with(&scx, |modal, _| {
-                    assert_eq!(modal.active_section(), ConfigSection::Highlighting);
+                    assert_eq!(modal.active_section(), SettingsSection::Highlighting);
                     assert!(!modal.sidebar_collapsed());
                 })
                 .unwrap();
+
+            // Redundant header close button was removed since Settings is a native window.
+            assert!(scx.debug_bounds("settings-close").is_none());
 
             // Collapse sidebar to compact icon-only rail.
             let toggle = scx
@@ -20523,13 +20526,14 @@ mod tests {
 
             // Every section remains one click away while collapsed.
             let nav_cases = [
-                (ConfigSection::Highlighting, "settings-nav-highlighting"),
-                (ConfigSection::Appearance, "settings-nav-appearance"),
-                (ConfigSection::Viewer, "settings-nav-viewer"),
-                (ConfigSection::Search, "settings-nav-search"),
-                (ConfigSection::Window, "settings-nav-window"),
-                (ConfigSection::Files, "settings-nav-files"),
-                (ConfigSection::Keyboard, "settings-nav-keyboard"),
+                (SettingsSection::Highlighting, "settings-nav-highlighting"),
+                (SettingsSection::Appearance, "settings-nav-appearance"),
+                (SettingsSection::Viewer, "settings-nav-viewer"),
+                (SettingsSection::Search, "settings-nav-search"),
+                (SettingsSection::Patterns, "settings-nav-patterns"),
+                (SettingsSection::Window, "settings-nav-window"),
+                (SettingsSection::Files, "settings-nav-files"),
+                (SettingsSection::Keyboard, "settings-nav-keyboard"),
             ];
             for (section, nav_id) in nav_cases {
                 let pos = scx
@@ -20545,12 +20549,8 @@ mod tests {
                     .unwrap();
             }
 
-            // Close via header close button.
-            let close_btn = scx
-                .debug_bounds("settings-close")
-                .expect("close button")
-                .center();
-            scx.simulate_click(close_btn, Modifiers::none());
+            // Close via Escape shortcut (OS window close & Cmd/Ctrl+W also remain available).
+            scx.simulate_keystrokes("escape");
             scx.run_until_parked();
         }
         assert_eq!(cx.windows().len(), 1);
@@ -20562,7 +20562,7 @@ mod tests {
             scx.run_until_parked();
             reopened
                 .read_with(&scx, |modal, _| {
-                    assert_eq!(modal.active_section(), ConfigSection::Keyboard);
+                    assert_eq!(modal.active_section(), SettingsSection::Keyboard);
                     assert!(modal.sidebar_collapsed());
                 })
                 .unwrap();
@@ -20628,6 +20628,23 @@ mod tests {
         {
             let mut scx = VisualTestContext::from_window(settings_handle.into(), cx);
             scx.run_until_parked();
+
+            // Highlighting controls align on the top title row of the section header.
+            let hl_header = scx
+                .debug_bounds("settings-section-header-highlighting")
+                .expect("highlighting section header");
+            let hl_title_row = scx
+                .debug_bounds("settings-section-title-row-highlighting")
+                .expect("highlighting title row");
+            let hl_controls = scx
+                .debug_bounds("settings-hl-controls")
+                .expect("highlighting controls");
+            assert_eq!(hl_title_row.origin.y, hl_header.origin.y);
+            assert!(
+                hl_controls.origin.y >= hl_title_row.origin.y - px(1.0)
+                    && hl_controls.bottom() <= hl_title_row.bottom() + px(1.0),
+                "expected Enabled and + Add Rule aligned on the title row: controls={hl_controls:?}, title_row={hl_title_row:?}"
+            );
 
             // Highlighting table, sticky footer, scrollable rows body, and solid color swatches are rendered.
             let table_before = scx
@@ -20923,9 +20940,25 @@ mod tests {
                 })
                 .unwrap();
 
-            // Search: switch default mode to Literal, toggle preset mode via Literal button, and add a preset.
+            // Search: contains default search options only (Saved Patterns live in their own section).
             click_id(&mut scx, "settings-nav-search");
+            assert!(scx.debug_bounds("settings-preset-add").is_none());
+            assert!(scx.debug_bounds("settings-patterns-table").is_none());
             click_id(&mut scx, "settings-search-mode-literal");
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(view.config.search.mode, SearchMode::Literal);
+                })
+                .unwrap();
+
+            // Saved Patterns: separate fixed-height scrollable section backed by search.json.
+            click_id(&mut scx, "settings-nav-patterns");
+            let patterns_header_before = scx
+                .debug_bounds("settings-section-header-patterns")
+                .expect("patterns section header");
+            let patterns_table_before = scx
+                .debug_bounds("settings-patterns-table")
+                .expect("patterns fixed-height table");
             click_id(&mut scx, "settings-preset-mode-lit-0");
             click_id(&mut scx, "settings-preset-add");
             ws_handle
@@ -20936,6 +20969,69 @@ mod tests {
                     assert_eq!(view.filtered_presets.len(), 4);
                 })
                 .unwrap();
+            // Add more presets to overflow the fixed table height: table stays fixed height and scrolls cleanly.
+            let add_preset_pos = scx
+                .debug_bounds("settings-preset-add")
+                .expect("add preset button")
+                .center();
+            for _ in 0..8 {
+                scx.simulate_click(add_preset_pos, Modifiers::none());
+                scx.run_until_parked();
+            }
+            let patterns_header_after = scx
+                .debug_bounds("settings-section-header-patterns")
+                .expect("patterns section header after overflow");
+            let patterns_table_after = scx
+                .debug_bounds("settings-patterns-table")
+                .expect("patterns table after overflow");
+            assert_eq!(
+                patterns_header_after.origin.y,
+                patterns_header_before.origin.y
+            );
+            assert_eq!(
+                patterns_table_after.size.height,
+                patterns_table_before.size.height
+            );
+            let patterns_scroll_box = scx
+                .debug_bounds("settings-patterns-rows-scroll")
+                .expect("patterns rows scroll container");
+            scx.simulate_event(ScrollWheelEvent {
+                position: patterns_scroll_box.center(),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(2000.0))),
+                modifiers: Modifiers::none(),
+                touch_phase: TouchPhase::Moved,
+            });
+            scx.run_until_parked();
+            let preset_row0 = scx
+                .debug_bounds("settings-preset-row-0")
+                .expect("preset row 0 after scroll");
+            assert!(
+                preset_row0.origin.y >= patterns_scroll_box.origin.y - px(1.0)
+                    && preset_row0.bottom() <= patterns_scroll_box.bottom() + px(1.0)
+            );
+            // Resetting Saved Patterns resets only presets without disturbing Search defaults.
+            click_id(&mut scx, "settings-reset-section");
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(view.config.search.mode, SearchMode::Literal);
+                    assert_eq!(
+                        view.config.search.presets,
+                        Config::defaults().search.presets
+                    );
+                })
+                .unwrap();
+            // Mutate presets again, then reset Search: Search defaults reset without disturbing presets.
+            click_id(&mut scx, "settings-preset-add");
+            click_id(&mut scx, "settings-nav-search");
+            click_id(&mut scx, "settings-reset-section");
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(view.config.search.mode, Config::defaults().search.mode);
+                    assert_eq!(view.config.search.presets.len(), 4);
+                })
+                .unwrap();
+            // Restore Search mode to Literal so final persistence check below verifies Search changes too.
+            click_id(&mut scx, "settings-search-mode-literal");
 
             // Window: toggle status bar visibility.
             click_id(&mut scx, "settings-nav-window");
@@ -20957,8 +21053,127 @@ mod tests {
                 })
                 .unwrap();
 
-            // Keyboard: filter shortcuts for open_settings, verify Context height matches Key Sequence height, and rebind live.
+            // Keyboard: pinned header/filter + fixed-height scrollable rows, disabled + Add Binding,
+            // stacked equal-size Add/Cancel buttons spanning New Keybinding height, and live rebinding.
             click_id(&mut scx, "settings-nav-keyboard");
+            let kb_header_before = scx
+                .debug_bounds("settings-section-header-keyboard")
+                .expect("keyboard section header");
+            let kb_filter_before = scx
+                .debug_bounds("settings-kb-filter-bar")
+                .expect("keyboard filter bar");
+            let kb_table_before = scx
+                .debug_bounds("settings-kb-table")
+                .expect("keyboard table");
+            let kb_scroll_box = scx
+                .debug_bounds("settings-kb-rows-scroll")
+                .expect("keyboard rows scroll");
+            let kb_row0_before = scx
+                .debug_bounds("settings-kb-row-0")
+                .expect("keyboard row 0 before scroll");
+            scx.simulate_event(ScrollWheelEvent {
+                position: kb_scroll_box.center(),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(-400.0))),
+                modifiers: Modifiers::none(),
+                touch_phase: TouchPhase::Moved,
+            });
+            scx.run_until_parked();
+            let kb_header_after = scx
+                .debug_bounds("settings-section-header-keyboard")
+                .expect("keyboard section header after scroll");
+            let kb_filter_after = scx
+                .debug_bounds("settings-kb-filter-bar")
+                .expect("keyboard filter bar after scroll");
+            let kb_table_after = scx
+                .debug_bounds("settings-kb-table")
+                .expect("keyboard table after scroll");
+            let kb_row0_after = scx
+                .debug_bounds("settings-kb-row-0")
+                .expect("keyboard row 0 after scroll");
+            assert_eq!(kb_header_after.origin.y, kb_header_before.origin.y);
+            assert_eq!(kb_filter_after.origin.y, kb_filter_before.origin.y);
+            assert_eq!(kb_table_after.size.height, kb_table_before.size.height);
+            assert!(
+                kb_row0_after.origin.y < kb_row0_before.origin.y,
+                "expected keyboard rows to scroll independently of header and filter bar"
+            );
+
+            // Open New Keybinding card: + Add Binding stays visible (disabled) and Add/Cancel stack full height.
+            click_id(&mut scx, "settings-kb-add");
+            assert!(scx.debug_bounds("settings-kb-new-card").is_some());
+            // Clicking disabled + Add Binding does not close the New Keybinding card.
+            click_id(&mut scx, "settings-kb-add");
+            assert!(scx.debug_bounds("settings-kb-new-card").is_some());
+
+            let assert_add_cancel_geometry = |scx: &mut VisualTestContext, context_label: &str| {
+                let card = scx
+                    .debug_bounds("settings-kb-new-card")
+                    .expect("new keybinding card");
+                let actions = scx
+                    .debug_bounds("settings-kb-new-actions")
+                    .expect("new keybinding action column");
+                let add_btn = scx
+                    .debug_bounds("settings-new-kb-save")
+                    .expect("new keybinding Add button");
+                let cancel_btn = scx
+                    .debug_bounds("settings-new-kb-cancel")
+                    .expect("new keybinding Cancel button");
+                assert!(
+                    (f32::from(add_btn.size.width) - f32::from(cancel_btn.size.width)).abs() <= 0.5,
+                    "{context_label}: Add and Cancel should share width ({add_btn:?} vs {cancel_btn:?})"
+                );
+                assert!(
+                    (f32::from(add_btn.size.height) - f32::from(cancel_btn.size.height)).abs()
+                        <= 1.0,
+                    "{context_label}: Add and Cancel should share height ({add_btn:?} vs {cancel_btn:?})"
+                );
+                assert!(
+                    cancel_btn.origin.y > add_btn.bottom(),
+                    "{context_label}: Cancel should be below Add ({add_btn:?} vs {cancel_btn:?})"
+                );
+                assert!(
+                    (f32::from(add_btn.origin.y) - f32::from(actions.origin.y)).abs() <= 0.5
+                        && (f32::from(cancel_btn.bottom()) - f32::from(actions.bottom())).abs()
+                            <= 0.5,
+                    "{context_label}: Add/Cancel should span full action column height"
+                );
+                // Card has p_3() (12px) padding + border_1() (1px) = 13px top & bottom inset.
+                assert!(
+                    (f32::from(actions.origin.y - card.origin.y) - 13.0).abs() <= 1.5
+                        && (f32::from(card.bottom() - actions.bottom()) - 13.0).abs() <= 1.5,
+                    "{context_label}: action column should span full inner height of New Keybinding card ({actions:?} inside {card:?})"
+                );
+            };
+            assert_add_cancel_geometry(&mut scx, "default");
+
+            // Trigger validation error (empty key sequence) and verify Add/Cancel still span full height.
+            click_id(&mut scx, "settings-new-kb-save");
+            assert_add_cancel_geometry(&mut scx, "with validation error");
+
+            // Cancel dismisses the card and re-enables + Add Binding.
+            click_id(&mut scx, "settings-new-kb-cancel");
+            assert!(scx.debug_bounds("settings-kb-new-card").is_none());
+            click_id(&mut scx, "settings-kb-add");
+            assert!(scx.debug_bounds("settings-kb-new-card").is_some());
+            click_id(&mut scx, "settings-new-kb-keys");
+            scx.simulate_input("secondary-shift-y");
+            scx.run_until_parked();
+            let before_bindings_len = ws_handle
+                .read_with(&scx, |view, _| view.config.keyboard.bindings.len())
+                .unwrap();
+            click_id(&mut scx, "settings-new-kb-save");
+            assert!(scx.debug_bounds("settings-kb-new-card").is_none());
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(view.config.keyboard.bindings.len(), before_bindings_len + 1);
+                    assert_eq!(
+                        view.config.keyboard.bindings.last().unwrap().keys,
+                        "secondary-shift-y"
+                    );
+                })
+                .unwrap();
+
+            // Filter shortcuts for open_settings (resets scroll offset), verify Context height matches Key Sequence height, and rebind live.
             click_id(&mut scx, "settings-kb-filter");
             scx.simulate_input("open_settings");
             scx.run_until_parked();
@@ -21002,9 +21217,14 @@ mod tests {
             assert_eq!(reloaded.appearance, Config::defaults().appearance);
             assert!(!reloaded.viewer.line_numbers);
             assert_eq!(reloaded.search.mode, SearchMode::Literal);
+            assert_eq!(reloaded.search.presets.len(), 4);
             assert!(!reloaded.window.show_status_bar);
             assert_eq!(reloaded.files.favorites.len(), 1);
             assert_eq!(reloaded.keyboard.bindings[1].keys, "secondary-;");
+            assert_eq!(
+                reloaded.keyboard.bindings.last().unwrap().keys,
+                "secondary-shift-y"
+            );
         }
     }
 }

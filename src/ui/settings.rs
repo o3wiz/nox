@@ -189,15 +189,114 @@ struct NewBindingDraft {
     error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SettingsSection {
+    Highlighting,
+    Appearance,
+    Viewer,
+    Search,
+    Patterns,
+    Window,
+    Files,
+    Keyboard,
+}
+
+impl SettingsSection {
+    pub const ALL: &'static [SettingsSection] = &[
+        Self::Highlighting,
+        Self::Appearance,
+        Self::Viewer,
+        Self::Search,
+        Self::Patterns,
+        Self::Window,
+        Self::Files,
+        Self::Keyboard,
+    ];
+
+    pub fn config_section(self) -> ConfigSection {
+        match self {
+            Self::Highlighting => ConfigSection::Highlighting,
+            Self::Appearance => ConfigSection::Appearance,
+            Self::Viewer => ConfigSection::Viewer,
+            Self::Search | Self::Patterns => ConfigSection::Search,
+            Self::Window => ConfigSection::Window,
+            Self::Files => ConfigSection::Files,
+            Self::Keyboard => ConfigSection::Keyboard,
+        }
+    }
+
+    pub fn key_name(self) -> &'static str {
+        match self {
+            Self::Patterns => "patterns",
+            _ => self.config_section().key_name(),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Highlighting => "Highlighting",
+            Self::Appearance => "Appearance",
+            Self::Viewer => "Viewer",
+            Self::Search => "Search",
+            Self::Patterns => "Saved Patterns",
+            Self::Window => "Window",
+            Self::Files => "Files & Session",
+            Self::Keyboard => "Keyboard",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Highlighting => {
+                "Colorize matching log lines automatically using ordered regular expressions."
+            }
+            Self::Appearance => {
+                "Configure interface fonts, log monospace fonts, and semantic color tokens."
+            }
+            Self::Viewer => {
+                "Control gutters, line spacing, overview minimap, following, and file polling."
+            }
+            Self::Search => "Configure default search options applied to newly opened tabs.",
+            Self::Patterns => "Manage saved search patterns and interactive snippet presets.",
+            Self::Window => {
+                "Configure window title, default size, filter pane layout, and status bar."
+            }
+            Self::Files => {
+                "Manage session persistence, recent file history, favorite paths, and startup logs."
+            }
+            Self::Keyboard => {
+                "Inspect, search, and customize keyboard shortcuts across all Nox contexts."
+            }
+        }
+    }
+
+    pub fn icon(self) -> Icon {
+        match self {
+            Self::Highlighting => Icon::Highlighter,
+            Self::Appearance => Icon::Palette,
+            Self::Viewer => Icon::Sliders,
+            Self::Search => Icon::Search,
+            Self::Patterns => Icon::ListFilter,
+            Self::Window => Icon::AppWindow,
+            Self::Files => Icon::Folder,
+            Self::Keyboard => Icon::Keyboard,
+        }
+    }
+
+    pub fn uses_fixed_table_layout(self) -> bool {
+        matches!(self, Self::Highlighting | Self::Patterns | Self::Keyboard)
+    }
+}
+
 pub struct SettingsModal {
     config: Config,
     theme: Theme,
     config_dir: Option<PathBuf>,
-    active_section: ConfigSection,
+    active_section: SettingsSection,
     sidebar_collapsed: bool,
     focus_handle: FocusHandle,
     content_scroll: ScrollHandle,
-    hl_table_scroll: ScrollHandle,
+    table_scroll: ScrollHandle,
     fields: HashMap<FieldKey, FieldSlot>,
     field_errors: HashMap<FieldKey, String>,
     active_color_picker: Option<ColorPickerTarget>,
@@ -213,7 +312,7 @@ impl SettingsModal {
     pub fn new(
         config: Config,
         config_dir: Option<PathBuf>,
-        initial_section: ConfigSection,
+        initial_section: SettingsSection,
         sidebar_collapsed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -223,9 +322,14 @@ impl SettingsModal {
         focus_handle.focus(window, cx);
         let keyboard_filter = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
         let subscriptions = vec![
-            cx.subscribe_in(&keyboard_filter, window, |_, _, _: &TextChanged, _, cx| {
-                cx.notify();
-            }),
+            cx.subscribe_in(
+                &keyboard_filter,
+                window,
+                |this, _, _: &TextChanged, _, cx| {
+                    this.table_scroll.set_offset(point(px(0.), px(0.)));
+                    cx.notify();
+                },
+            ),
             cx.on_focus_lost(window, |this, window, cx| {
                 this.focus_handle.focus(window, cx);
             }),
@@ -253,7 +357,7 @@ impl SettingsModal {
             sidebar_collapsed,
             focus_handle,
             content_scroll: ScrollHandle::new(),
-            hl_table_scroll: ScrollHandle::new(),
+            table_scroll: ScrollHandle::new(),
             fields: HashMap::new(),
             field_errors: HashMap::new(),
             active_color_picker: None,
@@ -269,7 +373,7 @@ impl SettingsModal {
     }
 
     #[cfg(test)]
-    pub fn active_section(&self) -> ConfigSection {
+    pub fn active_section(&self) -> SettingsSection {
         self.active_section
     }
 
@@ -288,7 +392,7 @@ impl SettingsModal {
         window: &Window,
         cx: &App,
     ) -> Option<Entity<EditableTextState>> {
-        if self.active_section == ConfigSection::Keyboard
+        if self.active_section == SettingsSection::Keyboard
             && self
                 .keyboard_filter
                 .read(cx)
@@ -336,9 +440,8 @@ impl SettingsModal {
             cx.notify();
             return;
         }
-        if self.new_binding.take().is_some() {
-            self.focus_handle.focus(window, cx);
-            cx.notify();
+        if self.new_binding.is_some() {
+            self.cancel_new_binding(window, cx);
             return;
         }
         self.close_window(window, cx);
@@ -386,7 +489,7 @@ impl SettingsModal {
 
     fn select_section(
         &mut self,
-        section: ConfigSection,
+        section: SettingsSection,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -398,7 +501,7 @@ impl SettingsModal {
         self.active_color_picker = None;
         self.new_binding = None;
         self.content_scroll.set_offset(point(px(0.), px(0.)));
-        self.hl_table_scroll.set_offset(point(px(0.), px(0.)));
+        self.table_scroll.set_offset(point(px(0.), px(0.)));
         self.rebuild_section_fields(window, cx);
         self.focus_handle.focus(window, cx);
         cx.notify();
@@ -406,18 +509,43 @@ impl SettingsModal {
 
     fn reset_active_section(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let section = self.active_section;
-        self.config.reset_section(section);
+        let config_section = section.config_section();
+        match section {
+            SettingsSection::Search => {
+                let defaults = Config::defaults().search;
+                self.config.search.mode = defaults.mode;
+                self.config.search.case_sensitive = defaults.case_sensitive;
+                self.config.search.whole_word = defaults.whole_word;
+                self.config.search.invert = defaults.invert;
+                self.config.search.highlight_matches = defaults.highlight_matches;
+                self.config.search.context_lines = defaults.context_lines;
+                self.config.search.max_results = defaults.max_results;
+            }
+            SettingsSection::Patterns => {
+                self.config.search.presets = Config::defaults().search.presets;
+            }
+            _ => self.config.reset_section(config_section),
+        }
         self.active_color_picker = None;
         self.new_binding = None;
+        self.table_scroll.set_offset(point(px(0.), px(0.)));
         self.refresh_theme(cx);
         self.rebuild_section_fields(window, cx);
-        if self.emit_change(section, true, cx) {
+        if self.emit_change(config_section, true, cx) {
             self.status_notice = Some((
                 StatusTone::Success,
-                format!("Reset {} to defaults", section_label(section)),
+                format!("Reset {} to defaults", section.label()),
             ));
         }
         cx.notify();
+    }
+
+    fn scroll_table_to_bottom(&self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.on_next_frame(window, |this, _, cx| {
+            let max_y = this.table_scroll.max_offset().y;
+            this.table_scroll.set_offset(point(px(0.), -max_y));
+            cx.notify();
+        });
     }
 
     fn refresh_theme(&mut self, cx: &App) {
@@ -492,7 +620,7 @@ impl SettingsModal {
         self.fields.clear();
         self.field_errors.clear();
         match self.active_section {
-            ConfigSection::Highlighting => {
+            SettingsSection::Highlighting => {
                 let rules = self.config.highlighting.rules.clone();
                 for (index, rule) in rules.into_iter().enumerate() {
                     self.insert_field(FieldKey::HighlightName(index), rule.name, window, cx);
@@ -500,7 +628,7 @@ impl SettingsModal {
                     self.insert_field(FieldKey::HighlightColor(index), rule.color, window, cx);
                 }
             }
-            ConfigSection::Appearance => {
+            SettingsSection::Appearance => {
                 let a = self.config.appearance.clone();
                 self.insert_field(FieldKey::UiFontFamily, a.ui_font_family, window, cx);
                 self.insert_field(
@@ -522,7 +650,7 @@ impl SettingsModal {
                     self.insert_field(FieldKey::ColorToken(*token), val, window, cx);
                 }
             }
-            ConfigSection::Viewer => {
+            SettingsSection::Viewer => {
                 let v = self.config.viewer.clone();
                 self.insert_field(
                     FieldKey::OverviewWidth,
@@ -556,7 +684,7 @@ impl SettingsModal {
                     cx,
                 );
             }
-            ConfigSection::Search => {
+            SettingsSection::Search => {
                 let s = self.config.search.clone();
                 self.insert_field(
                     FieldKey::ContextLines,
@@ -565,7 +693,10 @@ impl SettingsModal {
                     cx,
                 );
                 self.insert_field(FieldKey::MaxResults, s.max_results.to_string(), window, cx);
-                for (index, preset) in s.presets.into_iter().enumerate() {
+            }
+            SettingsSection::Patterns => {
+                let presets = self.config.search.presets.clone();
+                for (index, preset) in presets.into_iter().enumerate() {
                     let expr = preset
                         .snippet
                         .clone()
@@ -577,7 +708,7 @@ impl SettingsModal {
                     self.insert_field(FieldKey::PresetSelectText(index), select_text, window, cx);
                 }
             }
-            ConfigSection::Window => {
+            SettingsSection::Window => {
                 let w = self.config.window.clone();
                 self.insert_field(FieldKey::WindowTitle, w.title, window, cx);
                 self.insert_field(FieldKey::WindowWidth, format_float(w.width), window, cx);
@@ -595,7 +726,7 @@ impl SettingsModal {
                     cx,
                 );
             }
-            ConfigSection::Files => {
+            SettingsSection::Files => {
                 let f = self.config.files.clone();
                 self.insert_field(
                     FieldKey::RecentLimit,
@@ -616,7 +747,7 @@ impl SettingsModal {
                     self.insert_field(FieldKey::StartupPath(index), path, window, cx);
                 }
             }
-            ConfigSection::Keyboard => {
+            SettingsSection::Keyboard => {
                 let bindings = self.config.keyboard.bindings.clone();
                 for (index, binding) in bindings.into_iter().enumerate() {
                     self.insert_field(FieldKey::BindingKeys(index), binding.keys, window, cx);
@@ -919,11 +1050,7 @@ impl SettingsModal {
         if let Some(slot) = self.fields.get(&FieldKey::HighlightName(next_index)) {
             slot.state.read(cx).focus_handle(cx).focus(window, cx);
         }
-        cx.on_next_frame(window, |this, _, cx| {
-            let max_y = this.hl_table_scroll.max_offset().y;
-            this.hl_table_scroll.set_offset(point(px(0.), -max_y));
-            cx.notify();
-        });
+        self.scroll_table_to_bottom(window, cx);
         self.emit_change(ConfigSection::Highlighting, true, cx);
         cx.notify();
     }
@@ -981,6 +1108,7 @@ impl SettingsModal {
         if let Some(slot) = self.fields.get(&FieldKey::PresetName(next_index)) {
             slot.state.read(cx).focus_handle(cx).focus(window, cx);
         }
+        self.scroll_table_to_bottom(window, cx);
         self.emit_change(ConfigSection::Search, true, cx);
         cx.notify();
     }
@@ -1147,9 +1275,8 @@ impl SettingsModal {
         cx.notify();
     }
 
-    fn toggle_new_binding_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.new_binding.take().is_some() {
-            cx.notify();
+    fn open_new_binding_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.new_binding.is_some() {
             return;
         }
         let keys = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
@@ -1161,6 +1288,13 @@ impl SettingsModal {
             error: None,
         });
         cx.notify();
+    }
+
+    fn cancel_new_binding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.new_binding.take().is_some() {
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        }
     }
 
     fn commit_new_binding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1195,6 +1329,7 @@ impl SettingsModal {
         self.new_binding = None;
         self.refresh_theme(cx);
         self.rebuild_section_fields(window, cx);
+        self.scroll_table_to_bottom(window, cx);
         self.emit_change(ConfigSection::Keyboard, true, cx);
         cx.notify();
     }
@@ -1219,7 +1354,7 @@ impl SettingsModal {
         field: impl FnOnce(&mut Config) -> &mut f32,
         cx: &mut Context<Self>,
     ) {
-        let section = self.active_section;
+        let section = self.active_section.config_section();
         let factor = 10f32.powi(decimals as i32);
         let slot = field(&mut self.config);
         let next = ((*slot + delta) * factor).round() / factor;
@@ -1246,7 +1381,7 @@ impl SettingsModal {
         field: impl FnOnce(&mut Config) -> &mut usize,
         cx: &mut Context<Self>,
     ) {
-        let section = self.active_section;
+        let section = self.active_section.config_section();
         let slot = field(&mut self.config);
         let next = (*slot as isize + delta).clamp(*bounds.start() as isize, *bounds.end() as isize)
             as usize;
@@ -1264,7 +1399,7 @@ impl SettingsModal {
         field: impl FnOnce(&mut Config) -> &mut u64,
         cx: &mut Context<Self>,
     ) {
-        let section = self.active_section;
+        let section = self.active_section.config_section();
         let slot = field(&mut self.config);
         let next =
             (*slot as i64 + delta).clamp(*bounds.start() as i64, *bounds.end() as i64) as u64;
@@ -1440,6 +1575,7 @@ impl SettingsModal {
         let t = &self.theme;
         let mut strip = div()
             .debug_selector(|| "settings-color-palette".into())
+            .flex_shrink_0()
             .px_3()
             .py_2()
             .bg(t.elevated)
@@ -1670,19 +1806,6 @@ impl SettingsModal {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.reset_active_section(window, cx);
                             })),
-                    )
-                    .child(
-                        icon_button(
-                            "settings-close",
-                            Icon::Close,
-                            "Close settings",
-                            Some("Esc".into()),
-                            ButtonTone::Ghost,
-                            t,
-                        )
-                        .debug_selector(|| "settings-close".into())
-                        .size(CONTROL_HEIGHT)
-                        .on_click(cx.listener(|this, _, window, cx| this.close_window(window, cx))),
                     ),
             )
     }
@@ -1711,10 +1834,10 @@ impl SettingsModal {
             .flex_col()
             .gap_1();
 
-        for &section in ConfigSection::ALL {
+        for &section in SettingsSection::ALL {
             let active = self.active_section == section;
-            let icon = section_icon(section);
-            let label = section_label(section);
+            let icon = section.icon();
+            let label = section.label();
             let count = self.section_badge_count(section);
             let key_name = section.key_name();
             let selector = format!("settings-nav-{key_name}");
@@ -1806,42 +1929,47 @@ impl SettingsModal {
         sidebar
     }
 
-    fn section_badge_count(&self, section: ConfigSection) -> Option<usize> {
+    fn section_badge_count(&self, section: SettingsSection) -> Option<usize> {
         match section {
-            ConfigSection::Highlighting => Some(self.config.highlighting.rules.len()),
-            ConfigSection::Search => Some(self.config.search.presets.len()),
-            ConfigSection::Keyboard => Some(self.config.keyboard.bindings.len()),
+            SettingsSection::Highlighting => Some(self.config.highlighting.rules.len()),
+            SettingsSection::Patterns => Some(self.config.search.presets.len()),
+            SettingsSection::Keyboard => Some(self.config.keyboard.bindings.len()),
             _ => None,
         }
     }
 
-    fn render_section_header(&self, section: ConfigSection, right: Option<AnyElement>) -> Div {
+    fn render_section_header(&self, section: SettingsSection, right: Option<AnyElement>) -> Div {
         let t = &self.theme;
+        let key_name = section.key_name();
         div()
+            .debug_selector(move || format!("settings-section-header-{key_name}"))
+            .flex_shrink_0()
             .pb_3()
             .border_b_1()
             .border_color(t.border)
             .flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
+            .flex_col()
+            .gap_1()
             .child(
                 div()
+                    .debug_selector(move || format!("settings-section-title-row-{key_name}"))
+                    .min_h(CONTROL_HEIGHT)
                     .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
+                            .min_w_0()
                             .child(
                                 div()
                                     .text_size(px(15.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.foreground)
-                                    .child(section_label(section)),
+                                    .child(section.label()),
                             )
                             .child(
                                 div()
@@ -1854,17 +1982,115 @@ impl SettingsModal {
                                     .font(t.mono_font_spec())
                                     .text_size(t.xs_size)
                                     .text_color(t.muted)
-                                    .child(section.file_name()),
+                                    .child(section.config_section().file_name()),
                             ),
                     )
-                    .child(
-                        div()
-                            .text_size(t.xs_size)
-                            .text_color(t.muted)
-                            .child(section_description(section)),
-                    ),
+                    .when_some(right, |el, extra| el.child(extra)),
             )
-            .when_some(right, |el, extra| el.child(extra))
+            .child(
+                div()
+                    .text_size(t.xs_size)
+                    .text_color(t.muted)
+                    .child(section.description()),
+            )
+    }
+
+    fn render_primary_action_button(
+        &self,
+        id: impl Into<ElementId>,
+        selector: &'static str,
+        icon: Icon,
+        label: &'static str,
+        disabled: bool,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Stateful<Div> {
+        let t = &self.theme;
+        let (bg, border, fg) = if disabled {
+            (t.elevated, t.border, t.muted)
+        } else {
+            (t.accent, t.accent, t.on_accent)
+        };
+        let mut button = div()
+            .id(id)
+            .debug_selector(move || selector.into())
+            .h(CONTROL_HEIGHT)
+            .px_2p5()
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .text_color(fg)
+            .text_size(t.xs_size)
+            .font_weight(FontWeight::SEMIBOLD)
+            .flex()
+            .items_center()
+            .gap_1()
+            .flex_shrink_0()
+            .when(disabled, |el| el.opacity(0.6))
+            .child(icon.element(px(12.0), fg))
+            .child(label);
+        if !disabled {
+            let hover_bg = t.accent.opacity(0.88);
+            button = button
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(on_click);
+        }
+        button
+    }
+
+    fn render_table_header_bar(&self) -> Div {
+        let t = &self.theme;
+        div()
+            .h(px(34.0))
+            .px_3p5()
+            .flex_shrink_0()
+            .bg(t.elevated)
+            .border_b_1()
+            .border_color(t.border)
+            .flex()
+            .items_center()
+            .text_size(t.xs_size)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(t.muted)
+    }
+
+    fn render_scrollable_table(
+        &self,
+        table_selector: &'static str,
+        scroll_id: &'static str,
+        dimmed: bool,
+        header: Div,
+        rows: Vec<AnyElement>,
+    ) -> Div {
+        let t = &self.theme;
+        let mut rows_body = div()
+            .id(scroll_id)
+            .debug_selector(move || scroll_id.into())
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.table_scroll)
+            .flex()
+            .flex_col();
+        for row in rows {
+            rows_body = rows_body.child(row);
+        }
+
+        div()
+            .debug_selector(move || table_selector.into())
+            .flex_1()
+            .min_h_0()
+            .rounded_lg()
+            .border_1()
+            .border_color(t.border)
+            .bg(t.background)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .when(dimmed, |el| el.opacity(0.65))
+            .child(header.flex_shrink_0())
+            .child(rows_body)
     }
 
     fn render_card(&self, title: &'static str, rows: Vec<AnyElement>) -> Div {
@@ -1949,6 +2175,7 @@ impl SettingsModal {
         let rule_count = self.config.highlighting.rules.len();
 
         let header_controls = div()
+            .debug_selector(|| "settings-hl-controls".into())
             .flex()
             .items_center()
             .gap_3()
@@ -1975,46 +2202,21 @@ impl SettingsModal {
                             })),
                     ),
             )
-            .child(
-                div()
-                    .id("settings-hl-add")
-                    .debug_selector(|| "settings-hl-add".into())
-                    .h(CONTROL_HEIGHT)
-                    .px_2p5()
-                    .rounded_md()
-                    .bg(t.accent)
-                    .text_color(t.on_accent)
-                    .text_size(t.xs_size)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .cursor_pointer()
-                    .hover({
-                        let bg = t.accent.opacity(0.88);
-                        move |s| s.bg(bg)
-                    })
-                    .child(Icon::Plus.element(px(12.0), t.on_accent))
-                    .child("Add Rule")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.add_highlight_rule(window, cx);
-                    })),
-            )
+            .child(self.render_primary_action_button(
+                "settings-hl-add",
+                "settings-hl-add",
+                Icon::Plus,
+                "Add Rule",
+                false,
+                cx.listener(|this, _, window, cx| {
+                    this.add_highlight_rule(window, cx);
+                }),
+            ))
             .into_any_element();
 
-        let table_header = div()
-            .h(px(34.0))
-            .px_3p5()
-            .flex_shrink_0()
-            .bg(t.elevated)
-            .border_b_1()
-            .border_color(t.border)
-            .flex()
-            .items_center()
+        let table_header = self
+            .render_table_header_bar()
             .gap_2p5()
-            .text_size(t.xs_size)
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(t.muted)
             .child(div().w(px(124.0)).flex_shrink_0().child("Color"))
             .child(div().w(px(120.0)).flex_shrink_0().child("Name"))
             .child(div().flex_1().min_w_0().child("Pattern (Regex)"))
@@ -2035,19 +2237,11 @@ impl SettingsModal {
                     .child("Actions"),
             );
 
-        let mut rows_body = div()
-            .id("settings-hl-rows-scroll")
-            .debug_selector(|| "settings-hl-rows-scroll".into())
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.hl_table_scroll)
-            .flex()
-            .flex_col();
-
+        let mut rows: Vec<AnyElement> = Vec::new();
         if rule_count == 0 {
-            rows_body = rows_body.child(
+            rows.push(
                 div()
+                    .flex_shrink_0()
                     .py_6()
                     .px_4()
                     .flex()
@@ -2057,7 +2251,8 @@ impl SettingsModal {
                     .text_size(t.small_size)
                     .text_color(t.muted)
                     .child("No highlight rules configured.")
-                    .child("Click \"Add Rule\" above to highlight matching log lines."),
+                    .child("Click \"Add Rule\" above to highlight matching log lines.")
+                    .into_any_element(),
             );
         }
 
@@ -2291,34 +2486,29 @@ impl SettingsModal {
                     )
                 });
 
-            rows_body = rows_body.child(row);
+            rows.push(row.into_any_element());
             if picker_open {
-                rows_body =
-                    rows_body.child(self.render_palette_strip(picker_target, &rule.color, cx));
+                rows.push(
+                    self.render_palette_strip(picker_target, &rule.color, cx)
+                        .into_any_element(),
+                );
             }
         }
 
-        let table = div()
-            .debug_selector(|| "settings-hl-table".into())
-            .flex_1()
-            .min_h_0()
-            .rounded_lg()
-            .border_1()
-            .border_color(t.border)
-            .bg(t.background)
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .when(!enabled, |el| el.opacity(0.65))
-            .child(table_header)
-            .child(rows_body);
+        let table = self.render_scrollable_table(
+            "settings-hl-table",
+            "settings-hl-rows-scroll",
+            !enabled,
+            table_header,
+            rows,
+        );
 
         div()
             .h_full()
             .flex()
             .flex_col()
             .gap_3()
-            .child(self.render_section_header(ConfigSection::Highlighting, Some(header_controls)))
+            .child(self.render_section_header(SettingsSection::Highlighting, Some(header_controls)))
             .child(table)
             .child(
                 div()
@@ -2590,7 +2780,7 @@ impl SettingsModal {
             .flex()
             .flex_col()
             .gap_4()
-            .child(self.render_section_header(ConfigSection::Appearance, None))
+            .child(self.render_section_header(SettingsSection::Appearance, None))
             .child(typography_card)
             .child(color_table)
     }
@@ -2796,7 +2986,7 @@ impl SettingsModal {
             .flex()
             .flex_col()
             .gap_4()
-            .child(self.render_section_header(ConfigSection::Viewer, None))
+            .child(self.render_section_header(SettingsSection::Viewer, None))
             .child(display_card)
             .child(behavior_card)
     }
@@ -2809,32 +2999,6 @@ impl SettingsModal {
         let whole_word = s.whole_word;
         let invert = s.invert;
         let highlight_matches = s.highlight_matches;
-        let preset_count = s.presets.len();
-
-        let add_preset_btn = div()
-            .id("settings-preset-add")
-            .debug_selector(|| "settings-preset-add".into())
-            .h(CONTROL_HEIGHT)
-            .px_2p5()
-            .rounded_md()
-            .bg(t.accent)
-            .text_color(t.on_accent)
-            .text_size(t.xs_size)
-            .font_weight(FontWeight::SEMIBOLD)
-            .flex()
-            .items_center()
-            .gap_1()
-            .cursor_pointer()
-            .hover({
-                let bg = t.accent.opacity(0.88);
-                move |s| s.bg(bg)
-            })
-            .child(Icon::Plus.element(px(12.0), t.on_accent))
-            .child("Add Preset")
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.add_preset(window, cx);
-            }))
-            .into_any_element();
 
         let defaults_card = self.render_card(
             "Default Search Options (New Tabs)",
@@ -2972,47 +3136,52 @@ impl SettingsModal {
             ],
         );
 
-        let mut presets_table = div()
-            .rounded_lg()
-            .border_1()
-            .border_color(t.border)
-            .bg(t.background)
-            .overflow_hidden()
+        div()
             .flex()
             .flex_col()
+            .gap_4()
+            .child(self.render_section_header(SettingsSection::Search, None))
+            .child(defaults_card)
+    }
+
+    fn render_patterns_section(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let t = &self.theme;
+        let preset_count = self.config.search.presets.len();
+
+        let add_preset_btn = self
+            .render_primary_action_button(
+                "settings-preset-add",
+                "settings-preset-add",
+                Icon::Plus,
+                "Add Preset",
+                false,
+                cx.listener(|this, _, window, cx| {
+                    this.add_preset(window, cx);
+                }),
+            )
+            .into_any_element();
+
+        let table_header = self
+            .render_table_header_bar()
+            .justify_between()
+            .child(div().child("Saved Patterns & Snippets"))
             .child(
                 div()
-                    .h(px(32.0))
-                    .px_3()
-                    .bg(t.elevated)
-                    .border_b_1()
-                    .border_color(t.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(t.xs_size)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.muted)
-                            .child("Saved Patterns & Snippets"),
-                    )
-                    .child(
-                        div()
-                            .text_size(t.xs_size)
-                            .text_color(t.muted)
-                            .child(format!("{preset_count} preset(s)")),
-                    ),
+                    .font_weight(FontWeight::NORMAL)
+                    .child(format!("{preset_count} preset(s)")),
             );
 
+        let mut rows: Vec<AnyElement> = Vec::new();
         if preset_count == 0 {
-            presets_table = presets_table.child(
+            rows.push(
                 div()
+                    .flex_shrink_0()
                     .py_5()
                     .px_4()
                     .text_size(t.small_size)
                     .text_color(t.muted)
-                    .child("No saved patterns yet. Click \"Add Preset\" above to create one."),
+                    .child("No saved patterns yet. Click \"Add Preset\" above to create one.")
+                    .into_any_element(),
             );
         }
 
@@ -3033,13 +3202,14 @@ impl SettingsModal {
             let down_tip_theme = t.clone();
             let del_tip_theme = t.clone();
 
-            presets_table = presets_table.child(
+            rows.push(
                 div()
-                    .px_3()
+                    .debug_selector(move || format!("settings-preset-row-{index}"))
+                    .flex_shrink_0()
+                    .px_3p5()
                     .py_2p5()
-                    .when(index + 1 < preset_count, |el| {
-                        el.border_b_1().border_color(t.border.opacity(0.6))
-                    })
+                    .border_b_1()
+                    .border_color(t.border.opacity(0.6))
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -3286,17 +3456,26 @@ impl SettingsModal {
                     })
                     .when_some(warning, |el, msg| {
                         el.child(div().text_size(t.xs_size).text_color(t.warning).child(msg))
-                    }),
+                    })
+                    .into_any_element(),
             );
         }
 
+        let table = self.render_scrollable_table(
+            "settings-patterns-table",
+            "settings-patterns-rows-scroll",
+            false,
+            table_header,
+            rows,
+        );
+
         div()
+            .h_full()
             .flex()
             .flex_col()
-            .gap_4()
-            .child(self.render_section_header(ConfigSection::Search, Some(add_preset_btn)))
-            .child(defaults_card)
-            .child(presets_table)
+            .gap_3()
+            .child(self.render_section_header(SettingsSection::Patterns, Some(add_preset_btn)))
+            .child(table)
     }
 
     fn render_tristate_chip(
@@ -3484,7 +3663,7 @@ impl SettingsModal {
             .flex()
             .flex_col()
             .gap_4()
-            .child(self.render_section_header(ConfigSection::Window, None))
+            .child(self.render_section_header(SettingsSection::Window, None))
             .child(card)
     }
 
@@ -3581,7 +3760,7 @@ impl SettingsModal {
             .flex()
             .flex_col()
             .gap_4()
-            .child(self.render_section_header(ConfigSection::Files, None))
+            .child(self.render_section_header(SettingsSection::Files, None))
             .child(session_card)
             .child(favorites_card)
             .child(startup_card)
@@ -3748,33 +3927,17 @@ impl SettingsModal {
             })
             .collect();
 
-        let add_btn = div()
-            .id("settings-kb-add")
-            .debug_selector(|| "settings-kb-add".into())
-            .h(CONTROL_HEIGHT)
-            .px_2p5()
-            .rounded_md()
-            .bg(t.accent)
-            .text_color(t.on_accent)
-            .text_size(t.xs_size)
-            .font_weight(FontWeight::SEMIBOLD)
-            .flex()
-            .items_center()
-            .gap_1()
-            .cursor_pointer()
-            .hover({
-                let bg = t.accent.opacity(0.88);
-                move |s| s.bg(bg)
-            })
-            .child(Icon::Plus.element(px(12.0), t.on_accent))
-            .child(if self.new_binding.is_some() {
-                "Cancel"
-            } else {
-                "Add Binding"
-            })
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.toggle_new_binding_form(window, cx);
-            }))
+        let add_btn = self
+            .render_primary_action_button(
+                "settings-kb-add",
+                "settings-kb-add",
+                Icon::Plus,
+                "Add Binding",
+                self.new_binding.is_some(),
+                cx.listener(|this, _, window, cx| {
+                    this.open_new_binding_form(window, cx);
+                }),
+            )
             .into_any_element();
 
         let filter_focused = self
@@ -3783,6 +3946,8 @@ impl SettingsModal {
             .focus_handle(cx)
             .is_focused(window);
         let filter_bar = div()
+            .debug_selector(|| "settings-kb-filter-bar".into())
+            .flex_shrink_0()
             .h(px(32.0))
             .px_2p5()
             .rounded_md()
@@ -3844,14 +4009,12 @@ impl SettingsModal {
             let keys_focused = keys_state.read(cx).focus_handle(cx).is_focused(window);
             let error = draft.error.clone();
 
-            div()
-                .p_3()
-                .rounded_lg()
-                .border_1()
-                .border_color(t.accent_border)
-                .bg(t.background)
+            let left_content = div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
+                .justify_between()
                 .gap_2()
                 .child(
                     div()
@@ -3964,84 +4127,127 @@ impl SettingsModal {
                                         .whitespace_nowrap()
                                         .overflow_x_scroll(),
                                 ),
-                        )
-                        .child(
-                            div()
-                                .id("new-kb-save")
-                                .debug_selector(|| "settings-new-kb-save".into())
-                                .h(CONTROL_HEIGHT)
-                                .px_3()
-                                .rounded_md()
-                                .bg(t.accent)
-                                .text_color(t.on_accent)
-                                .text_size(t.xs_size)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .child("Add")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.commit_new_binding(window, cx);
-                                })),
                         ),
                 )
                 .when_some(error, |el, msg| {
                     el.child(div().text_size(t.xs_size).text_color(t.danger).child(msg))
-                })
+                });
+
+            let action_buttons = div()
+                .debug_selector(|| "settings-kb-new-actions".into())
+                .w(px(80.0))
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .id("new-kb-save")
+                        .debug_selector(|| "settings-new-kb-save".into())
+                        .flex_1()
+                        .w_full()
+                        .min_h(px(26.0))
+                        .px_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(t.accent)
+                        .bg(t.accent)
+                        .text_color(t.on_accent)
+                        .text_size(t.xs_size)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover({
+                            let bg = t.accent.opacity(0.88);
+                            move |s| s.bg(bg)
+                        })
+                        .child("Add")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.commit_new_binding(window, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id("new-kb-cancel")
+                        .debug_selector(|| "settings-new-kb-cancel".into())
+                        .flex_1()
+                        .w_full()
+                        .min_h(px(26.0))
+                        .px_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(t.border)
+                        .bg(t.elevated)
+                        .text_color(t.foreground)
+                        .text_size(t.xs_size)
+                        .font_weight(FontWeight::MEDIUM)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover({
+                            let hover = t.hover;
+                            move |s| s.bg(hover)
+                        })
+                        .child("Cancel")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.cancel_new_binding(window, cx);
+                        })),
+                );
+
+            div()
+                .debug_selector(|| "settings-kb-new-card".into())
+                .flex_shrink_0()
+                .p_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(t.accent_border)
+                .bg(t.background)
+                .flex()
+                .flex_row()
+                .gap_3()
+                .child(left_content)
+                .child(action_buttons)
         });
 
-        let mut table = div()
-            .rounded_lg()
-            .border_1()
-            .border_color(t.border)
-            .bg(t.background)
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .h(px(32.0))
-                    .px_3()
-                    .bg(t.elevated)
-                    .border_b_1()
-                    .border_color(t.border)
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_size(t.xs_size)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.muted)
-                    .child(div().flex_1().min_w_0().child("Action"))
-                    .child(div().w(px(164.0)).flex_shrink_0().child("Context"))
-                    .child(div().w(px(168.0)).flex_shrink_0().child("Key Sequence"))
-                    .child(div().w(px(28.0)).flex_shrink_0()),
-            );
+        let table_header = self
+            .render_table_header_bar()
+            .gap_2()
+            .child(div().flex_1().min_w_0().child("Action"))
+            .child(div().w(px(164.0)).flex_shrink_0().child("Context"))
+            .child(div().w(px(168.0)).flex_shrink_0().child("Key Sequence"))
+            .child(div().w(px(28.0)).flex_shrink_0());
 
+        let mut rows: Vec<AnyElement> = Vec::new();
         if filtered.is_empty() {
-            table = table.child(
+            rows.push(
                 div()
+                    .flex_shrink_0()
                     .py_5()
                     .px_4()
                     .text_size(t.small_size)
                     .text_color(t.muted)
-                    .child("No matching keyboard shortcuts."),
+                    .child("No matching keyboard shortcuts.")
+                    .into_any_element(),
             );
         }
 
-        let filtered_len = filtered.len();
-        for (row_idx, (index, binding)) in filtered.into_iter().enumerate() {
+        for (index, binding) in filtered {
             let err = self
                 .field_errors
                 .get(&FieldKey::BindingKeys(index))
                 .cloned();
             let tip_theme = t.clone();
-            table = table.child(
+            rows.push(
                 div()
-                    .px_3()
+                    .debug_selector(move || format!("settings-kb-row-{index}"))
+                    .flex_shrink_0()
+                    .px_3p5()
                     .py_1p5()
-                    .when(row_idx + 1 < filtered_len, |el| {
-                        el.border_b_1().border_color(t.border.opacity(0.6))
-                    })
+                    .border_b_1()
+                    .border_color(t.border.opacity(0.6))
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -4121,15 +4327,25 @@ impl SettingsModal {
                     )
                     .when_some(err, |el, msg| {
                         el.child(div().text_size(t.xs_size).text_color(t.danger).child(msg))
-                    }),
+                    })
+                    .into_any_element(),
             );
         }
 
+        let table = self.render_scrollable_table(
+            "settings-kb-table",
+            "settings-kb-rows-scroll",
+            false,
+            table_header,
+            rows,
+        );
+
         div()
+            .h_full()
             .flex()
             .flex_col()
             .gap_3()
-            .child(self.render_section_header(ConfigSection::Keyboard, Some(add_btn)))
+            .child(self.render_section_header(SettingsSection::Keyboard, Some(add_btn)))
             .child(filter_bar)
             .when_some(new_binding_card, |el, card| el.child(card))
             .child(table)
@@ -4186,19 +4402,20 @@ impl SettingsModal {
 impl Render for SettingsModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = &self.theme;
-        let is_highlighting = self.active_section == ConfigSection::Highlighting;
+        let uses_fixed_table = self.active_section.uses_fixed_table_layout();
 
         let content = match self.active_section {
-            ConfigSection::Highlighting => self.render_highlighting_section(window, cx),
-            ConfigSection::Appearance => self.render_appearance_section(window, cx),
-            ConfigSection::Viewer => self.render_viewer_section(window, cx),
-            ConfigSection::Search => self.render_search_section(window, cx),
-            ConfigSection::Window => self.render_window_section(window, cx),
-            ConfigSection::Files => self.render_files_section(window, cx),
-            ConfigSection::Keyboard => self.render_keyboard_section(window, cx),
+            SettingsSection::Highlighting => self.render_highlighting_section(window, cx),
+            SettingsSection::Appearance => self.render_appearance_section(window, cx),
+            SettingsSection::Viewer => self.render_viewer_section(window, cx),
+            SettingsSection::Search => self.render_search_section(window, cx),
+            SettingsSection::Patterns => self.render_patterns_section(window, cx),
+            SettingsSection::Window => self.render_window_section(window, cx),
+            SettingsSection::Files => self.render_files_section(window, cx),
+            SettingsSection::Keyboard => self.render_keyboard_section(window, cx),
         };
 
-        let content_pane = if is_highlighting {
+        let content_pane = if uses_fixed_table {
             div()
                 .debug_selector(|| "settings-content".into())
                 .flex_1()
@@ -4257,56 +4474,6 @@ impl Render for SettingsModal {
                     .child(self.render_sidebar(cx))
                     .child(content_pane),
             )
-    }
-}
-
-fn section_label(section: ConfigSection) -> &'static str {
-    match section {
-        ConfigSection::Highlighting => "Highlighting",
-        ConfigSection::Appearance => "Appearance",
-        ConfigSection::Viewer => "Viewer",
-        ConfigSection::Search => "Search & Presets",
-        ConfigSection::Window => "Window",
-        ConfigSection::Files => "Files & Session",
-        ConfigSection::Keyboard => "Keyboard",
-    }
-}
-
-fn section_description(section: ConfigSection) -> &'static str {
-    match section {
-        ConfigSection::Highlighting => {
-            "Colorize matching log lines automatically using ordered regular expressions."
-        }
-        ConfigSection::Appearance => {
-            "Configure interface fonts, log monospace fonts, and semantic color tokens."
-        }
-        ConfigSection::Viewer => {
-            "Control gutters, line spacing, overview minimap, following, and file polling."
-        }
-        ConfigSection::Search => {
-            "Configure default search options and manage saved patterns and snippet presets."
-        }
-        ConfigSection::Window => {
-            "Configure window title, default size, filter pane layout, and status bar."
-        }
-        ConfigSection::Files => {
-            "Manage session persistence, recent file history, favorite paths, and startup logs."
-        }
-        ConfigSection::Keyboard => {
-            "Inspect, search, and customize keyboard shortcuts across all Nox contexts."
-        }
-    }
-}
-
-fn section_icon(section: ConfigSection) -> Icon {
-    match section {
-        ConfigSection::Highlighting => Icon::Highlighter,
-        ConfigSection::Appearance => Icon::Palette,
-        ConfigSection::Viewer => Icon::Sliders,
-        ConfigSection::Search => Icon::Search,
-        ConfigSection::Window => Icon::AppWindow,
-        ConfigSection::Files => Icon::Folder,
-        ConfigSection::Keyboard => Icon::Keyboard,
     }
 }
 
