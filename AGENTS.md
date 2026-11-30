@@ -41,6 +41,10 @@ Whenever Rust config or session structs change, regenerate `schemas/` via `cargo
 
 Place unit tests in `#[cfg(test)] mod tests` blocks alongside implementations, UI regression tests in `src/ui/mod.rs` using `#[gpui::test]`, and integration tests under `tests/`. Name tests after observable behavior (e.g., `ignores_macos_launch_services_psn_argument`) and ensure tests work cross-platform across macOS, Linux, and Windows.
 
+## Documentation Guidelines
+
+Keep `README.md` simple, concise, and human-user oriented. Write for people using the app rather than dumping internal implementation details, exhaustive edge cases, or dense walls of prose: prefer short scannable sections and bullet points, use everyday terminology (e.g., `Cmd/Ctrl` instead of raw internal keybinding contexts), and put secondary reference details in collapsible `<details>` blocks when needed.
+
 ## Commit & Pull Request Guidelines
 
 Use concise, imperative commit subjects (e.g., `Add --version CLI flag`) and keep commits focused. Before opening a PR or tagging a release, verify `make check` passes cleanly. To cut a release, bump `version` in `Cargo.toml`, update `Cargo.lock`, push to the default branch, and push a matching `vX.Y.Z` tag.
