@@ -21188,23 +21188,38 @@ mod tests {
                 })
                 .unwrap();
 
-            // Filter shortcuts for open_settings (resets scroll offset), verify Context height matches Key Sequence height, and rebind live.
+            let select_all = if cfg!(target_os = "macos") {
+                "cmd-a"
+            } else {
+                "ctrl-a"
+            };
+
+            // Filter shortcuts by command string only (removed human labels do not match),
+            // verify single-line Action and Context/Key heights, and rebind live.
             click_id(&mut scx, "settings-kb-filter");
+            scx.simulate_input("open settings");
+            scx.run_until_parked();
+            assert!(scx.debug_bounds("settings-kb-row-1").is_none());
+            assert!(scx.debug_bounds("settings-kb-action-1").is_none());
+
+            scx.simulate_keystrokes(select_all);
             scx.simulate_input("open_settings");
             scx.run_until_parked();
+            let action_bounds = scx
+                .debug_bounds("settings-kb-action-1")
+                .expect("keyboard action cell");
             let ctx_bounds = scx
                 .debug_bounds("settings-kb-context-1")
                 .expect("keyboard context badge");
             let keys_box_bounds = scx
                 .debug_bounds("settings-kb-keys-1-box")
                 .expect("keyboard keys input container");
+            assert!(
+                action_bounds.size.height <= components::CONTROL_HEIGHT,
+                "expected single-line action cell ({action_bounds:?}) <= CONTROL_HEIGHT"
+            );
             assert_eq!(ctx_bounds.size.height, components::CONTROL_HEIGHT);
             assert_eq!(ctx_bounds.size.height, keys_box_bounds.size.height);
-            let select_all = if cfg!(target_os = "macos") {
-                "cmd-a"
-            } else {
-                "ctrl-a"
-            };
             click_id(&mut scx, "settings-kb-keys-1");
             scx.simulate_keystrokes(select_all);
             scx.simulate_input("secondary-;");
@@ -21438,6 +21453,13 @@ mod tests {
             click_id(&mut scx, "settings-new-kb-dropdown-filter-clear");
             assert!(scx.debug_bounds("settings-new-kb-dropdown-empty").is_none());
 
+            // Removed human labels (e.g. "exclude matches" for toggle_invert) do not match.
+            scx.simulate_input("exclude matches");
+            scx.run_until_parked();
+            assert!(scx.debug_bounds("settings-new-kb-dropdown-empty").is_some());
+            click_id(&mut scx, "settings-new-kb-dropdown-filter-clear");
+            assert!(scx.debug_bounds("settings-new-kb-dropdown-empty").is_none());
+
             // Type "zoom" to filter actions, navigate down/down/up to ZoomOut, press Enter to select.
             scx.simulate_input("zoom");
             scx.run_until_parked();
@@ -21505,6 +21527,13 @@ mod tests {
             assert!(
                 context_menu.origin.y >= context_trigger.bottom(),
                 "context menu ({context_menu:?}) should open below trigger ({context_trigger:?})"
+            );
+            let context_opt0 = scx
+                .debug_bounds("settings-new-kb-context-option-0")
+                .expect("context option 0");
+            assert_eq!(
+                first_opt_before.size.height, context_opt0.size.height,
+                "action dropdown options should match single-line context option height"
             );
 
             // Pick config::KeyContext::FilterLog via mouse click in Context dropdown.

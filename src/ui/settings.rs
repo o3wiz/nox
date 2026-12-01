@@ -300,17 +300,20 @@ impl NewBindingDropdown {
         }
     }
 
+    fn option_text(self, index: usize) -> &'static str {
+        match self {
+            Self::Action => Command::ALL[index].as_str(),
+            Self::Context => KeyContext::ALL[index].as_str(),
+        }
+    }
+
     fn filtered_indices(self, query: &str) -> Vec<usize> {
         let q = query.trim().to_ascii_lowercase();
         match self {
             Self::Action => Command::ALL
                 .iter()
                 .enumerate()
-                .filter(|(_, cmd)| {
-                    q.is_empty()
-                        || cmd.label().to_ascii_lowercase().contains(&q)
-                        || cmd.as_str().contains(&q)
-                })
+                .filter(|(_, cmd)| q.is_empty() || cmd.as_str().contains(&q))
                 .map(|(index, _)| index)
                 .collect(),
             Self::Context => KeyContext::ALL
@@ -4301,12 +4304,8 @@ impl SettingsModal {
     ) -> Div {
         let t = &self.theme;
         let is_open = draft.open_dropdown == Some(kind);
-        let is_context = kind == NewBindingDropdown::Context;
         let selected_index = kind.selected_index(draft);
-        let value_label = match kind {
-            NewBindingDropdown::Action => Command::ALL[selected_index].label(),
-            NewBindingDropdown::Context => KeyContext::ALL[selected_index].as_str(),
-        };
+        let value_label = kind.option_text(selected_index);
 
         let trigger_bounds = kind.trigger_bounds(draft);
         let tracked_bounds = trigger_bounds.clone();
@@ -4345,7 +4344,7 @@ impl SettingsModal {
                     .debug_selector(move || kind.value_selector().into())
                     .flex_1()
                     .min_w_0()
-                    .when(is_context, |el| el.font(t.mono_font_spec()))
+                    .font(t.mono_font_spec())
                     .text_size(t.xs_size)
                     .text_color(t.foreground)
                     .overflow_hidden()
@@ -4513,64 +4512,21 @@ impl SettingsModal {
                     let is_selected = option_index == selected_index;
                     let is_highlighted = row_index == highlighted;
                     let hover_bg = t.hover;
-                    let label_el = match kind {
-                        NewBindingDropdown::Action => {
-                            let cmd = Command::ALL[option_index];
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .text_size(t.xs_size)
-                                        .font_weight(if is_selected {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(if is_selected {
-                                            t.accent
-                                        } else {
-                                            t.foreground
-                                        })
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .child(cmd.label()),
-                                )
-                                .child(
-                                    div()
-                                        .font(t.mono_font_spec())
-                                        .text_size(px(10.0))
-                                        .text_color(t.muted)
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .child(cmd.as_str()),
-                                )
-                                .into_any_element()
-                        }
-                        NewBindingDropdown::Context => {
-                            let ctx = KeyContext::ALL[option_index];
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font(t.mono_font_spec())
-                                .text_size(t.xs_size)
-                                .font_weight(if is_selected {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if is_selected { t.accent } else { t.foreground })
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(ctx.as_str())
-                                .into_any_element()
-                        }
-                    };
+                    let label_el = div()
+                        .flex_1()
+                        .min_w_0()
+                        .font(t.mono_font_spec())
+                        .text_size(t.xs_size)
+                        .font_weight(if is_selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_selected { t.accent } else { t.foreground })
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(kind.option_text(option_index));
 
                     list = list.child(
                         div()
@@ -4690,7 +4646,6 @@ impl SettingsModal {
                 }
                 binding.keys.to_ascii_lowercase().contains(&query)
                     || binding.action.as_str().contains(&query)
-                    || binding.action.label().to_ascii_lowercase().contains(&query)
                     || binding
                         .context
                         .as_str()
@@ -5000,26 +4955,16 @@ impl SettingsModal {
                             .gap_2()
                             .child(
                                 div()
+                                    .debug_selector(move || format!("settings-kb-action-{index}"))
                                     .flex_1()
                                     .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_size(t.small_size)
-                                            .text_color(t.foreground)
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .child(binding.action.label()),
-                                    )
-                                    .child(
-                                        div()
-                                            .font(t.mono_font_spec())
-                                            .text_size(px(10.0))
-                                            .text_color(t.muted)
-                                            .child(binding.action.as_str()),
-                                    ),
+                                    .font(t.mono_font_spec())
+                                    .text_size(t.small_size)
+                                    .text_color(t.foreground)
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(binding.action.as_str()),
                             )
                             .child(
                                 div().w(px(164.0)).flex_shrink_0().child(
