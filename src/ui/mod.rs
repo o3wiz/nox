@@ -21545,4 +21545,112 @@ mod tests {
             assert_eq!(persisted.keys, "secondary-shift-b");
         }
     }
+
+    #[gpui::test]
+    fn settings_preset_select_text_shows_optional_badge_only_when_empty(cx: &mut TestAppContext) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let ws_handle = cx.add_window(|window, cx| Workspace::new(config, Vec::new(), window, cx));
+        ws_handle
+            .update(cx, |view, window, cx| {
+                view.command(Command::OpenSettings, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let settings_handle = cx
+            .windows()
+            .into_iter()
+            .find_map(|w| w.downcast::<SettingsModal>())
+            .expect("SettingsModal window");
+
+        {
+            let mut scx = VisualTestContext::from_window(settings_handle.into(), cx);
+            scx.run_until_parked();
+
+            let click_id = |scx: &mut VisualTestContext, id: &'static str| {
+                let bounds = scx
+                    .debug_bounds(id)
+                    .unwrap_or_else(|| panic!("expected element {id}"));
+                scx.simulate_click(bounds.center(), Modifiers::none());
+                scx.run_until_parked();
+            };
+
+            click_id(&mut scx, "settings-nav-patterns");
+
+            assert_eq!(settings::PRESET_SELECT_TEXT_PLACEHOLDER, "Select text");
+
+            let select_box = scx
+                .debug_bounds("settings-preset-select-0-box")
+                .expect("preset 0 select text box");
+            let select_input_empty = scx
+                .debug_bounds("settings-preset-select-0")
+                .expect("preset 0 select text input");
+            let optional_badge = scx
+                .debug_bounds("settings-preset-select-optional-0")
+                .expect("preset 0 optional badge when empty");
+
+            assert_eq!(select_box.size.width, settings::PRESET_SELECT_TEXT_WIDTH);
+            assert_eq!(select_box.size.height, components::CONTROL_HEIGHT);
+            assert!(
+                select_input_empty.right() <= optional_badge.origin.x,
+                "input ({select_input_empty:?}) should sit to the left of Optional badge ({optional_badge:?})"
+            );
+            assert!(
+                optional_badge.right() <= select_box.right() + px(0.5),
+                "Optional badge ({optional_badge:?}) should stay inside select box ({select_box:?})"
+            );
+
+            // Clicking the Optional badge focuses the input; typing hides the badge and expands the input.
+            click_id(&mut scx, "settings-preset-select-optional-0");
+            scx.simulate_input("error");
+            scx.run_until_parked();
+
+            let optional_after_input = scx.debug_bounds("settings-preset-select-optional-0");
+            assert!(
+                optional_after_input.is_none(),
+                "Optional badge should hide once select_text is non-empty"
+            );
+            let select_input_filled = scx
+                .debug_bounds("settings-preset-select-0")
+                .expect("preset 0 select text input when filled");
+            assert!(
+                select_input_filled.size.width > select_input_empty.size.width,
+                "select text input should expand when Optional badge hides ({select_input_filled:?} vs {select_input_empty:?})"
+            );
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    let preset = &view.config.search.presets[0];
+                    assert_eq!(preset.select_text.as_deref(), Some("error"));
+                })
+                .unwrap();
+
+            // Clearing the field restores the Optional badge and clears select_text.
+            let select_all = if cfg!(target_os = "macos") {
+                "cmd-a"
+            } else {
+                "ctrl-a"
+            };
+            scx.simulate_keystrokes(select_all);
+            scx.simulate_keystrokes("backspace");
+            scx.run_until_parked();
+
+            let optional_after_clear = scx.debug_bounds("settings-preset-select-optional-0");
+            assert!(
+                optional_after_clear.is_some(),
+                "Optional badge should reappear when select_text is cleared"
+            );
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(view.config.search.presets[0].select_text, None);
+                })
+                .unwrap();
+        }
+    }
 }

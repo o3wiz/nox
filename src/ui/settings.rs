@@ -33,6 +33,8 @@ use std::{
 const SIDEBAR_EXPANDED_WIDTH: f32 = 196.0;
 const SIDEBAR_COLLAPSED_WIDTH: f32 = 48.0;
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
+pub(super) const PRESET_SELECT_TEXT_WIDTH: Pixels = px(176.0);
+pub(super) const PRESET_SELECT_TEXT_PLACEHOLDER: &str = "Select text";
 
 const COLOR_PALETTE: &[(&str, &str)] = &[
     ("Rose", "#F38BA8"),
@@ -1733,6 +1735,37 @@ impl SettingsModal {
         cx.notify();
     }
 
+    fn build_field_text_input(
+        &self,
+        id: impl Into<ElementId>,
+        selector: String,
+        state: &Entity<EditableTextState>,
+        placeholder: &'static str,
+        placeholder_color: Hsla,
+        mono: bool,
+    ) -> AnyElement {
+        let t = &self.theme;
+        text_input(id)
+            .debug_selector(move || selector.clone())
+            .key_context(format!("{DEFAULT_INPUT_CONTEXT} Settings").as_str())
+            .state(state.downgrade())
+            .placeholder(placeholder)
+            .caret_color(t.accent)
+            .placeholder_color(placeholder_color)
+            .font(if mono {
+                t.mono_font_spec()
+            } else {
+                t.ui_font_spec()
+            })
+            .text_size(t.small_size)
+            .line_height(relative(1.35))
+            .min_w_0()
+            .w_full()
+            .whitespace_nowrap()
+            .overflow_x_scroll()
+            .into_any_element()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_field_input(
         &self,
@@ -1782,26 +1815,114 @@ impl SettingsModal {
                         cx.stop_propagation();
                     }),
                 )
-                .child(
-                    text_input(id)
-                        .debug_selector(move || selector.clone())
-                        .key_context(format!("{DEFAULT_INPUT_CONTEXT} Settings").as_str())
-                        .state(slot.state.downgrade())
-                        .placeholder(placeholder)
-                        .caret_color(t.accent)
-                        .placeholder_color(t.muted)
-                        .font(if mono {
-                            t.mono_font_spec()
-                        } else {
-                            t.ui_font_spec()
-                        })
-                        .text_size(t.small_size)
-                        .line_height(relative(1.35))
-                        .min_w_0()
-                        .w_full()
-                        .whitespace_nowrap()
-                        .overflow_x_scroll(),
-                );
+                .child(self.build_field_text_input(
+                    id,
+                    selector,
+                    &slot.state,
+                    placeholder,
+                    t.muted,
+                    mono,
+                ));
+        }
+        box_el
+    }
+
+    fn render_preset_select_input(
+        &self,
+        index: usize,
+        has_warning: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let t = &self.theme;
+        let key = FieldKey::PresetSelectText(index);
+        let slot = self.fields.get(&key);
+        let is_empty = slot.is_none_or(|s| s.state.read(cx).as_str().is_empty());
+        let focused = slot.is_some_and(|s| s.state.read(cx).focus_handle(cx).is_focused(window));
+        let optional_empty = is_empty && !focused && !has_warning;
+        let border = if focused {
+            t.accent_border
+        } else if has_warning {
+            t.warning.opacity(0.75)
+        } else {
+            t.border
+        };
+        let tip_theme = t.clone();
+
+        let mut box_el = div()
+            .id(("preset-select-box", index))
+            .debug_selector(move || format!("settings-preset-select-{index}-box"))
+            .w(PRESET_SELECT_TEXT_WIDTH)
+            .h(CONTROL_HEIGHT)
+            .flex_shrink_0()
+            .pl_2()
+            .when(is_empty, |el| el.pr_1())
+            .when(!is_empty, |el| el.pr_2())
+            .rounded_md()
+            .bg(t.background)
+            .border_1()
+            .border_color(border)
+            .when(optional_empty, |el| {
+                let hover_bg = t.hover.opacity(0.35);
+                let hover_border = t.muted.opacity(0.65);
+                el.border_dashed()
+                    .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+            })
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .tooltip_show_delay(TOOLTIP_DELAY)
+            .tooltip(move |_, cx| {
+                Tooltip::view(
+                    "Optional: pattern text to pre-select when applied",
+                    None,
+                    tip_theme.clone(),
+                    cx,
+                )
+            });
+
+        if let Some(slot) = slot {
+            let state = slot.state.clone();
+            let placeholder_color = if optional_empty {
+                t.muted.opacity(0.8)
+            } else {
+                t.muted
+            };
+            let input = self.build_field_text_input(
+                ("preset-select", index),
+                format!("settings-preset-select-{index}"),
+                &slot.state,
+                PRESET_SELECT_TEXT_PLACEHOLDER,
+                placeholder_color,
+                true,
+            );
+            box_el = box_el
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |_, _, window, cx| {
+                        state.read(cx).focus_handle(cx).focus(window, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(div().flex_1().min_w_0().overflow_hidden().child(input))
+                .when(is_empty, |el| {
+                    el.child(
+                        div()
+                            .debug_selector(move || {
+                                format!("settings-preset-select-optional-{index}")
+                            })
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(t.elevated)
+                            .font(t.ui_font_spec())
+                            .text_size(px(10.0))
+                            .text_color(t.muted.opacity(0.85))
+                            .child("Optional"),
+                    )
+                });
         }
         box_el
     }
@@ -3476,6 +3597,7 @@ impl SettingsModal {
             let is_last = index + 1 == preset_count;
             let expr_err = self.field_errors.get(&FieldKey::PresetExpr(index)).cloned();
             let warning = preset.select_text_warning();
+            let has_select_warning = warning.is_some();
             let hl_tip_theme = t.clone();
             let case_tip_theme = t.clone();
             let word_tip_theme = t.clone();
@@ -3654,13 +3776,9 @@ impl SettingsModal {
                                 cx,
                             ))
                             .when(!is_snippet, |el| {
-                                el.child(self.render_field_input(
-                                    ("preset-select", index),
-                                    format!("settings-preset-select-{index}"),
-                                    FieldKey::PresetSelectText(index),
-                                    "Select text (opt.)",
-                                    true,
-                                    Some(px(124.0)),
+                                el.child(self.render_preset_select_input(
+                                    index,
+                                    has_select_warning,
                                     window,
                                     cx,
                                 ))
