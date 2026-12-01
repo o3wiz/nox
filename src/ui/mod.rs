@@ -21751,4 +21751,276 @@ mod tests {
                 .unwrap();
         }
     }
+
+    #[gpui::test]
+    fn settings_color_pickers_show_hex_only_in_palette_and_left_align(cx: &mut TestAppContext) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        let log_path = dir.path().join("sample.log");
+        std::fs::write(&log_path, "ERROR boom\nWARN slow\n").unwrap();
+        let log = Arc::new(LogFile::open(&log_path, &AtomicBool::new(false)).unwrap());
+
+        let ws_handle = cx.add_window(|window, cx| {
+            Workspace::new_with_config_dir(
+                config,
+                Some(cfg_dir.clone()),
+                vec![log_path.clone()],
+                window,
+                cx,
+            )
+        });
+        ws_handle
+            .update(cx, |view, window, cx| {
+                view.tabs[0].log = Some(log);
+                view.command(Command::OpenSettings, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let settings_handle = cx
+            .windows()
+            .into_iter()
+            .find_map(|w| w.downcast::<SettingsModal>())
+            .expect("SettingsModal window");
+
+        let select_all = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+
+        {
+            let mut scx = VisualTestContext::from_window(settings_handle.into(), cx);
+            scx.run_until_parked();
+
+            let click_id = |scx: &mut VisualTestContext, id: &'static str| {
+                let mut bounds = scx
+                    .debug_bounds(id)
+                    .unwrap_or_else(|| panic!("expected element {id}"));
+                if let Some(content) = scx.debug_bounds("settings-content")
+                    && bounds.origin.x >= content.origin.x
+                {
+                    if bounds.bottom() > content.bottom() {
+                        let delta = f32::from(bounds.bottom() - content.bottom()) + 40.0;
+                        scx.simulate_event(ScrollWheelEvent {
+                            position: content.center(),
+                            delta: ScrollDelta::Pixels(point(px(0.0), px(-delta))),
+                            modifiers: Modifiers::none(),
+                            touch_phase: TouchPhase::Moved,
+                        });
+                        scx.run_until_parked();
+                        bounds = scx
+                            .debug_bounds(id)
+                            .unwrap_or_else(|| panic!("expected scrolled element {id}"));
+                    } else if bounds.origin.y < content.origin.y {
+                        let delta = f32::from(content.origin.y - bounds.origin.y) + 40.0;
+                        scx.simulate_event(ScrollWheelEvent {
+                            position: content.center(),
+                            delta: ScrollDelta::Pixels(point(px(0.0), px(delta))),
+                            modifiers: Modifiers::none(),
+                            touch_phase: TouchPhase::Moved,
+                        });
+                        scx.run_until_parked();
+                        bounds = scx
+                            .debug_bounds(id)
+                            .unwrap_or_else(|| panic!("expected scrolled element {id}"));
+                    }
+                }
+                scx.simulate_click(bounds.center(), Modifiers::none());
+                scx.run_until_parked();
+            };
+
+            let assert_palette_space_between =
+                |scx: &mut VisualTestContext, hex_box_id: &'static str, label: &str| {
+                    let row = scx
+                        .debug_bounds("settings-color-palette-row")
+                        .expect("palette row");
+                    let swatches = scx
+                        .debug_bounds("settings-color-palette-swatches")
+                        .expect("palette swatches");
+                    let hex_box = scx
+                        .debug_bounds(hex_box_id)
+                        .unwrap_or_else(|| panic!("expected {hex_box_id}"));
+                    assert!(
+                        (f32::from(swatches.origin.x) - f32::from(row.origin.x)).abs() <= 0.5,
+                        "{label}: swatches ({swatches:?}) should align flush left in palette row ({row:?})"
+                    );
+                    assert!(
+                        (f32::from(hex_box.right()) - f32::from(row.right())).abs() <= 0.5,
+                        "{label}: hex input ({hex_box:?}) should align flush far right in palette row ({row:?})"
+                    );
+                    assert!(
+                        hex_box.origin.x > swatches.right() + px(12.0),
+                        "{label}: expected space-between gap separating swatches ({swatches:?}) and hex input ({hex_box:?})"
+                    );
+                    assert!(
+                        (f32::from(swatches.center().y) - f32::from(hex_box.center().y)).abs()
+                            <= 1.0,
+                        "{label}: swatches ({swatches:?}) and hex input ({hex_box:?}) should vertically center on the same line"
+                    );
+                };
+
+            // Appearance Theme Colors: hex inputs are hidden by default and swatches are left-justified.
+            click_id(&mut scx, "settings-nav-appearance");
+            assert!(scx.debug_bounds("settings-color-palette").is_none());
+            assert!(scx.debug_bounds("settings-color-hex-background").is_none());
+            assert!(scx.debug_bounds("settings-color-hex-accent").is_none());
+            assert!(scx.debug_bounds("settings-color-hex-border").is_none());
+
+            for (item_id, swatch_id, label_id) in [
+                (
+                    "settings-color-item-accent",
+                    "settings-color-swatch-accent",
+                    "settings-color-label-accent",
+                ),
+                (
+                    "settings-color-item-border",
+                    "settings-color-swatch-border",
+                    "settings-color-label-border",
+                ),
+            ] {
+                let item = scx.debug_bounds(item_id).expect("theme color item");
+                let swatch = scx.debug_bounds(swatch_id).expect("theme color swatch");
+                let label = scx.debug_bounds(label_id).expect("theme color label");
+                assert!(
+                    (f32::from(swatch.origin.x) - f32::from(item.origin.x)).abs() <= 0.5,
+                    "{swatch_id} ({swatch:?}) should be left-justified inside {item_id} ({item:?})"
+                );
+                assert!(
+                    swatch.right() < label.origin.x,
+                    "{swatch_id} ({swatch:?}) should sit to the left of {label_id} ({label:?})"
+                );
+            }
+
+            // Clicking Accent swatch opens palette strip on left with Accent hex input on far right.
+            click_id(&mut scx, "settings-color-swatch-accent");
+            assert!(scx.debug_bounds("settings-color-palette").is_some());
+            assert!(scx.debug_bounds("settings-color-hex-border").is_none());
+            assert_palette_space_between(
+                &mut scx,
+                "settings-color-hex-accent-box",
+                "appearance accent",
+            );
+
+            // Invalid hex displays error inside palette strip and Enter does not dismiss; valid hex applies live and Enter closes + persists.
+            let initial_accent = ws_handle
+                .read_with(&scx, |view, _| view.config.appearance.accent.clone())
+                .unwrap();
+            click_id(&mut scx, "settings-color-hex-accent");
+            scx.simulate_keystrokes(select_all);
+            scx.simulate_input("#12");
+            scx.run_until_parked();
+            assert!(scx.debug_bounds("settings-color-palette-error").is_some());
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(view.config.appearance.accent, initial_accent);
+                })
+                .unwrap();
+            scx.simulate_keystrokes("enter");
+            scx.run_until_parked();
+            assert!(scx.debug_bounds("settings-color-palette").is_some());
+
+            scx.simulate_keystrokes(select_all);
+            scx.simulate_input("#112233");
+            scx.run_until_parked();
+            assert!(scx.debug_bounds("settings-color-palette-error").is_none());
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(view.config.appearance.accent, "#112233");
+                })
+                .unwrap();
+            scx.simulate_keystrokes("enter");
+            scx.run_until_parked();
+            assert!(scx.debug_bounds("settings-color-palette").is_none());
+            assert!(scx.debug_bounds("settings-color-hex-accent").is_none());
+            assert_eq!(
+                Config::load(Some(&cfg_dir)).unwrap().appearance.accent,
+                "#112233"
+            );
+
+            // Reopen Accent, enter invalid draft, press Escape: closes palette and clears invalid state.
+            click_id(&mut scx, "settings-color-swatch-accent");
+            click_id(&mut scx, "settings-color-hex-accent");
+            scx.simulate_keystrokes(select_all);
+            scx.simulate_input("not-a-color");
+            scx.run_until_parked();
+            assert!(scx.debug_bounds("settings-color-palette-error").is_some());
+            scx.simulate_keystrokes("escape");
+            scx.run_until_parked();
+            assert!(scx.debug_bounds("settings-color-palette").is_none());
+            click_id(&mut scx, "settings-color-swatch-accent");
+            assert!(scx.debug_bounds("settings-color-palette-error").is_none());
+
+            // Highlighting: hex inputs are hidden by default and color swatches are left-justified (not centered).
+            click_id(&mut scx, "settings-nav-highlighting");
+            assert!(scx.debug_bounds("settings-color-palette").is_none());
+            assert!(scx.debug_bounds("settings-hl-hex-0").is_none());
+            assert!(scx.debug_bounds("settings-hl-hex-1").is_none());
+            assert!(scx.debug_bounds("settings-hl-hex-2").is_none());
+
+            let col_color = scx
+                .debug_bounds("settings-hl-col-color")
+                .expect("highlighting Color column header");
+            let cell0 = scx
+                .debug_bounds("settings-hl-color-cell-0")
+                .expect("highlighting row 0 color cell");
+            let swatch0 = scx
+                .debug_bounds("settings-hl-color-swatch-0")
+                .expect("highlighting row 0 color swatch");
+            assert!(
+                (f32::from(swatch0.origin.x) - f32::from(cell0.origin.x)).abs() <= 0.5,
+                "row 0 color swatch ({swatch0:?}) should be left-justified inside color cell ({cell0:?})"
+            );
+            assert!(
+                (f32::from(swatch0.origin.x) - f32::from(col_color.origin.x)).abs() <= 0.5,
+                "row 0 color swatch ({swatch0:?}) should align left with Color column header ({col_color:?})"
+            );
+            let left_inset = f32::from(swatch0.origin.x - cell0.origin.x);
+            let right_inset = f32::from(cell0.right() - swatch0.right());
+            assert!(
+                right_inset > left_inset + 4.0,
+                "row 0 color swatch should sit left-justified, not centered (left_inset={left_inset}, right_inset={right_inset})"
+            );
+
+            // Clicking row 0 swatch opens palette strip on left with row 0 hex input on far right.
+            click_id(&mut scx, "settings-hl-color-swatch-0");
+            assert!(scx.debug_bounds("settings-color-palette").is_some());
+            assert!(scx.debug_bounds("settings-hl-hex-1").is_none());
+            assert_palette_space_between(&mut scx, "settings-hl-hex-0-box", "highlighting row 0");
+
+            // Edit row 0 hex color directly inside palette strip, verify live update, and toggle swatch closed to persist.
+            click_id(&mut scx, "settings-hl-hex-0");
+            scx.simulate_keystrokes(select_all);
+            scx.simulate_input("#44aa88");
+            scx.run_until_parked();
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(view.config.highlighting.rules[0].color, "#44AA88");
+                    assert_eq!(view.highlights[0].1, 0x44AA88);
+                })
+                .unwrap();
+            click_id(&mut scx, "settings-hl-color-swatch-0");
+            assert!(scx.debug_bounds("settings-color-palette").is_none());
+            assert!(scx.debug_bounds("settings-hl-hex-0").is_none());
+            assert_eq!(
+                Config::load(Some(&cfg_dir)).unwrap().highlighting.rules[0].color,
+                "#44AA88"
+            );
+
+            // Switching directly from row 0 swatch to row 1 swatch moves the palette and hex input cleanly.
+            click_id(&mut scx, "settings-hl-color-swatch-0");
+            assert!(scx.debug_bounds("settings-hl-hex-0").is_some());
+            click_id(&mut scx, "settings-hl-color-swatch-1");
+            assert!(scx.debug_bounds("settings-hl-hex-0").is_none());
+            assert_palette_space_between(&mut scx, "settings-hl-hex-1-box", "highlighting row 1");
+        }
+    }
 }

@@ -33,6 +33,8 @@ use std::{
 const SIDEBAR_EXPANDED_WIDTH: f32 = 196.0;
 const SIDEBAR_COLLAPSED_WIDTH: f32 = 48.0;
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
+const HIGHLIGHT_COLOR_COL_WIDTH: Pixels = px(40.0);
+const COLOR_HEX_INPUT_WIDTH: Pixels = px(88.0);
 pub(super) const PRESET_SELECT_TEXT_WIDTH: Pixels = px(176.0);
 pub(super) const PRESET_SELECT_TEXT_PLACEHOLDER: &str = "Select text";
 
@@ -180,6 +182,40 @@ enum FieldKey {
 enum ColorPickerTarget {
     Highlight(usize),
     Appearance(AppearanceColorField),
+}
+
+impl ColorPickerTarget {
+    fn field_key(self) -> FieldKey {
+        match self {
+            Self::Highlight(index) => FieldKey::HighlightColor(index),
+            Self::Appearance(token) => FieldKey::ColorToken(token),
+        }
+    }
+
+    fn hex_input_id(self) -> ElementId {
+        match self {
+            Self::Highlight(index) => ("hl-hex", index).into(),
+            Self::Appearance(token) => format!("color-hex-{}", token.id()).into(),
+        }
+    }
+
+    fn hex_input_selector(self) -> String {
+        match self {
+            Self::Highlight(index) => format!("settings-hl-hex-{index}"),
+            Self::Appearance(token) => format!("settings-color-hex-{}", token.id()),
+        }
+    }
+
+    fn current_color(self, config: &Config) -> Option<&str> {
+        match self {
+            Self::Highlight(index) => config
+                .highlighting
+                .rules
+                .get(index)
+                .map(|rule| rule.color.as_str()),
+            Self::Appearance(token) => Some(token.get(config)),
+        }
+    }
 }
 
 struct FieldSlot {
@@ -607,9 +643,8 @@ impl SettingsModal {
     }
 
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_color_picker.take().is_some() {
-            self.focus_handle.focus(window, cx);
-            cx.notify();
+        if self.active_color_picker.is_some() {
+            self.close_color_picker(window, cx);
             return;
         }
         if self
@@ -1190,10 +1225,47 @@ impl SettingsModal {
         }
     }
 
+    fn reconcile_color_picker_field(&mut self, target: ColorPickerTarget, cx: &mut Context<Self>) {
+        if let Some(current) = target.current_color(&self.config).map(str::to_owned) {
+            self.set_field_silently(target.field_key(), &current, cx);
+        } else {
+            self.field_errors.remove(&target.field_key());
+        }
+    }
+
+    fn close_color_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(prev) = self.active_color_picker.take() {
+            self.reconcile_color_picker_field(prev, cx);
+            self.flush_pending_persist(cx);
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn toggle_color_picker(
+        &mut self,
+        target: ColorPickerTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_color_picker == Some(target) {
+            self.close_color_picker(window, cx);
+            return;
+        }
+        if let Some(prev) = self.active_color_picker.take() {
+            self.reconcile_color_picker_field(prev, cx);
+            self.flush_pending_persist(cx);
+        }
+        self.reconcile_color_picker_field(target, cx);
+        self.active_color_picker = Some(target);
+        cx.notify();
+    }
+
     fn apply_palette_color(
         &mut self,
         target: ColorPickerTarget,
         hex: &str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match target {
@@ -1202,6 +1274,7 @@ impl SettingsModal {
                     rule.color = hex.to_owned();
                     self.set_field_silently(FieldKey::HighlightColor(index), hex, cx);
                     self.active_color_picker = None;
+                    self.focus_handle.focus(window, cx);
                     self.emit_change(ConfigSection::Highlighting, true, cx);
                 }
             }
@@ -1209,6 +1282,7 @@ impl SettingsModal {
                 token.set(&mut self.config, hex.to_owned());
                 self.set_field_silently(FieldKey::ColorToken(token), hex, cx);
                 self.active_color_picker = None;
+                self.focus_handle.focus(window, cx);
                 self.refresh_theme(cx);
                 self.emit_change(ConfigSection::Appearance, true, cx);
             }
@@ -2018,17 +2092,18 @@ impl SettingsModal {
         &self,
         target: ColorPickerTarget,
         current_hex: &str,
+        show_bottom_border: bool,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Div {
         let t = &self.theme;
-        let mut strip = div()
-            .debug_selector(|| "settings-color-palette".into())
-            .flex_shrink_0()
-            .px_3()
-            .py_2()
-            .bg(t.elevated)
-            .border_b_1()
-            .border_color(t.border)
+        let field_key = target.field_key();
+        let color_err = self.field_errors.get(&field_key).cloned();
+        let is_highlight = matches!(target, ColorPickerTarget::Highlight(_));
+
+        let mut swatches = div()
+            .debug_selector(|| "settings-color-palette-swatches".into())
+            .min_w_0()
             .flex()
             .items_center()
             .flex_wrap()
@@ -2051,7 +2126,7 @@ impl SettingsModal {
             let hex_owned = (*hex).to_owned();
             let swatch_id = format!("swatch-{hex}");
             let selector = format!("settings-palette-swatch-{}", &hex[1..]);
-            strip = strip.child(
+            swatches = swatches.child(
                 div()
                     .id(swatch_id)
                     .debug_selector(move || selector.clone())
@@ -2073,12 +2148,70 @@ impl SettingsModal {
                     .tooltip(move |_, cx| {
                         Tooltip::view(tip_label.clone(), None, tip_theme.clone(), cx)
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.apply_palette_color(target, &hex_owned, cx);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.apply_palette_color(target, &hex_owned, window, cx);
                     })),
             );
         }
-        strip
+
+        let hex_input = self
+            .render_field_input(
+                target.hex_input_id(),
+                target.hex_input_selector(),
+                field_key,
+                "#RRGGBB",
+                true,
+                Some(COLOR_HEX_INPUT_WIDTH),
+                window,
+                cx,
+            )
+            .on_action(
+                cx.listener(move |this, _: &input_actions::Enter, window, cx| {
+                    if !this.field_errors.contains_key(&field_key) {
+                        this.close_color_picker(window, cx);
+                    }
+                }),
+            );
+
+        let main_row = div()
+            .debug_selector(|| "settings-color-palette-row".into())
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(swatches)
+            .child(hex_input);
+
+        div()
+            .debug_selector(|| "settings-color-palette".into())
+            .flex_shrink_0()
+            .when(is_highlight, |el| el.px_3p5())
+            .when(!is_highlight, |el| el.px_3())
+            .py_2()
+            .bg(t.elevated)
+            .when(show_bottom_border, |el| {
+                el.border_b_1().border_color(t.border)
+            })
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(main_row)
+            .when_some(color_err, |el, msg| {
+                el.child(
+                    div()
+                        .debug_selector(|| "settings-color-palette-error".into())
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_1()
+                        .text_size(t.xs_size)
+                        .text_color(t.danger)
+                        .child(Icon::AlertTriangle.element(px(11.0), t.danger))
+                        .child(msg),
+                )
+            })
     }
 
     fn render_header(&self, window: &Window, cx: &Context<Self>) -> Div {
@@ -2676,7 +2809,16 @@ impl SettingsModal {
         let table_header = self
             .render_table_header_bar()
             .gap_2p5()
-            .child(div().w(px(124.0)).flex_shrink_0().child("Color"))
+            .child(
+                div()
+                    .debug_selector(|| "settings-hl-col-color".into())
+                    .w(HIGHLIGHT_COLOR_COL_WIDTH)
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_start()
+                    .child("Color"),
+            )
             .child(div().w(px(120.0)).flex_shrink_0().child("Name"))
             .child(div().flex_1().min_w_0().child("Pattern (Regex)"))
             .child(
@@ -2722,14 +2864,11 @@ impl SettingsModal {
                 .field_errors
                 .get(&FieldKey::HighlightPattern(index))
                 .cloned();
-            let color_err = self
-                .field_errors
-                .get(&FieldKey::HighlightColor(index))
-                .cloned();
             let case_sensitive = rule.case_sensitive;
             let is_first = index == 0;
             let is_last = index + 1 == rule_count;
             let tip_theme = t.clone();
+            let tip_label = SharedString::from(format!("Pick highlight color · {}", rule.color));
             let case_tip_theme = t.clone();
             let up_tip_theme = t.clone();
             let down_tip_theme = t.clone();
@@ -2752,11 +2891,12 @@ impl SettingsModal {
                         .gap_2p5()
                         .child(
                             div()
-                                .w(px(124.0))
+                                .debug_selector(move || format!("settings-hl-color-cell-{index}"))
+                                .w(HIGHLIGHT_COLOR_COL_WIDTH)
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .gap_2()
+                                .justify_start()
                                 .child(
                                     color_swatch_badge(
                                         ("hl-color-swatch", index),
@@ -2770,35 +2910,18 @@ impl SettingsModal {
                                     .tooltip_show_delay(TOOLTIP_DELAY)
                                     .tooltip(move |_, cx| {
                                         Tooltip::view(
-                                            "Pick highlight color",
+                                            tip_label.clone(),
                                             None,
                                             tip_theme.clone(),
                                             cx,
                                         )
                                     })
                                     .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.active_color_picker = if this.active_color_picker
-                                                == Some(picker_target)
-                                            {
-                                                None
-                                            } else {
-                                                Some(picker_target)
-                                            };
-                                            cx.notify();
+                                        move |this, _, window, cx| {
+                                            this.toggle_color_picker(picker_target, window, cx);
                                         },
                                     )),
-                                )
-                                .child(self.render_field_input(
-                                    ("hl-hex", index),
-                                    format!("settings-hl-hex-{index}"),
-                                    FieldKey::HighlightColor(index),
-                                    "#RRGGBB",
-                                    true,
-                                    Some(px(88.0)),
-                                    window,
-                                    cx,
-                                )),
+                                ),
                         )
                         .child(self.render_field_input(
                             ("hl-name", index),
@@ -2932,7 +3055,7 @@ impl SettingsModal {
                                 )),
                         ),
                 )
-                .when_some(color_err.or(pattern_err), |el, msg| {
+                .when_some(pattern_err, |el, msg| {
                     el.child(
                         div()
                             .flex()
@@ -2948,7 +3071,7 @@ impl SettingsModal {
             rows.push(row.into_any_element());
             if picker_open {
                 rows.push(
-                    self.render_palette_strip(picker_target, &rule.color, cx)
+                    self.render_palette_strip(picker_target, &rule.color, true, window, cx)
                         .into_any_element(),
                 );
             }
@@ -3097,88 +3220,62 @@ impl SettingsModal {
                 self.active_color_picker == Some(ColorPickerTarget::Appearance(token))
             });
             let mut row = div()
+                .debug_selector(move || format!("settings-color-row-{row_idx}"))
                 .px_3()
                 .py_2()
                 .when(row_idx + 1 < pair_count || active_in_row.is_some(), |el| {
                     el.border_b_1().border_color(t.border.opacity(0.6))
                 })
                 .flex()
-                .items_start()
+                .items_center()
                 .gap_4();
 
             for &token in pair {
                 let current_hex = token.get(&self.config);
                 let target = ColorPickerTarget::Appearance(token);
                 let picker_open = self.active_color_picker == Some(target);
-                let err = self.field_errors.get(&FieldKey::ColorToken(token)).cloned();
                 let token_id = token.id();
+                let tip_theme = t.clone();
+                let tip_label = SharedString::from(format!("Pick color · {current_hex}"));
 
-                row =
-                    row.child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .min_w_0()
-                                            .child(
-                                                color_swatch_badge(
-                                                    format!("color-swatch-{token_id}"),
-                                                    current_hex,
-                                                    picker_open,
-                                                    t,
-                                                )
-                                                .debug_selector(move || {
-                                                    format!("settings-color-swatch-{token_id}")
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.active_color_picker =
-                                                        if this.active_color_picker == Some(target)
-                                                        {
-                                                            None
-                                                        } else {
-                                                            Some(target)
-                                                        };
-                                                    cx.notify();
-                                                })),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(t.small_size)
-                                                    .text_color(t.foreground)
-                                                    .overflow_hidden()
-                                                    .whitespace_nowrap()
-                                                    .text_ellipsis()
-                                                    .child(token.label()),
-                                            ),
-                                    )
-                                    .child(self.render_field_input(
-                                        format!("color-hex-{token_id}"),
-                                        format!("settings-color-hex-{token_id}"),
-                                        FieldKey::ColorToken(token),
-                                        "#RRGGBB",
-                                        true,
-                                        Some(px(86.0)),
-                                        window,
-                                        cx,
-                                    )),
+                row = row.child(
+                    div()
+                        .debug_selector(move || format!("settings-color-item-{token_id}"))
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .justify_start()
+                        .gap_2()
+                        .child(
+                            color_swatch_badge(
+                                format!("color-swatch-{token_id}"),
+                                current_hex,
+                                picker_open,
+                                t,
                             )
-                            .when_some(err, |el, msg| {
-                                el.child(div().text_size(t.xs_size).text_color(t.danger).child(msg))
-                            }),
-                    );
+                            .debug_selector(move || format!("settings-color-swatch-{token_id}"))
+                            .tooltip_show_delay(TOOLTIP_DELAY)
+                            .tooltip(move |_, cx| {
+                                Tooltip::view(tip_label.clone(), None, tip_theme.clone(), cx)
+                            })
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.toggle_color_picker(target, window, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(move || format!("settings-color-label-{token_id}"))
+                                .text_size(t.small_size)
+                                .text_color(t.foreground)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(token.label()),
+                        ),
+                );
             }
 
             color_table = color_table.child(row);
@@ -3186,6 +3283,8 @@ impl SettingsModal {
                 color_table = color_table.child(self.render_palette_strip(
                     ColorPickerTarget::Appearance(active_token),
                     active_token.get(&self.config),
+                    row_idx + 1 < pair_count,
+                    window,
                     cx,
                 ));
             }
