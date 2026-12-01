@@ -2417,9 +2417,9 @@ impl SettingsModal {
             .child(rows_body)
     }
 
-    fn render_card(&self, title: &'static str, rows: Vec<AnyElement>) -> Div {
+    fn render_card_shell(&self, title: &'static str) -> Div {
         let t = &self.theme;
-        let mut card = div()
+        div()
             .rounded_lg()
             .border_1()
             .border_color(t.border)
@@ -2440,7 +2440,12 @@ impl SettingsModal {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.muted)
                     .child(title),
-            );
+            )
+    }
+
+    fn render_card(&self, title: &'static str, rows: Vec<AnyElement>) -> Div {
+        let t = &self.theme;
+        let mut card = self.render_card_shell(title);
         let len = rows.len();
         for (idx, row) in rows.into_iter().enumerate() {
             card = card.child(
@@ -2949,55 +2954,7 @@ impl SettingsModal {
             ],
         );
 
-        let mut color_table = div()
-            .rounded_lg()
-            .border_1()
-            .border_color(t.border)
-            .bg(t.background)
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .h(px(32.0))
-                    .px_3()
-                    .bg(t.elevated)
-                    .border_b_1()
-                    .border_color(t.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(t.xs_size)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.muted)
-                            .child("Theme Colors"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_size(t.xs_size)
-                                    .text_color(t.muted)
-                                    .child("Match preview:"),
-                            )
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(t.match_highlight_bg)
-                                    .text_color(t.match_highlight_fg)
-                                    .font(t.mono_font_spec())
-                                    .text_size(t.xs_size)
-                                    .child("ERROR"),
-                            ),
-                    ),
-            );
+        let mut color_table = self.render_card_shell("Theme Colors");
 
         let pairs: Vec<&[AppearanceColorField]> = AppearanceColorField::ALL.chunks(2).collect();
         let pair_count = pairs.len();
