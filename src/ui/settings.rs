@@ -207,6 +207,13 @@ impl NewBindingDropdown {
         }
     }
 
+    fn value_selector(self) -> &'static str {
+        match self {
+            Self::Action => "settings-new-kb-action-value",
+            Self::Context => "settings-new-kb-context-value",
+        }
+    }
+
     fn menu_id(self) -> &'static str {
         match self {
             Self::Action => "new-kb-action-menu",
@@ -246,13 +253,6 @@ impl NewBindingDropdown {
         match self {
             Self::Action => "settings-new-kb-action-option",
             Self::Context => "settings-new-kb-context-option",
-        }
-    }
-
-    fn prefix_label(self) -> &'static str {
-        match self {
-            Self::Action => "Action:",
-            Self::Context => "Context:",
         }
     }
 
@@ -4183,6 +4183,7 @@ impl SettingsModal {
     ) -> Div {
         let t = &self.theme;
         let is_open = draft.open_dropdown == Some(kind);
+        let is_context = kind == NewBindingDropdown::Context;
         let selected_index = kind.selected_index(draft);
         let value_label = match kind {
             NewBindingDropdown::Action => Command::ALL[selected_index].label(),
@@ -4223,33 +4224,16 @@ impl SettingsModal {
             .child(bounds_tracker)
             .child(
                 div()
+                    .debug_selector(move || kind.value_selector().into())
                     .flex_1()
                     .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_1()
+                    .when(is_context, |el| el.font(t.mono_font_spec()))
+                    .text_size(t.xs_size)
+                    .text_color(t.foreground)
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(t.xs_size)
-                            .text_color(t.muted)
-                            .child(kind.prefix_label()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .when(kind == NewBindingDropdown::Context, |el| {
-                                el.font(t.mono_font_spec())
-                            })
-                            .text_size(t.xs_size)
-                            .text_color(t.foreground)
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(value_label),
-                    ),
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(value_label),
             )
             .child(
                 (if is_open {

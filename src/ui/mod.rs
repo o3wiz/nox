@@ -21310,9 +21310,15 @@ mod tests {
                 let action = scx
                     .debug_bounds("settings-new-kb-action")
                     .expect("new keybinding action trigger");
+                let action_value = scx
+                    .debug_bounds("settings-new-kb-action-value")
+                    .expect("new keybinding action value");
                 let context = scx
                     .debug_bounds("settings-new-kb-context")
                     .expect("new keybinding context trigger");
+                let context_value = scx
+                    .debug_bounds("settings-new-kb-context-value")
+                    .expect("new keybinding context value");
                 let keys_box = scx
                     .debug_bounds("settings-new-kb-keys-box")
                     .expect("new keybinding keys box");
@@ -21355,6 +21361,16 @@ mod tests {
                 assert_eq!(action.size.height, components::CONTROL_HEIGHT);
                 assert_eq!(context.size.height, components::CONTROL_HEIGHT);
                 assert_eq!(keys_box.size.height, components::CONTROL_HEIGHT);
+                // Dropdown triggers render selected values directly at inner left inset
+                // (1px border + 8px px_2() padding = 9px) without prefix labels.
+                assert!(
+                    (f32::from(action_value.origin.x - action.origin.x) - 9.0).abs() <= 1.5,
+                    "{label}: Action trigger value should start at left inset without prefix ({action_value:?} inside {action:?})"
+                );
+                assert!(
+                    (f32::from(context_value.origin.x - context.origin.x) - 9.0).abs() <= 1.5,
+                    "{label}: Context trigger value should start at left inset without prefix ({context_value:?} inside {context:?})"
+                );
             };
             assert_full_width_controls(&mut scx, "expanded sidebar");
 
