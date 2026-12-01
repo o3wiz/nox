@@ -469,20 +469,11 @@ struct SharedAppConfig {
 
 impl Global for SharedAppConfig {}
 
+#[derive(Default)]
 struct SettingsWindowState {
     handle: Option<WindowHandle<SettingsModal>>,
     last_section: SettingsSection,
     sidebar_collapsed: bool,
-}
-
-impl Default for SettingsWindowState {
-    fn default() -> Self {
-        Self {
-            handle: None,
-            last_section: SettingsSection::Highlighting,
-            sidebar_collapsed: false,
-        }
-    }
 }
 
 impl Global for SettingsWindowState {}
@@ -8815,7 +8806,7 @@ fn open_or_focus_settings_window(
             let (last_section, sidebar_collapsed) = cx
                 .try_global::<SettingsWindowState>()
                 .map(|state| (state.last_section, state.sidebar_collapsed))
-                .unwrap_or((SettingsSection::Highlighting, false));
+                .unwrap_or_default();
             match cx.open_window(options, |window, cx| {
                 cx.new(|cx| {
                     SettingsModal::new(
@@ -20481,7 +20472,7 @@ mod tests {
             let mut scx = VisualTestContext::from_window(settings_handle.into(), cx);
             scx.run_until_parked();
 
-            // Starts on Highlighting with expanded sidebar.
+            // Starts on Appearance with expanded sidebar.
             let expanded_width = f32::from(
                 scx.debug_bounds("settings-sidebar")
                     .expect("sidebar")
@@ -20494,13 +20485,40 @@ mod tests {
             );
             settings_handle
                 .read_with(&scx, |modal, _| {
-                    assert_eq!(modal.active_section(), SettingsSection::Highlighting);
+                    assert_eq!(modal.active_section(), SettingsSection::Appearance);
                     assert!(!modal.sidebar_collapsed());
                 })
                 .unwrap();
 
             // Redundant header close button was removed since Settings is a native window.
             assert!(scx.debug_bounds("settings-close").is_none());
+
+            // Sidebar sections render in order with Highlighting below Saved Patterns.
+            let nav_cases = [
+                (SettingsSection::Appearance, "settings-nav-appearance"),
+                (SettingsSection::Viewer, "settings-nav-viewer"),
+                (SettingsSection::Search, "settings-nav-search"),
+                (SettingsSection::Patterns, "settings-nav-patterns"),
+                (SettingsSection::Highlighting, "settings-nav-highlighting"),
+                (SettingsSection::Window, "settings-nav-window"),
+                (SettingsSection::Files, "settings-nav-files"),
+                (SettingsSection::Keyboard, "settings-nav-keyboard"),
+            ];
+            let expected = nav_cases.map(|(section, _)| section);
+            assert_eq!(SettingsSection::ALL, expected.as_slice());
+            let mut prev_bottom = None;
+            for (_, nav_id) in nav_cases {
+                let bounds = scx
+                    .debug_bounds(nav_id)
+                    .unwrap_or_else(|| panic!("missing nav item {nav_id}"));
+                if let Some(prev) = prev_bottom {
+                    assert!(
+                        bounds.origin.y >= prev,
+                        "expected {nav_id} below previous item ({bounds:?} vs {prev:?})"
+                    );
+                }
+                prev_bottom = Some(bounds.bottom());
+            }
 
             // Collapse sidebar to compact icon-only rail.
             let toggle = scx
@@ -20525,16 +20543,6 @@ mod tests {
                 .unwrap();
 
             // Every section remains one click away while collapsed.
-            let nav_cases = [
-                (SettingsSection::Highlighting, "settings-nav-highlighting"),
-                (SettingsSection::Appearance, "settings-nav-appearance"),
-                (SettingsSection::Viewer, "settings-nav-viewer"),
-                (SettingsSection::Search, "settings-nav-search"),
-                (SettingsSection::Patterns, "settings-nav-patterns"),
-                (SettingsSection::Window, "settings-nav-window"),
-                (SettingsSection::Files, "settings-nav-files"),
-                (SettingsSection::Keyboard, "settings-nav-keyboard"),
-            ];
             for (section, nav_id) in nav_cases {
                 let pos = scx
                     .debug_bounds(nav_id)
@@ -20627,6 +20635,13 @@ mod tests {
 
         {
             let mut scx = VisualTestContext::from_window(settings_handle.into(), cx);
+            scx.run_until_parked();
+
+            let hl_nav = scx
+                .debug_bounds("settings-nav-highlighting")
+                .expect("highlighting nav item")
+                .center();
+            scx.simulate_click(hl_nav, Modifiers::none());
             scx.run_until_parked();
 
             // Highlighting controls align on the top title row of the section header.

@@ -336,13 +336,14 @@ struct NewBindingDraft {
     _subscriptions: Vec<Subscription>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SettingsSection {
-    Highlighting,
+    #[default]
     Appearance,
     Viewer,
     Search,
     Patterns,
+    Highlighting,
     Window,
     Files,
     Keyboard,
@@ -350,11 +351,11 @@ pub enum SettingsSection {
 
 impl SettingsSection {
     pub const ALL: &'static [SettingsSection] = &[
-        Self::Highlighting,
         Self::Appearance,
         Self::Viewer,
         Self::Search,
         Self::Patterns,
+        Self::Highlighting,
         Self::Window,
         Self::Files,
         Self::Keyboard,
@@ -362,10 +363,10 @@ impl SettingsSection {
 
     pub fn config_section(self) -> ConfigSection {
         match self {
-            Self::Highlighting => ConfigSection::Highlighting,
             Self::Appearance => ConfigSection::Appearance,
             Self::Viewer => ConfigSection::Viewer,
             Self::Search | Self::Patterns => ConfigSection::Search,
+            Self::Highlighting => ConfigSection::Highlighting,
             Self::Window => ConfigSection::Window,
             Self::Files => ConfigSection::Files,
             Self::Keyboard => ConfigSection::Keyboard,
@@ -381,11 +382,11 @@ impl SettingsSection {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Highlighting => "Highlighting",
             Self::Appearance => "Appearance",
             Self::Viewer => "Viewer",
             Self::Search => "Search",
             Self::Patterns => "Saved Patterns",
+            Self::Highlighting => "Highlighting",
             Self::Window => "Window",
             Self::Files => "Files & Session",
             Self::Keyboard => "Keyboard",
@@ -394,9 +395,6 @@ impl SettingsSection {
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::Highlighting => {
-                "Colorize matching log lines automatically using ordered regular expressions."
-            }
             Self::Appearance => {
                 "Configure interface fonts, log monospace fonts, and semantic color tokens."
             }
@@ -405,6 +403,9 @@ impl SettingsSection {
             }
             Self::Search => "Configure default search options applied to newly opened tabs.",
             Self::Patterns => "Manage saved search patterns and interactive snippet presets.",
+            Self::Highlighting => {
+                "Colorize matching log lines automatically using ordered regular expressions."
+            }
             Self::Window => {
                 "Configure window title, default size, filter pane layout, and status bar."
             }
@@ -419,11 +420,11 @@ impl SettingsSection {
 
     pub fn icon(self) -> Icon {
         match self {
-            Self::Highlighting => Icon::Highlighter,
             Self::Appearance => Icon::Palette,
             Self::Viewer => Icon::Sliders,
             Self::Search => Icon::Search,
             Self::Patterns => Icon::ListFilter,
+            Self::Highlighting => Icon::Highlighter,
             Self::Window => Icon::AppWindow,
             Self::Files => Icon::Folder,
             Self::Keyboard => Icon::Keyboard,
@@ -431,7 +432,7 @@ impl SettingsSection {
     }
 
     pub fn uses_fixed_table_layout(self) -> bool {
-        matches!(self, Self::Highlighting | Self::Patterns | Self::Keyboard)
+        matches!(self, Self::Patterns | Self::Highlighting | Self::Keyboard)
     }
 }
 
@@ -2254,8 +2255,8 @@ impl SettingsModal {
 
     fn section_badge_count(&self, section: SettingsSection) -> Option<usize> {
         match section {
-            SettingsSection::Highlighting => Some(self.config.highlighting.rules.len()),
             SettingsSection::Patterns => Some(self.config.search.presets.len()),
+            SettingsSection::Highlighting => Some(self.config.highlighting.rules.len()),
             SettingsSection::Keyboard => Some(self.config.keyboard.bindings.len()),
             _ => None,
         }
@@ -5087,11 +5088,11 @@ impl Render for SettingsModal {
         let uses_fixed_table = self.active_section.uses_fixed_table_layout();
 
         let content = match self.active_section {
-            SettingsSection::Highlighting => self.render_highlighting_section(window, cx),
             SettingsSection::Appearance => self.render_appearance_section(window, cx),
             SettingsSection::Viewer => self.render_viewer_section(window, cx),
             SettingsSection::Search => self.render_search_section(window, cx),
             SettingsSection::Patterns => self.render_patterns_section(window, cx),
+            SettingsSection::Highlighting => self.render_highlighting_section(window, cx),
             SettingsSection::Window => self.render_window_section(window, cx),
             SettingsSection::Files => self.render_files_section(window, cx),
             SettingsSection::Keyboard => self.render_keyboard_section(window, cx),
