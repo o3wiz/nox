@@ -2094,7 +2094,6 @@ impl SettingsModal {
             .map(|dir| dir.display().to_string())
             .unwrap_or_else(|| "Changes apply live for this session".to_owned());
         let tip_theme = t.clone();
-        let reset_tip_theme = t.clone();
         let sidebar_tip = if self.sidebar_collapsed {
             "Expand sidebar"
         } else {
@@ -2181,7 +2180,6 @@ impl SettingsModal {
                     .items_center()
                     .gap_2()
                     .flex_shrink_0()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .when(!self.field_errors.is_empty(), |el| {
                         el.child(
                             div()
@@ -2218,43 +2216,7 @@ impl SettingsModal {
                                     .child(message),
                             )
                         })
-                    })
-                    .child(
-                        div()
-                            .id("settings-reset-section")
-                            .debug_selector(|| "settings-reset-section".into())
-                            .h(CONTROL_HEIGHT)
-                            .px_2p5()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(t.border)
-                            .bg(t.background)
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_size(t.xs_size)
-                            .text_color(t.muted)
-                            .cursor_pointer()
-                            .hover({
-                                let hover = t.hover;
-                                let fg = t.foreground;
-                                move |s| s.bg(hover).text_color(fg)
-                            })
-                            .child(Icon::RotateCcw.element(px(12.0), t.muted))
-                            .child("Reset section")
-                            .tooltip_show_delay(TOOLTIP_DELAY)
-                            .tooltip(move |_, cx| {
-                                Tooltip::view(
-                                    "Restore default values for this section",
-                                    None,
-                                    reset_tip_theme.clone(),
-                                    cx,
-                                )
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.reset_active_section(window, cx);
-                            })),
-                    ),
+                    }),
             )
     }
 
@@ -2386,9 +2348,42 @@ impl SettingsModal {
         }
     }
 
-    fn render_section_header(&self, section: SettingsSection, right: Option<AnyElement>) -> Div {
+    fn render_section_header(
+        &self,
+        section: SettingsSection,
+        right: Option<AnyElement>,
+        cx: &Context<Self>,
+    ) -> Div {
         let t = &self.theme;
         let key_name = section.key_name();
+        let reset_tip_theme = t.clone();
+        let reset_tooltip = SharedString::from(format!("Reset {} to defaults", section.label()));
+        let reset_group = SharedString::from(format!("settings-reset-{key_name}"));
+        let reset_hover_bg = t.hover;
+        let reset_hover_fg = t.foreground;
+        let reset_icon = Icon::RotateCcw.element(ICON_XS, t.muted);
+
+        let reset_button = div()
+            .id(format!("settings-reset-{key_name}"))
+            .group(reset_group.clone())
+            .debug_selector(|| "settings-reset-section".into())
+            .size(px(20.0))
+            .flex_shrink_0()
+            .rounded_sm()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(reset_hover_bg))
+            .child(reset_icon.group_hover(reset_group, move |s| s.text_color(reset_hover_fg)))
+            .tooltip_show_delay(TOOLTIP_DELAY)
+            .tooltip(move |_, cx| {
+                Tooltip::view(reset_tooltip.clone(), None, reset_tip_theme.clone(), cx)
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.reset_active_section(window, cx);
+            }));
+
         div()
             .debug_selector(move || format!("settings-section-header-{key_name}"))
             .flex_shrink_0()
@@ -2414,10 +2409,21 @@ impl SettingsModal {
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_size(px(15.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.foreground)
-                                    .child(section.label()),
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .min_w_0()
+                                    .child(reset_button)
+                                    .child(
+                                        div()
+                                            .debug_selector(move || {
+                                                format!("settings-section-title-{key_name}")
+                                            })
+                                            .text_size(px(15.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.foreground)
+                                            .child(section.label()),
+                                    ),
                             )
                             .child(
                                 div()
@@ -2961,7 +2967,11 @@ impl SettingsModal {
             .flex()
             .flex_col()
             .gap_3()
-            .child(self.render_section_header(SettingsSection::Highlighting, Some(header_controls)))
+            .child(self.render_section_header(
+                SettingsSection::Highlighting,
+                Some(header_controls),
+                cx,
+            ))
             .child(table)
             .child(
                 div()
@@ -3185,7 +3195,7 @@ impl SettingsModal {
             .flex()
             .flex_col()
             .gap_4()
-            .child(self.render_section_header(SettingsSection::Appearance, None))
+            .child(self.render_section_header(SettingsSection::Appearance, None, cx))
             .child(typography_card)
             .child(color_table)
     }
@@ -3391,7 +3401,7 @@ impl SettingsModal {
             .flex()
             .flex_col()
             .gap_4()
-            .child(self.render_section_header(SettingsSection::Viewer, None))
+            .child(self.render_section_header(SettingsSection::Viewer, None, cx))
             .child(display_card)
             .child(behavior_card)
     }
@@ -3545,7 +3555,7 @@ impl SettingsModal {
             .flex()
             .flex_col()
             .gap_4()
-            .child(self.render_section_header(SettingsSection::Search, None))
+            .child(self.render_section_header(SettingsSection::Search, None, cx))
             .child(defaults_card)
     }
 
@@ -3876,7 +3886,7 @@ impl SettingsModal {
             .flex()
             .flex_col()
             .gap_3()
-            .child(self.render_section_header(SettingsSection::Patterns, Some(add_preset_btn)))
+            .child(self.render_section_header(SettingsSection::Patterns, Some(add_preset_btn), cx))
             .child(table)
     }
 
@@ -4065,7 +4075,7 @@ impl SettingsModal {
             .flex()
             .flex_col()
             .gap_4()
-            .child(self.render_section_header(SettingsSection::Window, None))
+            .child(self.render_section_header(SettingsSection::Window, None, cx))
             .child(card)
     }
 
@@ -4162,7 +4172,7 @@ impl SettingsModal {
             .flex()
             .flex_col()
             .gap_4()
-            .child(self.render_section_header(SettingsSection::Files, None))
+            .child(self.render_section_header(SettingsSection::Files, None, cx))
             .child(session_card)
             .child(favorites_card)
             .child(startup_card)
@@ -5032,7 +5042,7 @@ impl SettingsModal {
             .flex()
             .flex_col()
             .gap_3()
-            .child(self.render_section_header(SettingsSection::Keyboard, Some(add_btn)))
+            .child(self.render_section_header(SettingsSection::Keyboard, Some(add_btn), cx))
             .child(filter_bar)
             .when_some(new_binding_card, |el, card| el.child(card))
             .child(table)

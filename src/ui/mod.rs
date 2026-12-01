@@ -20495,19 +20495,59 @@ mod tests {
 
             // Sidebar sections render in order with Highlighting below Saved Patterns.
             let nav_cases = [
-                (SettingsSection::Appearance, "settings-nav-appearance"),
-                (SettingsSection::Viewer, "settings-nav-viewer"),
-                (SettingsSection::Search, "settings-nav-search"),
-                (SettingsSection::Patterns, "settings-nav-patterns"),
-                (SettingsSection::Highlighting, "settings-nav-highlighting"),
-                (SettingsSection::Window, "settings-nav-window"),
-                (SettingsSection::Files, "settings-nav-files"),
-                (SettingsSection::Keyboard, "settings-nav-keyboard"),
+                (
+                    SettingsSection::Appearance,
+                    "settings-nav-appearance",
+                    "settings-section-title-row-appearance",
+                    "settings-section-title-appearance",
+                ),
+                (
+                    SettingsSection::Viewer,
+                    "settings-nav-viewer",
+                    "settings-section-title-row-viewer",
+                    "settings-section-title-viewer",
+                ),
+                (
+                    SettingsSection::Search,
+                    "settings-nav-search",
+                    "settings-section-title-row-search",
+                    "settings-section-title-search",
+                ),
+                (
+                    SettingsSection::Patterns,
+                    "settings-nav-patterns",
+                    "settings-section-title-row-patterns",
+                    "settings-section-title-patterns",
+                ),
+                (
+                    SettingsSection::Highlighting,
+                    "settings-nav-highlighting",
+                    "settings-section-title-row-highlighting",
+                    "settings-section-title-highlighting",
+                ),
+                (
+                    SettingsSection::Window,
+                    "settings-nav-window",
+                    "settings-section-title-row-window",
+                    "settings-section-title-window",
+                ),
+                (
+                    SettingsSection::Files,
+                    "settings-nav-files",
+                    "settings-section-title-row-files",
+                    "settings-section-title-files",
+                ),
+                (
+                    SettingsSection::Keyboard,
+                    "settings-nav-keyboard",
+                    "settings-section-title-row-keyboard",
+                    "settings-section-title-keyboard",
+                ),
             ];
-            let expected = nav_cases.map(|(section, _)| section);
+            let expected = nav_cases.map(|(section, _, _, _)| section);
             assert_eq!(SettingsSection::ALL, expected.as_slice());
             let mut prev_bottom = None;
-            for (_, nav_id) in nav_cases {
+            for (_, nav_id, _, _) in nav_cases {
                 let bounds = scx
                     .debug_bounds(nav_id)
                     .unwrap_or_else(|| panic!("missing nav item {nav_id}"));
@@ -20542,8 +20582,12 @@ mod tests {
                 .read_with(&scx, |modal, _| assert!(modal.sidebar_collapsed()))
                 .unwrap();
 
-            // Every section remains one click away while collapsed.
-            for (section, nav_id) in nav_cases {
+            // Every section remains one click away while collapsed, with a small reset icon
+            // placed to the left of each section title rather than in the top window header.
+            let header_bounds = scx
+                .debug_bounds("settings-header")
+                .expect("settings window header");
+            for (section, nav_id, title_row_id, title_id) in nav_cases {
                 let pos = scx
                     .debug_bounds(nav_id)
                     .unwrap_or_else(|| panic!("missing nav item {nav_id}"))
@@ -20555,6 +20599,31 @@ mod tests {
                         assert_eq!(modal.active_section(), section);
                     })
                     .unwrap();
+
+                let reset_bounds = scx
+                    .debug_bounds("settings-reset-section")
+                    .unwrap_or_else(|| panic!("missing reset icon for {section:?}"));
+                let title_row_bounds = scx
+                    .debug_bounds(title_row_id)
+                    .unwrap_or_else(|| panic!("missing title row {title_row_id}"));
+                let title_bounds = scx
+                    .debug_bounds(title_id)
+                    .unwrap_or_else(|| panic!("missing title {title_id}"));
+                assert!(
+                    reset_bounds.origin.y >= header_bounds.bottom(),
+                    "reset icon for {section:?} should not live in the top header"
+                );
+                assert!(
+                    reset_bounds.origin.y >= title_row_bounds.origin.y - px(1.0)
+                        && reset_bounds.bottom() <= title_row_bounds.bottom() + px(1.0),
+                    "reset icon for {section:?} should align vertically inside the title row"
+                );
+                assert!(
+                    reset_bounds.right() <= title_bounds.origin.x,
+                    "reset icon for {section:?} should sit to the left of the section title"
+                );
+                assert_eq!(reset_bounds.size.width, px(20.0));
+                assert_eq!(reset_bounds.size.height, px(20.0));
             }
 
             // Close via Escape shortcut (OS window close & Cmd/Ctrl+W also remain available).
