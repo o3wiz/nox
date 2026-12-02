@@ -152,6 +152,26 @@
       "context": "Search"
     },
     {
+      "keys": "down",
+      "action": "next_line",
+      "context": "Search"
+    },
+    {
+      "keys": "up",
+      "action": "previous_line",
+      "context": "Search"
+    },
+    {
+      "keys": "secondary-up",
+      "action": "first_line",
+      "context": "Search"
+    },
+    {
+      "keys": "secondary-down",
+      "action": "last_line",
+      "context": "Search"
+    },
+    {
       "keys": "escape",
       "action": "focus_log",
       "context": "Search"

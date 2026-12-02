@@ -25,6 +25,12 @@
         "type": "string"
       }
     },
+    "search_history": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "results_height": {
       "type": [
         "number",

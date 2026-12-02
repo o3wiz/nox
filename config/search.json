@@ -7,6 +7,7 @@
   "highlight_matches": true,
   "context_lines": 0,
   "max_results": 100000,
+  "history_limit": 10,
   "presets": [
     {
       "name": "Errors",

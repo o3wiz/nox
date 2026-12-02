@@ -165,6 +165,41 @@ pub fn append_preset_to_regex(
     }
 }
 
+/// Records `query` as the most recent search history entry, deduplicating any earlier occurrence
+/// and truncating the list to `limit`. Empty queries are ignored; a `limit` of `0` clears history.
+pub fn record_search_history(history: &mut Vec<String>, query: &str, limit: usize) {
+    if limit == 0 {
+        history.clear();
+        return;
+    }
+    if query.is_empty() {
+        history.truncate(limit);
+        return;
+    }
+    history.retain(|entry| entry != query);
+    history.insert(0, query.to_owned());
+    history.truncate(limit);
+}
+
+/// Deduplicates search history entries (keeping the most recent occurrence first), drops empty
+/// entries, and truncates to `limit`.
+pub fn normalize_search_history(history: Vec<String>, limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut normalized = Vec::with_capacity(history.len().min(limit));
+    for entry in history {
+        if entry.is_empty() || normalized.contains(&entry) {
+            continue;
+        }
+        normalized.push(entry);
+        if normalized.len() == limit {
+            break;
+        }
+    }
+    normalized
+}
+
 pub fn compile(pattern: &str, options: &SearchConfig) -> Result<Regex> {
     let pattern = if options.mode == SearchMode::Literal {
         regex::escape(pattern)
@@ -1265,5 +1300,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn record_and_normalize_search_history_deduplicate_order_and_respect_limit() {
+        let mut history = Vec::new();
+        record_search_history(&mut history, "", 10);
+        assert!(history.is_empty());
+
+        record_search_history(&mut history, "alpha", 3);
+        record_search_history(&mut history, "beta", 3);
+        record_search_history(&mut history, "gamma", 3);
+        record_search_history(&mut history, "delta", 3);
+        assert_eq!(history, vec!["delta", "gamma", "beta"]);
+
+        // Re-recording an existing entry moves it to the front without duplicating it.
+        record_search_history(&mut history, "beta", 3);
+        assert_eq!(history, vec!["beta", "delta", "gamma"]);
+
+        // Limit 0 clears history.
+        record_search_history(&mut history, "epsilon", 0);
+        assert!(history.is_empty());
+
+        let normalized = normalize_search_history(
+            vec![
+                "".into(),
+                "one".into(),
+                "two".into(),
+                "one".into(),
+                "three".into(),
+                "four".into(),
+            ],
+            3,
+        );
+        assert_eq!(normalized, vec!["one", "two", "three"]);
+        assert!(normalize_search_history(vec!["one".into()], 0).is_empty());
     }
 }

@@ -1,4 +1,4 @@
-//! Fuzzy matching and ranking for saved search pattern names.
+//! Fuzzy matching and ranking for saved search pattern names and search history.
 use crate::config::Preset;
 use std::ops::Range;
 
@@ -23,16 +23,22 @@ pub struct FuzzyMatch {
     pub ranges: Vec<Range<usize>>,
 }
 
-/// Ranked fuzzy match referencing a preset in `SearchConfig::presets`.
+/// Ranked fuzzy match referencing an item in a source slice by its original index.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PresetMatch {
-    /// Original index into `SearchConfig::presets`.
+pub struct RankedMatch {
+    /// Original index into the source slice.
     pub index: usize,
     /// Fuzzy score (higher is better; `0` when query is empty).
     pub score: i32,
-    /// Merged, sorted UTF-8 byte ranges in `preset.name` for matched character highlights.
+    /// Merged, sorted UTF-8 byte ranges in the matched text for highlight spans.
     pub ranges: Vec<Range<usize>>,
 }
+
+/// Ranked fuzzy match referencing a preset in `SearchConfig::presets`.
+pub type PresetMatch = RankedMatch;
+
+/// Ranked fuzzy match referencing an entry in search history (`0` = most recent).
+pub type HistoryMatch = RankedMatch;
 
 struct CandChar {
     byte_start: usize,
@@ -260,15 +266,14 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
     })
 }
 
-/// Filters and ranks `presets` by fuzzy-matching `query` strictly against each preset's `name`.
-///
-/// An empty or whitespace-only query returns all presets in their original configured order.
-/// Non-empty queries return only matching presets sorted by best score first, then shorter name,
-/// then original configuration order.
-pub fn filter_presets(presets: &[Preset], query: &str) -> Vec<PresetMatch> {
+fn filter_ranked<'a, T>(
+    items: &'a [T],
+    query: &str,
+    candidate_text: impl Fn(&'a T) -> &'a str,
+) -> Vec<RankedMatch> {
     if query.trim().is_empty() {
-        return (0..presets.len())
-            .map(|index| PresetMatch {
+        return (0..items.len())
+            .map(|index| RankedMatch {
                 index,
                 score: 0,
                 ranges: Vec::new(),
@@ -276,18 +281,19 @@ pub fn filter_presets(presets: &[Preset], query: &str) -> Vec<PresetMatch> {
             .collect();
     }
 
-    let mut matches: Vec<(PresetMatch, usize)> = presets
+    let mut matches: Vec<(RankedMatch, usize)> = items
         .iter()
         .enumerate()
-        .filter_map(|(index, preset)| {
-            fuzzy_match(query, &preset.name).map(|m| {
+        .filter_map(|(index, item)| {
+            let text = candidate_text(item);
+            fuzzy_match(query, text).map(|m| {
                 (
-                    PresetMatch {
+                    RankedMatch {
                         index,
                         score: m.score,
                         ranges: m.ranges,
                     },
-                    preset.name.chars().count(),
+                    text.chars().count(),
                 )
             })
         })
@@ -301,6 +307,24 @@ pub fn filter_presets(presets: &[Preset], query: &str) -> Vec<PresetMatch> {
     });
 
     matches.into_iter().map(|(m, _)| m).collect()
+}
+
+/// Filters and ranks `presets` by fuzzy-matching `query` strictly against each preset's `name`.
+///
+/// An empty or whitespace-only query returns all presets in their original configured order.
+/// Non-empty queries return only matching presets sorted by best score first, then shorter name,
+/// then original configuration order.
+pub fn filter_presets(presets: &[Preset], query: &str) -> Vec<PresetMatch> {
+    filter_ranked(presets, query, |preset| preset.name.as_str())
+}
+
+/// Filters and ranks search `history` entries (most recent first) by fuzzy-matching `query`.
+///
+/// An empty or whitespace-only query returns all history entries in recency order.
+/// Non-empty queries return only matching entries sorted by best score first, then shorter text,
+/// then recency order.
+pub fn filter_history(history: &[String], query: &str) -> Vec<HistoryMatch> {
+    filter_ranked(history, query, String::as_str)
 }
 
 #[cfg(test)]
@@ -473,5 +497,32 @@ mod tests {
             results.iter().map(|m| m.index).collect::<Vec<_>>(),
             vec![0, 1, 2]
         );
+    }
+
+    #[test]
+    fn filter_history_preserves_recency_on_empty_query_and_ranks_fuzzy_matches() {
+        let history = vec![
+            "server_timeout".to_owned(),
+            "error|fatal".to_owned(),
+            "err".to_owned(),
+            "http_503".to_owned(),
+        ];
+
+        let all = filter_history(&history, "");
+        assert_eq!(
+            all.iter().map(|m| m.index).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+        assert!(all.iter().all(|m| m.ranges.is_empty()));
+
+        let matched = filter_history(&history, "err");
+        let texts: Vec<&str> = matched.iter().map(|m| history[m.index].as_str()).collect();
+        assert_eq!(texts, vec!["err", "error|fatal", "server_timeout"]);
+        assert_eq!(
+            &history[matched[0].index][matched[0].ranges[0].clone()],
+            "err"
+        );
+
+        assert!(filter_history(&history, "xyz").is_empty());
     }
 }

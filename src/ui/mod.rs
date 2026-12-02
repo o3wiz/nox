@@ -25,7 +25,7 @@ use nox::{
         self, Command, Config, ConfigSection, HighlightConfig, PresetToggle, SearchConfig,
         SearchMode,
     },
-    fuzzy::{self, PresetMatch},
+    fuzzy::{self, HistoryMatch, PresetMatch},
     logfile::{LogFile, Stamp},
     path_complete::{
         CompletionResult, PathCompletion, complete_path, ensure_trailing_separator, home_dir,
@@ -254,6 +254,7 @@ enum WindowLaunch {
     Initial(Vec<InputSource>),
     NewWindow {
         recent: Option<Vec<PathBuf>>,
+        search_history: Option<Vec<String>>,
         results_height: Option<f32>,
         zoom_percent: Option<u16>,
     },
@@ -654,6 +655,13 @@ pub struct Workspace {
     last_handled_input_version: u16,
     snippet_session: Option<SnippetSession>,
     suppress_snippet_selection_check: bool,
+    search_history: Vec<String>,
+    show_search_history: bool,
+    search_history_index: Option<usize>,
+    filtered_search_history: Vec<HistoryMatch>,
+    search_history_filtering: bool,
+    search_history_scroll: ScrollHandle,
+    search_box_bounds: Rc<Cell<Bounds<Pixels>>>,
     path_input: Entity<EditableTextState>,
     last_handled_path_version: u16,
     path_completions: CompletionResult,
@@ -842,29 +850,38 @@ impl Workspace {
         } else {
             Session::default()
         };
-        let (inputs, restore, ephemeral_only, seed_recent, seed_results_height, seed_zoom_percent) =
-            match launch {
-                WindowLaunch::Initial(inputs) => {
-                    let restore = inputs.is_empty() && config.files.restore_session;
-                    let ephemeral_only = !inputs.is_empty()
-                        && inputs
-                            .iter()
-                            .all(|input| matches!(input, InputSource::Stdin(_)));
-                    (inputs, restore, ephemeral_only, None, None, None)
-                }
-                WindowLaunch::NewWindow {
-                    recent,
-                    results_height,
-                    zoom_percent,
-                } => (
-                    Vec::new(),
-                    false,
-                    true,
-                    recent,
-                    results_height,
-                    zoom_percent,
-                ),
-            };
+        let (
+            inputs,
+            restore,
+            ephemeral_only,
+            seed_recent,
+            seed_search_history,
+            seed_results_height,
+            seed_zoom_percent,
+        ) = match launch {
+            WindowLaunch::Initial(inputs) => {
+                let restore = inputs.is_empty() && config.files.restore_session;
+                let ephemeral_only = !inputs.is_empty()
+                    && inputs
+                        .iter()
+                        .all(|input| matches!(input, InputSource::Stdin(_)));
+                (inputs, restore, ephemeral_only, None, None, None, None)
+            }
+            WindowLaunch::NewWindow {
+                recent,
+                search_history,
+                results_height,
+                zoom_percent,
+            } => (
+                Vec::new(),
+                false,
+                true,
+                recent,
+                search_history,
+                results_height,
+                zoom_percent,
+            ),
+        };
         let inputs = if restore {
             saved
                 .tabs
@@ -893,6 +910,10 @@ impl Workspace {
         let input_focus = input.read(cx).focus_handle(cx);
         let last_handled_input_version = input.read(cx).version();
         let recent = seed_recent.unwrap_or(saved.recent);
+        let search_history = search::normalize_search_history(
+            seed_search_history.unwrap_or(saved.search_history),
+            config.search.history_limit,
+        );
         let path_input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
         let path_focus = path_input.read(cx).focus_handle(cx);
         let last_handled_path_version = path_input.read(cx).version();
@@ -931,6 +952,7 @@ impl Workspace {
             cx.on_focus(&path_focus, window, |this, _window, cx| {
                 this.show_goto = false;
                 this.dismiss_presets(cx);
+                this.close_search_history();
                 cx.notify();
             }),
             cx.on_blur(&path_focus, window, |this, _window, cx| {
@@ -976,6 +998,13 @@ impl Workspace {
             last_handled_input_version,
             snippet_session: None,
             suppress_snippet_selection_check: false,
+            search_history,
+            show_search_history: false,
+            search_history_index: None,
+            filtered_search_history: Vec::new(),
+            search_history_filtering: false,
+            search_history_scroll: ScrollHandle::new(),
+            search_box_bounds: Rc::new(Cell::new(Bounds::default())),
             path_input,
             last_handled_path_version,
             path_completions: CompletionResult::default(),
@@ -1050,7 +1079,7 @@ impl Workspace {
                 .get(this.active)
                 .map(|tab| tab.query.clone())
                 .unwrap_or_default();
-            this.input.update(cx, |input, cx| input.emplace(&query, cx));
+            this.set_search_input_silently(&query, None, cx);
         }
         if !explicit_launch {
             this.launched_without_explicit_inputs = Some(Instant::now());
@@ -1108,6 +1137,7 @@ impl Workspace {
             version: 1,
             active: persisted_active,
             recent: self.recent.clone(),
+            search_history: self.search_history.clone(),
             results_height: Some(self.target_results_height.round()),
             zoom_percent: (self.zoom_percent != DEFAULT_ZOOM_PERCENT).then_some(self.zoom_percent),
             tabs: persisted_tabs,
@@ -1244,6 +1274,7 @@ impl Workspace {
         self.clear_scrollbar_states();
         self.clear_row_layouts();
         self.dismiss_presets(cx);
+        self.close_search_history();
         self.close_path_completions();
         self.exit_snippet_mode();
         let query = self
@@ -1327,6 +1358,7 @@ impl Workspace {
         self.clear_scrollbar_states();
         self.clear_row_layouts();
         self.dismiss_presets(cx);
+        self.close_search_history();
         self.close_path_completions();
         self.exit_snippet_mode();
         let removed = self.tabs.remove(index);
@@ -1366,6 +1398,7 @@ impl Workspace {
         self.recent.truncate(self.config.files.recent_limit);
         self.show_files = false;
         self.dismiss_presets(cx);
+        self.close_search_history();
         self.show_goto = false;
         self.close_path_completions();
 
@@ -1447,6 +1480,22 @@ impl Workspace {
     }
 
     fn start_search(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index == self.active {
+            self.close_search_history();
+            let query = self.input.read(cx).as_str().to_owned();
+            let can_record = !query.is_empty()
+                && self
+                    .tabs
+                    .get(index)
+                    .is_some_and(|tab| search::compile(&query, &tab.options).is_ok());
+            if can_record {
+                search::record_search_history(
+                    &mut self.search_history,
+                    &query,
+                    self.config.search.history_limit,
+                );
+            }
+        }
         self.start_search_preserving(index, false, cx);
     }
 
@@ -1631,6 +1680,7 @@ impl Workspace {
     }
 
     fn clear_search(&mut self, cx: &mut Context<Self>) {
+        self.close_search_history();
         self.exit_snippet_mode();
         self.set_search_input_silently("", None, cx);
         self.start_search(self.active, cx);
@@ -1787,6 +1837,7 @@ impl Workspace {
         let options = workspace_window_options(&config, Some(window), cx);
         let launch = WindowLaunch::NewWindow {
             recent: Some(self.recent.clone()),
+            search_history: Some(self.search_history.clone()),
             results_height: Some(self.target_results_height),
             zoom_percent: Some(self.zoom_percent),
         };
@@ -1862,6 +1913,13 @@ impl Workspace {
                 }
                 ConfigSection::Search => {
                     self.refresh_filtered_presets(false, cx);
+                    self.search_history
+                        .truncate(self.config.search.history_limit);
+                    if self.config.search.history_limit == 0 || self.search_history.is_empty() {
+                        self.close_search_history();
+                    } else if self.show_search_history {
+                        self.refresh_open_search_history(cx);
+                    }
                 }
                 ConfigSection::Window => {
                     if self.config.window.title != prev_title {
@@ -2633,6 +2691,7 @@ impl Workspace {
         };
         self.show_goto = false;
         self.dismiss_presets(cx);
+        self.close_search_history();
         self.exit_snippet_mode();
         self.set_search_input_silently(&text, Some(text.len()..text.len()), cx);
         self.input.read(cx).focus_handle(cx).focus(window, cx);
@@ -2667,6 +2726,7 @@ impl Workspace {
         let next = append_regex_alternative(self.input.read(cx).as_str(), &escaped);
         self.show_goto = false;
         self.dismiss_presets(cx);
+        self.close_search_history();
         self.exit_snippet_mode();
         self.set_search_input_silently(&next, Some(next.len()..next.len()), cx);
         self.input.read(cx).focus_handle(cx).focus(window, cx);
@@ -2945,6 +3005,7 @@ impl Workspace {
             }
             Command::ShowFiles => {
                 self.dismiss_presets(cx);
+                self.close_search_history();
                 self.show_files = !self.show_files;
             }
             Command::TogglePresets => {
@@ -2977,6 +3038,20 @@ impl Workspace {
             | Command::LastLine
             | Command::PageUp
             | Command::PageDown => {
+                if self.search_input_focused(window, cx)
+                    && matches!(
+                        command,
+                        Command::NextLine
+                            | Command::PreviousLine
+                            | Command::FirstLine
+                            | Command::LastLine
+                    )
+                {
+                    if self.snippet_session.is_none() {
+                        self.navigate_search_history(command, cx);
+                    }
+                    return;
+                }
                 if self.path_input_focused(window, cx)
                     && matches!(
                         command,
@@ -3256,6 +3331,9 @@ impl Workspace {
             Command::FocusLog => {
                 if self.show_presets {
                     self.close_presets(window, cx);
+                } else if self.search_input_focused(window, cx) && self.show_search_history {
+                    self.close_search_history();
+                    cx.notify();
                 } else if self.path_input_focused(window, cx) && self.show_path_completions {
                     self.close_path_completions();
                     cx.notify();
@@ -3267,7 +3345,7 @@ impl Workspace {
                 }
                 return;
             }
-            Command::Search => self.start_search(self.active, cx),
+            Command::Search => self.submit_search(window, cx),
             Command::ToggleRegex
             | Command::ToggleCaseSensitive
             | Command::ToggleWholeWord
@@ -3506,6 +3584,7 @@ impl Workspace {
             }
             Command::GoToLine => {
                 self.dismiss_presets(cx);
+                self.close_search_history();
                 if self.tabs.is_empty() {
                     self.show_goto = false;
                 } else if self.show_goto {
@@ -3745,6 +3824,7 @@ impl Workspace {
         }
         self.show_goto = false;
         self.dismiss_presets(cx);
+        self.close_search_history();
         self.sync_path_input(cx);
         self.path_input.update(cx, |input, cx| {
             input.select_document(cx);
@@ -4065,6 +4145,7 @@ impl Workspace {
             self.close_presets(window, cx);
         } else {
             self.show_goto = false;
+            self.close_search_history();
             self.dismiss_path_editing(cx);
             self.show_presets = true;
             self.set_presets_search_silently("", cx);
@@ -4151,6 +4232,180 @@ impl Workspace {
             .unwrap_or(text.len()..text.len())
     }
 
+    fn search_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.input.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    fn close_search_history(&mut self) {
+        self.show_search_history = false;
+        self.search_history_index = None;
+        self.filtered_search_history.clear();
+        self.search_history_filtering = false;
+    }
+
+    fn search_history_filter_query(&self, explicit_open: bool, cx: &App) -> String {
+        let input = self.input.read(cx).as_str().to_owned();
+        if explicit_open {
+            let matches_committed_query = self
+                .tabs
+                .get(self.active)
+                .is_some_and(|tab| !tab.query.is_empty() && tab.query == input);
+            if input.trim().is_empty() || matches_committed_query {
+                return String::new();
+            }
+        }
+        input
+    }
+
+    fn open_search_history(&mut self, explicit_open: bool, cx: &mut Context<Self>) {
+        if self.config.search.history_limit == 0
+            || self.search_history.is_empty()
+            || self.snippet_session.is_some()
+        {
+            self.close_search_history();
+            cx.notify();
+            return;
+        }
+        let filter_query = self.search_history_filter_query(explicit_open, cx);
+        let mut filtered = fuzzy::filter_history(&self.search_history, &filter_query);
+        let mut is_filtering = !filter_query.trim().is_empty();
+        if filtered.is_empty() && explicit_open {
+            filtered = fuzzy::filter_history(&self.search_history, "");
+            is_filtering = false;
+        }
+        self.filtered_search_history = filtered;
+        self.search_history_filtering = is_filtering;
+        self.search_history_index = None;
+        self.show_search_history = !self.filtered_search_history.is_empty();
+        if self.show_search_history {
+            self.search_history_scroll.scroll_to_item(0);
+        }
+        cx.notify();
+    }
+
+    fn refresh_open_search_history(&mut self, cx: &mut Context<Self>) {
+        if !self.show_search_history {
+            return;
+        }
+        let query = if self.search_history_filtering {
+            self.input.read(cx).as_str().to_owned()
+        } else {
+            String::new()
+        };
+        self.filtered_search_history = fuzzy::filter_history(&self.search_history, &query);
+        self.search_history_filtering = !query.trim().is_empty();
+        if self.filtered_search_history.is_empty() {
+            self.close_search_history();
+        } else {
+            self.search_history_index = self
+                .search_history_index
+                .map(|idx| idx.min(self.filtered_search_history.len() - 1));
+        }
+    }
+
+    fn refresh_search_history_for_typing(&mut self, cx: &mut Context<Self>) {
+        if self.config.search.history_limit == 0
+            || self.search_history.is_empty()
+            || self.snippet_session.is_some()
+        {
+            self.close_search_history();
+            return;
+        }
+        let query = self.input.read(cx).as_str().to_owned();
+        if query.is_empty() && !self.show_search_history {
+            return;
+        }
+        self.filtered_search_history = fuzzy::filter_history(&self.search_history, &query);
+        self.search_history_filtering = !query.trim().is_empty();
+        self.search_history_index = None;
+        self.show_search_history = !self.filtered_search_history.is_empty();
+        if self.show_search_history {
+            self.search_history_scroll.scroll_to_item(0);
+        }
+        cx.notify();
+    }
+
+    fn toggle_search_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.is_empty()
+            || self.config.search.history_limit == 0
+            || self.search_history.is_empty()
+        {
+            self.close_search_history();
+            cx.notify();
+            return;
+        }
+        if self.show_search_history {
+            self.close_search_history();
+            self.input.read(cx).focus_handle(cx).focus(window, cx);
+            cx.notify();
+        } else {
+            self.show_goto = false;
+            self.dismiss_presets(cx);
+            self.dismiss_path_editing(cx);
+            self.exit_snippet_mode();
+            self.input.read(cx).focus_handle(cx).focus(window, cx);
+            self.open_search_history(true, cx);
+        }
+    }
+
+    fn navigate_search_history(&mut self, command: Command, cx: &mut Context<Self>) {
+        if self.config.search.history_limit == 0 || self.search_history.is_empty() {
+            self.close_search_history();
+            return;
+        }
+        if !self.show_search_history {
+            self.open_search_history(true, cx);
+            return;
+        }
+        let len = self.filtered_search_history.len();
+        if len == 0 {
+            self.search_history_index = None;
+            return;
+        }
+        let next = match (self.search_history_index, command) {
+            (_, Command::FirstLine) => 0,
+            (_, Command::LastLine) => len - 1,
+            (None, Command::NextLine) => 0,
+            (None, Command::PreviousLine) => len - 1,
+            (Some(i), Command::NextLine) => (i + 1) % len,
+            (Some(i), Command::PreviousLine) => (i + len - 1) % len,
+            (Some(i), _) => i.min(len - 1),
+            (None, _) => return,
+        };
+        self.search_history_index = Some(next);
+        self.search_history_scroll.scroll_to_item(next);
+        cx.notify();
+    }
+
+    fn apply_search_history_item(
+        &mut self,
+        history_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(query) = self.search_history.get(history_index).cloned() else {
+            return;
+        };
+        self.close_search_history();
+        self.exit_snippet_mode();
+        self.set_search_input_silently(&query, Some(query.len()..query.len()), cx);
+        self.input.read(cx).focus_handle(cx).focus(window, cx);
+        self.start_search(self.active, cx);
+    }
+
+    fn submit_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_search_history
+            && self.search_input_focused(window, cx)
+            && let Some(row_index) = self.search_history_index
+            && let Some(matched) = self.filtered_search_history.get(row_index)
+        {
+            self.apply_search_history_item(matched.index, window, cx);
+            return;
+        }
+        self.close_search_history();
+        self.start_search(self.active, cx);
+    }
+
     fn on_search_input_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let version = self.input.read(cx).version();
         if version == self.last_handled_input_version {
@@ -4158,6 +4413,9 @@ impl Workspace {
         }
         if self.snippet_session.is_none() {
             self.last_handled_input_version = version;
+            if self.search_input_focused(window, cx) {
+                self.refresh_search_history_for_typing(cx);
+            }
             return;
         }
         let has_ime_marked = self
@@ -4221,8 +4479,16 @@ impl Workspace {
     }
 
     fn on_search_input_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if self.show_search_history {
+            self.close_search_history();
+            changed = true;
+        }
         if self.snippet_session.is_some() && window.is_window_active() {
             self.exit_snippet_mode();
+            changed = true;
+        }
+        if changed {
             cx.notify();
         }
     }
@@ -4283,6 +4549,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_search_history();
         if let Some(warning) = select_warning {
             self.status = Some(StatusMessage::warning(warning));
         }
@@ -4338,6 +4605,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_search_history();
         self.exit_snippet_mode();
         if has_select_text {
             if let Some(range) = select_range {
@@ -7324,6 +7592,183 @@ impl Workspace {
         wrapper
     }
 
+    fn render_search_history(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
+        let t = &self.theme;
+        let results_h = self.effective_results_height(window);
+        let status_h = if self.config.window.show_status_bar {
+            26.0
+        } else {
+            0.0
+        };
+        let open_upward = results_h + 30.0 + status_h < 220.0;
+        let highlighted = self.search_history_index;
+        let total_count = self.search_history.len();
+        let count_badge = if self.search_history_filtering {
+            format!(
+                "{}/{}",
+                format_count(self.filtered_search_history.len()),
+                format_count(total_count)
+            )
+        } else {
+            format_count(total_count)
+        };
+
+        let mut list = div()
+            .id("search-history-list")
+            .max_h(px(220.))
+            .overflow_y_scroll()
+            .track_scroll(&self.search_history_scroll)
+            .flex()
+            .flex_col()
+            .gap_0p5();
+
+        for (row_index, matched) in self.filtered_search_history.iter().enumerate() {
+            let history_index = matched.index;
+            let Some(entry) = self.search_history.get(history_index) else {
+                continue;
+            };
+            let item_highlighted = highlighted == Some(row_index);
+            let hover = t.hover;
+            let text_element: AnyElement = if matched.ranges.is_empty() {
+                entry.clone().into_any_element()
+            } else {
+                let highlight_style = HighlightStyle {
+                    color: Some(t.accent),
+                    font_weight: Some(FontWeight::BOLD),
+                    ..Default::default()
+                };
+                let highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = matched
+                    .ranges
+                    .iter()
+                    .cloned()
+                    .map(|range| (range, highlight_style))
+                    .collect();
+                StyledText::new(entry.clone())
+                    .with_highlights(highlights)
+                    .into_any_element()
+            };
+
+            list = list.child(
+                div()
+                    .id(("search-history-item", history_index))
+                    .debug_selector(move || format!("search-history-item-{row_index}"))
+                    .h(px(28.))
+                    .px_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if item_highlighted {
+                        t.accent_border
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .bg(if item_highlighted {
+                        t.selection
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .cursor_pointer()
+                    .hover(move |s| if item_highlighted { s } else { s.bg(hover) })
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.apply_search_history_item(history_index, window, cx);
+                    }))
+                    .child(
+                        Icon::ClockHistory
+                            .element(ICON_XS, if item_highlighted { t.accent } else { t.muted }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .font(t.mono_font_spec())
+                            .text_size(t.small_size)
+                            .text_color(t.foreground)
+                            .child(text_element),
+                    ),
+            );
+        }
+
+        let out_box_bounds = self.search_box_bounds.clone();
+        let menu = div()
+            .id("search-history-menu")
+            .debug_selector(|| "search-history-menu".into())
+            .occlude()
+            .absolute()
+            .left_0()
+            .w_full()
+            .p_1p5()
+            .rounded_lg()
+            .bg(t.elevated)
+            .border_1()
+            .border_color(t.border)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                if !out_box_bounds.get().contains(&event.position) {
+                    this.close_search_history();
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .px_2()
+                    .pt_0p5()
+                    .pb_1()
+                    .border_b_1()
+                    .border_color(t.border.opacity(0.6))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_size(t.xs_size)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.muted)
+                            .child(Icon::ClockHistory.element(px(11.), t.muted))
+                            .child("Search history")
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(t.background)
+                                    .font(t.mono_font_spec())
+                                    .text_size(px(10.))
+                                    .text_color(t.muted)
+                                    .child(count_badge),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "search-history-header-hint".into())
+                            .font(t.mono_font_spec())
+                            .text_size(px(10.))
+                            .text_color(t.muted)
+                            .child("↑↓ ↵ · Esc"),
+                    ),
+            )
+            .child(list);
+
+        if open_upward {
+            menu.bottom(px(38.))
+        } else {
+            menu.top(px(38.))
+        }
+    }
+
     fn render_search_bar(
         &self,
         options: &SearchConfig,
@@ -7335,6 +7780,10 @@ impl Workspace {
         let has_query = !current_input.is_empty();
         let regex_on = options.mode == SearchMode::Regex;
         let in_snippet = self.snippet_session.is_some();
+        let search_focused = self.search_input_focused(window, cx);
+        let has_history = self.config.search.history_limit > 0 && !self.search_history.is_empty();
+        let history_open =
+            search_focused && self.show_search_history && !self.filtered_search_history.is_empty();
         let snippet_step = self
             .snippet_session
             .as_ref()
@@ -7355,7 +7804,18 @@ impl Workspace {
             format!("{DEFAULT_INPUT_CONTEXT} Search")
         };
 
+        let box_bounds = self.search_box_bounds.clone();
+        let bounds_tracker = canvas(
+            move |bounds, _window, _cx| {
+                box_bounds.set(bounds);
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0();
+
         let search_box = div()
+            .relative()
             .flex_1()
             .min_w(px(200.))
             .h(px(34.))
@@ -7364,7 +7824,7 @@ impl Workspace {
             .rounded_md()
             .bg(t.background)
             .border_1()
-            .border_color(if in_snippet {
+            .border_color(if in_snippet || history_open {
                 t.accent_border
             } else {
                 t.border
@@ -7372,7 +7832,15 @@ impl Workspace {
             .flex()
             .items_center()
             .gap_1p5()
-            .child(Icon::Search.element(ICON_SM, if in_snippet { t.accent } else { t.muted }))
+            .child(bounds_tracker)
+            .child(Icon::Search.element(
+                ICON_SM,
+                if in_snippet || history_open {
+                    t.accent
+                } else {
+                    t.muted
+                },
+            ))
             .child(
                 div()
                     .key_context(search_wrapper_context)
@@ -7602,6 +8070,28 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, _, cx| this.clear_search(cx))),
                 )
             })
+            .when(has_history && !in_snippet, |el| {
+                el.child(
+                    icon_button(
+                        "search-history-trigger",
+                        Icon::ClockHistory,
+                        "Search history",
+                        Some("↓".into()),
+                        if history_open {
+                            ButtonTone::Active
+                        } else {
+                            ButtonTone::Ghost
+                        },
+                        t,
+                    )
+                    .debug_selector(|| "search-history-trigger".into())
+                    .size(px(24.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_search_history(window, cx);
+                    })),
+                )
+            })
             .child(toolbar_divider(t))
             .child(
                 search_toggle(
@@ -7656,7 +8146,10 @@ impl Workspace {
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.command(Command::ToggleInvert, window, cx)
                 })),
-            );
+            )
+            .when(history_open, |el| {
+                el.child(deferred(self.render_search_history(window, cx)).priority(1))
+            });
 
         let highlight_tooltip = if options.highlight_matches && options.invert {
             "Highlight matches (paused while excluding)"
@@ -8862,6 +9355,7 @@ fn register_global_actions(config: Config, config_dir: Option<PathBuf>, cx: &mut
                 current_dir,
                 WindowLaunch::NewWindow {
                     recent: None,
+                    search_history: None,
                     results_height: None,
                     zoom_percent: None,
                 },
@@ -17910,6 +18404,7 @@ mod tests {
                 follow: false,
             }],
             recent: vec![existing_path.clone()],
+            search_history: Vec::new(),
             results_height: None,
             zoom_percent: None,
         };
@@ -19868,6 +20363,7 @@ mod tests {
                 },
             ],
             recent: vec![old2_canon.clone(), old1_canon.clone()],
+            search_history: Vec::new(),
             results_height: Some(333.0),
             zoom_percent: Some(120),
         };
@@ -19963,6 +20459,7 @@ mod tests {
                 follow: false,
             }],
             recent: vec![old_canon.clone()],
+            search_history: Vec::new(),
             results_height: None,
             zoom_percent: None,
         };
@@ -20149,6 +20646,7 @@ mod tests {
                 follow: false,
             }],
             recent: vec![canonical_a.clone()],
+            search_history: Vec::new(),
             results_height: Some(310.0),
             zoom_percent: Some(120),
         };
@@ -22022,5 +22520,349 @@ mod tests {
             assert!(scx.debug_bounds("settings-hl-hex-0").is_none());
             assert_palette_space_between(&mut scx, "settings-hl-hex-1-box", "highlighting row 1");
         }
+    }
+
+    #[gpui::test]
+    fn interactive_fuzzy_search_history_triggers_on_typing_down_and_button_without_preselection(
+        cx: &mut TestAppContext,
+    ) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        assert_eq!(config.search.history_limit, 10);
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.log");
+        std::fs::write(
+            &path,
+            "INFO startup\nWARN disk_usage\nERROR server_timeout\nERROR auth_failed\nDEBUG ok\n",
+        )
+        .unwrap();
+
+        let (view, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(config, vec![path], window, cx));
+        wait_for_tab_loaded(&view, 0, cx);
+
+        let select_all = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        let first_key = if cfg!(target_os = "macos") {
+            "cmd-up"
+        } else {
+            "ctrl-up"
+        };
+        let last_key = if cfg!(target_os = "macos") {
+            "cmd-down"
+        } else {
+            "ctrl-down"
+        };
+
+        // Initially history is empty, so Down arrow does not open a menu and trigger is hidden.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("search-history-trigger").is_none());
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(!view.show_search_history);
+            assert!(view.search_history.is_empty());
+        });
+
+        // Execute 12 distinct searches (plus one invalid regex that should not be recorded).
+        for idx in 1..=12 {
+            cx.simulate_keystrokes(select_all);
+            cx.simulate_keystrokes("backspace");
+            cx.simulate_input(&format!("query_{idx:02}"));
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+        }
+        // Invalid regex does not pollute history.
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_keystrokes("backspace");
+        cx.simulate_input("[unclosed");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+
+        // Default limit of 10 keeps the 10 most recent valid queries.
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.search_history.len(), 10);
+            assert_eq!(view.search_history[0], "query_12");
+            assert_eq!(view.search_history[9], "query_03");
+            assert!(!view.show_search_history);
+        });
+
+        // Add realistic queries to test fuzzy matching & deduplication.
+        for q in ["disk_usage", "server_timeout", "auth_failed"] {
+            cx.simulate_keystrokes(select_all);
+            cx.simulate_keystrokes("backspace");
+            cx.simulate_input(q);
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+        }
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.search_history.len(), 10);
+            assert_eq!(view.search_history[0], "auth_failed");
+            assert_eq!(view.search_history[1], "server_timeout");
+            assert_eq!(view.search_history[2], "disk_usage");
+            assert!(!view.show_search_history);
+        });
+
+        // 1. Trigger via Down arrow when popup is closed (even though input holds committed query "auth_failed"):
+        //    opens full history WITHOUT selecting any result (unlike Presets/snippet search!).
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("search-history-menu").is_some());
+        view.read_with(cx, |view, _| {
+            assert!(view.show_search_history);
+            assert_eq!(view.search_history_index, None);
+            assert_eq!(view.filtered_search_history.len(), 10);
+            assert!(!view.search_history_filtering);
+        });
+
+        // Pressing Enter with no result selected runs the current input text rather than picking a history row.
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(!view.show_search_history);
+            assert_eq!(view.tabs[0].query, "auth_failed");
+        });
+
+        // 2. Trigger via typing: fuzzy-filters history live and does NOT pre-select a result.
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_keystrokes("backspace");
+        cx.simulate_input("srvto");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("search-history-menu").is_some());
+        view.read_with(cx, |view, _| {
+            assert!(view.show_search_history);
+            assert_eq!(view.search_history_index, None);
+            assert!(view.search_history_filtering);
+            let matched: Vec<&str> = view
+                .filtered_search_history
+                .iter()
+                .map(|m| view.search_history[m.index].as_str())
+                .collect();
+            assert_eq!(matched, vec!["server_timeout"]);
+        });
+
+        // Because nothing is selected, Enter searches the typed text ("srvto"), NOT "server_timeout"!
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(!view.show_search_history);
+            assert_eq!(view.tabs[0].query, "srvto");
+            assert_eq!(view.input.read(cx).as_str(), "srvto");
+            assert_eq!(view.search_history[0], "srvto");
+        });
+
+        // 3. Typing -> Down selects row 0 -> Enter applies that history item and promotes it to top.
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_keystrokes("backspace");
+        cx.simulate_input("timeout");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.show_search_history);
+            assert_eq!(view.search_history_index, None);
+        });
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.search_history_index, Some(0));
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(!view.show_search_history);
+            assert_eq!(view.tabs[0].query, "server_timeout");
+            assert_eq!(view.input.read(cx).as_str(), "server_timeout");
+            assert_eq!(view.search_history[0], "server_timeout");
+            assert_eq!(view.tabs[0].results.matches, vec![2]);
+        });
+
+        // 4. First/Last/Up/Down navigation and two-step Escape (first closes history, second focuses log).
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.show_search_history);
+            assert_eq!(view.search_history_index, None);
+        });
+        cx.simulate_keystrokes(last_key);
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.search_history_index, Some(9));
+        });
+        cx.simulate_keystrokes(first_key);
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.search_history_index, Some(0));
+        });
+        cx.simulate_keystrokes("up");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.search_history_index, Some(9));
+        });
+
+        // First Escape dismisses the history menu while keeping focus in the search input.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(!view.show_search_history);
+            assert_eq!(view.search_history_index, None);
+            assert_eq!(view.input.read(cx).as_str(), "server_timeout");
+        });
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.search_input_focused(window, cx));
+        });
+        // Second Escape moves focus back to the main log pane.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(!view.search_input_focused(window, cx));
+        });
+
+        // 5. Clicking the history trigger button opens without selection, and clicking an item applies it.
+        let trigger = cx
+            .debug_bounds("search-history-trigger")
+            .expect("search history trigger button should render")
+            .center();
+        cx.simulate_click(trigger, Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("search-history-menu").is_some());
+        view.read_with(cx, |view, _| {
+            assert!(view.show_search_history);
+            assert_eq!(view.search_history_index, None);
+        });
+
+        // Row 2 should be "auth_failed" (0 = server_timeout, 1 = srvto, 2 = auth_failed).
+        let item2 = cx
+            .debug_bounds("search-history-item-2")
+            .expect("third search history item")
+            .center();
+        cx.simulate_click(item2, Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(!view.show_search_history);
+            assert_eq!(view.tabs[0].query, "auth_failed");
+            assert_eq!(view.input.read(cx).as_str(), "auth_failed");
+            assert_eq!(view.search_history[0], "auth_failed");
+            assert_eq!(view.tabs[0].results.matches, vec![3]);
+        });
+
+        // Typing a non-matching query cleanly hides the history menu instead of showing an empty box.
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_keystrokes("backspace");
+        cx.simulate_input("no_such_history_xyz");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("search-history-menu").is_none());
+        view.read_with(cx, |view, _| {
+            assert!(!view.show_search_history);
+        });
+    }
+
+    #[gpui::test]
+    fn search_history_respects_custom_limit_persists_in_session_and_ignores_snippet_mode(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("session.json");
+        let log_path = dir.path().join("app.log");
+        std::fs::write(
+            &log_path,
+            "ERROR alpha\nWARN beta\nINFO gamma\nDEBUG delta\n",
+        )
+        .unwrap();
+
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = true;
+        config.files.restore_session = true;
+        config.files.state_file = Some(state_path.display().to_string());
+        config.search.history_limit = 3;
+        config.search.presets.push(config::Preset {
+            name: "Snippet Key".into(),
+            pattern: None,
+            snippet: Some("key=${1:alpha}".into()),
+            mode: SearchMode::Literal,
+            highlight_match: true,
+            match_case: PresetToggle::Leave,
+            whole_word: PresetToggle::Leave,
+            select_text: None,
+        });
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new(config.clone(), vec![log_path.clone()], window, cx)
+        });
+        wait_for_tab_loaded(&view, 0, cx);
+
+        let select_all = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+        });
+        cx.run_until_parked();
+
+        for q in ["alpha", "beta", "gamma", "delta"] {
+            cx.simulate_keystrokes(select_all);
+            cx.simulate_keystrokes("backspace");
+            cx.simulate_input(q);
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+        }
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.search_history, vec!["delta", "gamma", "beta"]);
+        });
+
+        // Entering snippet mode must NOT open search history while typing into placeholders.
+        let snippet_idx = config.search.presets.len() - 1;
+        view.update_in(cx, |view, window, cx| {
+            view.apply_preset(snippet_idx, window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("beta");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.snippet_session.is_some());
+            assert!(!view.show_search_history);
+        });
+
+        // Save session and restore in a fresh Workspace with a smaller limit (2).
+        view.read_with(cx, |view, cx| view.save_session(cx));
+        let mut restored_cfg = config.clone();
+        restored_cfg.search.history_limit = 2;
+        let (restored_view, rcx) = cx.add_window_view(|window, cx| {
+            Workspace::new(restored_cfg.clone(), Vec::new(), window, cx)
+        });
+        rcx.run_until_parked();
+        restored_view.read_with(rcx, |view, _| {
+            assert_eq!(view.search_history, vec!["delta", "gamma"]);
+        });
+
+        // Live config update setting history_limit = 0 clears and disables history immediately.
+        let mut zero_cfg = restored_cfg;
+        zero_cfg.search.history_limit = 0;
+        restored_view.update_in(rcx, |view, window, cx| {
+            view.apply_config_update(zero_cfg, &[ConfigSection::Search], window, cx);
+        });
+        rcx.run_until_parked();
+        restored_view.read_with(rcx, |view, _| {
+            assert!(view.search_history.is_empty());
+            assert!(!view.show_search_history);
+        });
+        assert!(rcx.debug_bounds("search-history-trigger").is_none());
     }
 }

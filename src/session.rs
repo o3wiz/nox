@@ -29,6 +29,8 @@ pub struct Session {
     pub active: usize,
     pub tabs: Vec<SavedTab>,
     pub recent: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub search_history: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub results_height: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -41,6 +43,7 @@ impl Default for Session {
             active: 0,
             tabs: Vec::new(),
             recent: Vec::new(),
+            search_history: Vec::new(),
             results_height: None,
             zoom_percent: None,
         }

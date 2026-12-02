@@ -609,6 +609,7 @@ fn session_saves_atomically_restores_and_rejects_unknown_versions() {
         version: 1,
         active: 0,
         recent: vec!["app.log".into()],
+        search_history: vec!["ERROR".into(), "WARN".into()],
         results_height: Some(340.0),
         zoom_percent: Some(130),
         tabs: vec![SavedTab {
@@ -625,6 +626,7 @@ fn session_saves_atomically_restores_and_rejects_unknown_versions() {
     let restored = Session::load(&path, &config).unwrap();
     assert_eq!(restored.tabs[0].query, "ERROR");
     assert_eq!(restored.tabs[0].bookmarks, BTreeSet::from([1, 3]));
+    assert_eq!(restored.search_history, vec!["ERROR", "WARN"]);
     assert_eq!(restored.results_height, Some(340.0));
     assert_eq!(restored.zoom_percent, Some(130));
     let mut invalid = serde_json::to_value(session).unwrap();
@@ -643,6 +645,7 @@ fn legacy_session_without_highlight_matches_or_results_height_loads_and_rejects_
         version: 1,
         active: 0,
         recent: Vec::new(),
+        search_history: Vec::new(),
         results_height: None,
         zoom_percent: None,
         tabs: vec![SavedTab {
@@ -659,6 +662,10 @@ fn legacy_session_without_highlight_matches_or_results_height_loads_and_rejects_
         .as_object_mut()
         .unwrap()
         .remove("highlight_matches");
+    legacy["tabs"][0]["options"]
+        .as_object_mut()
+        .unwrap()
+        .remove("history_limit");
     for preset in legacy["tabs"][0]["options"]["presets"]
         .as_array_mut()
         .unwrap()
@@ -673,6 +680,11 @@ fn legacy_session_without_highlight_matches_or_results_height_loads_and_rejects_
 
     let restored = Session::load(&path, &config).unwrap();
     assert!(restored.tabs[0].options.highlight_matches);
+    assert_eq!(
+        restored.tabs[0].options.history_limit,
+        nox::config::DEFAULT_SEARCH_HISTORY_LIMIT
+    );
+    assert!(restored.search_history.is_empty());
     assert!(
         restored.tabs[0]
             .options
@@ -2538,4 +2550,75 @@ fn resolve_run_config_dirs_uses_existing_default_and_explicit_precedence() {
         config::resolve_run_config_dirs_with_default(None, None),
         (None, None)
     );
+}
+
+#[test]
+fn search_history_limit_defaults_validates_and_migrates_with_search_navigation_bindings() {
+    let defaults = Config::defaults();
+    assert_eq!(
+        defaults.search.history_limit,
+        config::DEFAULT_SEARCH_HISTORY_LIMIT
+    );
+    assert_eq!(defaults.search.history_limit, 10);
+
+    // Valid edge bounds: 0 (disabled) and 1000 (max).
+    let mut cfg = defaults.clone();
+    cfg.search.history_limit = 0;
+    cfg.validate().unwrap();
+    cfg.search.history_limit = config::MAX_SEARCH_HISTORY_LIMIT;
+    cfg.validate().unwrap();
+
+    // Above max is rejected.
+    cfg.search.history_limit = config::MAX_SEARCH_HISTORY_LIMIT + 1;
+    assert!(cfg.validate().is_err());
+
+    // Migration adds `history_limit` and `Search` arrow navigation bindings without clobbering user settings.
+    let dir = tempdir().unwrap();
+    config::write_defaults(dir.path()).unwrap();
+
+    let search_path = dir.path().join("search.json");
+    let mut search_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&search_path).unwrap()).unwrap();
+    search_json.as_object_mut().unwrap().remove("history_limit");
+    fs::write(
+        &search_path,
+        serde_json::to_string_pretty(&search_json).unwrap(),
+    )
+    .unwrap();
+
+    let keyboard_path = dir.path().join("keyboard.json");
+    let mut kb_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&keyboard_path).unwrap()).unwrap();
+    kb_json["bindings"].as_array_mut().unwrap().retain(|b| {
+        !(b["context"] == "Search"
+            && matches!(
+                b["action"].as_str(),
+                Some("next_line" | "previous_line" | "first_line" | "last_line")
+            ))
+    });
+    fs::write(
+        &keyboard_path,
+        serde_json::to_string_pretty(&kb_json).unwrap(),
+    )
+    .unwrap();
+
+    let report = config::migrate_config(dir.path()).unwrap();
+    assert!(report.added_fields >= 1);
+    assert_eq!(report.added_bindings, 4);
+
+    let reloaded = Config::load(Some(dir.path())).unwrap();
+    assert_eq!(reloaded.search.history_limit, 10);
+    for (keys, action) in [
+        ("down", config::Command::NextLine),
+        ("up", config::Command::PreviousLine),
+        ("secondary-up", config::Command::FirstLine),
+        ("secondary-down", config::Command::LastLine),
+    ] {
+        assert!(
+            reloaded.keyboard.bindings.iter().any(|b| {
+                b.context == config::KeyContext::Search && b.keys == keys && b.action == action
+            }),
+            "expected Search binding {keys} -> {action:?}"
+        );
+    }
 }

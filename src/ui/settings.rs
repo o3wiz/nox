@@ -163,6 +163,7 @@ enum FieldKey {
     CursorSurroundingLines,
     ContextLines,
     MaxResults,
+    SearchHistoryLimit,
     PresetName(usize),
     PresetExpr(usize),
     PresetSelectText(usize),
@@ -735,6 +736,7 @@ impl SettingsModal {
                 self.config.search.highlight_matches = defaults.highlight_matches;
                 self.config.search.context_lines = defaults.context_lines;
                 self.config.search.max_results = defaults.max_results;
+                self.config.search.history_limit = defaults.history_limit;
             }
             SettingsSection::Patterns => {
                 self.config.search.presets = Config::defaults().search.presets;
@@ -908,6 +910,12 @@ impl SettingsModal {
                     cx,
                 );
                 self.insert_field(FieldKey::MaxResults, s.max_results.to_string(), window, cx);
+                self.insert_field(
+                    FieldKey::SearchHistoryLimit,
+                    s.history_limit.to_string(),
+                    window,
+                    cx,
+                );
             }
             SettingsSection::Patterns => {
                 let presets = self.config.search.presets.clone();
@@ -1112,6 +1120,16 @@ impl SettingsModal {
             FieldKey::MaxResults => {
                 let val = parse_usize_range(trimmed, 1, 10_000_000, "Max results")?;
                 self.config.search.max_results = val;
+                Ok(Some(ConfigSection::Search))
+            }
+            FieldKey::SearchHistoryLimit => {
+                let val = parse_usize_range(
+                    trimmed,
+                    0,
+                    nox::config::MAX_SEARCH_HISTORY_LIMIT,
+                    "Search history limit",
+                )?;
+                self.config.search.history_limit = val;
                 Ok(Some(ConfigSection::Search))
             }
             FieldKey::PresetName(index) => {
@@ -3639,6 +3657,27 @@ impl SettingsModal {
                                 isize::from(dir) * 10_000,
                                 1..=10_000_000,
                                 |c| &mut c.search.max_results,
+                                cx,
+                            );
+                        },
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Search history limit",
+                    "Maximum past search queries kept in interactive fuzzy history (0–1,000; 0 disables)",
+                    self.render_stepper(
+                        "search-history-limit",
+                        FieldKey::SearchHistoryLimit,
+                        px(64.0),
+                        |this, dir, cx| {
+                            this.step_usize(
+                                FieldKey::SearchHistoryLimit,
+                                isize::from(dir),
+                                0..=nox::config::MAX_SEARCH_HISTORY_LIMIT,
+                                |c| &mut c.search.history_limit,
                                 cx,
                             );
                         },

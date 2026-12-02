@@ -108,6 +108,13 @@
           "minimum": 1,
           "maximum": 10000000
         },
+        "history_limit": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "maximum": 1000,
+          "default": 10
+        },
         "presets": {
           "type": "array",
           "items": {
