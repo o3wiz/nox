@@ -1,3 +1,4 @@
+mod about;
 mod components;
 mod icons;
 mod resize;
@@ -7,6 +8,7 @@ mod settings;
 mod sticky_row;
 mod theme;
 
+use about::{ABOUT_WINDOW_HEIGHT, ABOUT_WINDOW_WIDTH, AboutWindow};
 use components::{
     ButtonTone, TOOLTIP_DELAY, Tooltip, format_bytes, format_count, icon_button, search_toggle,
     toolbar_divider,
@@ -479,8 +481,21 @@ struct SettingsWindowState {
 
 impl Global for SettingsWindowState {}
 
+#[derive(Default)]
+struct AboutWindowState {
+    handle: Option<WindowHandle<AboutWindow>>,
+}
+
+impl Global for AboutWindowState {}
+
 fn is_settings_window_open(cx: &App) -> bool {
     cx.try_global::<SettingsWindowState>()
+        .and_then(|state| state.handle)
+        .is_some_and(|handle| cx.windows().contains(&handle.into()))
+}
+
+fn is_about_window_open(cx: &App) -> bool {
+    cx.try_global::<AboutWindowState>()
         .and_then(|state| state.handle)
         .is_some_and(|handle| cx.windows().contains(&handle.into()))
 }
@@ -503,6 +518,11 @@ pub(super) fn on_settings_window_closed(
         last_section,
         sidebar_collapsed,
     });
+    notify_workspace_windows(cx);
+}
+
+pub(super) fn on_about_window_closed(cx: &mut App) {
+    cx.set_global(AboutWindowState { handle: None });
     notify_workspace_windows(cx);
 }
 
@@ -562,6 +582,11 @@ pub(super) fn apply_settings_update(
         if let Some(ws) = win.downcast::<Workspace>() {
             let _ = ws.update(cx, |workspace, window, cx| {
                 workspace.apply_config_update(config.clone(), &dirty_sections, window, cx);
+            });
+        }
+        if let Some(about) = win.downcast::<AboutWindow>() {
+            let _ = about.update(cx, |about, _, cx| {
+                about.apply_config_update(&config, cx);
             });
         }
     }
@@ -1853,6 +1878,10 @@ impl Workspace {
         );
     }
 
+    fn open_about(&self, window: &Window, cx: &mut Context<Self>) {
+        open_or_focus_about_window(self.config.clone(), Some(window), cx);
+    }
+
     fn refresh_visible_rows_for_all_tabs(&mut self) {
         let include_bookmarks = self.config.viewer.include_bookmarks;
         for tab in &mut self.tabs {
@@ -2996,6 +3025,10 @@ impl Workspace {
     fn command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         self.launched_without_explicit_inputs = None;
         match command {
+            Command::OpenAbout => {
+                self.open_about(window, cx);
+                return;
+            }
             Command::OpenSettings => {
                 self.open_settings(window, cx);
                 return;
@@ -6147,6 +6180,21 @@ impl Workspace {
                             cx,
                         )
                         .debug_selector(|| "header-settings".into()),
+                    )
+                    .child(
+                        self.cmd_icon(
+                            "about",
+                            Icon::Info,
+                            "About Nox",
+                            Command::OpenAbout,
+                            if is_about_window_open(cx) {
+                                ButtonTone::Active
+                            } else {
+                                ButtonTone::Ghost
+                            },
+                            cx,
+                        )
+                        .debug_selector(|| "header-about".into()),
                     ),
             )
     }
@@ -9211,9 +9259,12 @@ fn spawn_new_workspace_window(
     .detach();
 }
 
-fn settings_window_options(parent: Option<&Window>, cx: &App) -> WindowOptions {
-    let default_size = size(px(900.0), px(640.0));
-    let (display_id, bounds) = if let Some(parent) = parent {
+fn centered_window_bounds(
+    default_size: Size<Pixels>,
+    parent: Option<&Window>,
+    cx: &App,
+) -> (Option<DisplayId>, WindowBounds) {
+    if let Some(parent) = parent {
         let display = parent.display(cx);
         let display_id = display.as_ref().map(|d| d.id());
         let visible = display.as_ref().map(|d| d.visible_bounds());
@@ -9249,7 +9300,11 @@ fn settings_window_options(parent: Option<&Window>, cx: &App) -> WindowOptions {
             None,
             WindowBounds::Windowed(Bounds::centered(None, default_size, cx)),
         )
-    };
+    }
+}
+
+fn settings_window_options(parent: Option<&Window>, cx: &App) -> WindowOptions {
+    let (display_id, bounds) = centered_window_bounds(size(px(900.0), px(640.0)), parent, cx);
 
     WindowOptions {
         window_bounds: Some(bounds),
@@ -9262,6 +9317,106 @@ fn settings_window_options(parent: Option<&Window>, cx: &App) -> WindowOptions {
         }),
         ..Default::default()
     }
+}
+
+fn about_window_options(parent: Option<&Window>, cx: &App) -> WindowOptions {
+    let default_size = size(px(ABOUT_WINDOW_WIDTH), px(ABOUT_WINDOW_HEIGHT));
+    let (display_id, bounds) = centered_window_bounds(default_size, parent, cx);
+
+    WindowOptions {
+        window_bounds: Some(bounds),
+        display_id,
+        is_resizable: false,
+        is_minimizable: false,
+        window_min_size: Some(default_size),
+        titlebar: Some(TitlebarOptions {
+            title: Some(format!("About {}", nox::APP_NAME).into()),
+            appears_transparent: cfg!(target_os = "macos"),
+            traffic_light_position: cfg!(target_os = "macos").then_some(point(px(12.0), px(12.0))),
+        }),
+        ..Default::default()
+    }
+}
+
+pub(super) fn open_or_focus_about_window(config: Config, parent: Option<&Window>, cx: &mut App) {
+    if let Some(existing) = cx
+        .try_global::<AboutWindowState>()
+        .and_then(|state| state.handle)
+        && cx.windows().contains(&existing.into())
+    {
+        let _ = existing.update(cx, |_, window, cx| {
+            window.activate();
+            cx.activate(true);
+        });
+        return;
+    }
+
+    let options = about_window_options(parent, cx);
+    cx.spawn(async move |cx| {
+        cx.update(move |cx| {
+            if let Some(existing) = cx
+                .try_global::<AboutWindowState>()
+                .and_then(|state| state.handle)
+                && cx.windows().contains(&existing.into())
+            {
+                let _ = existing.update(cx, |_, window, cx| {
+                    window.activate();
+                    cx.activate(true);
+                });
+                return;
+            }
+            match cx.open_window(options, |window, cx| {
+                cx.new(|cx| AboutWindow::new(&config, window, cx))
+            }) {
+                Ok(handle) => {
+                    cx.set_global(AboutWindowState {
+                        handle: Some(handle),
+                    });
+                    notify_workspace_windows(cx);
+                    cx.activate(true);
+                }
+                Err(error) => {
+                    eprintln!("Cannot open about window: {error}");
+                }
+            }
+        });
+    })
+    .detach();
+}
+
+fn app_menus() -> Vec<Menu> {
+    vec![
+        Menu::new("Nox").items([
+            MenuItem::action(
+                "About Nox",
+                Execute {
+                    command: Command::OpenAbout,
+                },
+            ),
+            MenuItem::separator(),
+            MenuItem::action(
+                "Settings…",
+                Execute {
+                    command: Command::OpenSettings,
+                },
+            ),
+            MenuItem::separator(),
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action(
+                "Quit Nox",
+                Execute {
+                    command: Command::Quit,
+                },
+            ),
+        ]),
+        Menu::new("File").items([MenuItem::action(
+            "New Window",
+            Execute {
+                command: Command::NewWindow,
+            },
+        )]),
+    ]
 }
 
 fn open_or_focus_settings_window(
@@ -9337,6 +9492,13 @@ fn register_global_actions(config: Config, config_dir: Option<PathBuf>, cx: &mut
     });
     cx.on_action(move |action: &Execute, cx| match action.command {
         Command::Quit => cx.quit(),
+        Command::OpenAbout => {
+            let current_config = cx
+                .try_global::<SharedAppConfig>()
+                .map(|shared| shared.config.clone())
+                .unwrap_or_else(|| config.clone());
+            open_or_focus_about_window(current_config, None, cx);
+        }
         Command::OpenSettings => {
             let (current_config, current_dir) = cx
                 .try_global::<SharedAppConfig>()
@@ -9400,31 +9562,7 @@ pub fn run(
                 cx.bind_keys(text_input_default_bindings());
                 cx.bind_keys(bindings);
                 register_global_actions(config.clone(), config_dir.clone(), cx);
-                cx.set_menus([
-                    Menu::new("Nox").items([
-                        MenuItem::action(
-                            "Settings…",
-                            Execute {
-                                command: Command::OpenSettings,
-                            },
-                        ),
-                        MenuItem::separator(),
-                        MenuItem::os_submenu("Services", SystemMenuType::Services),
-                        MenuItem::separator(),
-                        MenuItem::action(
-                            "Quit Nox",
-                            Execute {
-                                command: Command::Quit,
-                            },
-                        ),
-                    ]),
-                    Menu::new("File").items([MenuItem::action(
-                        "New Window",
-                        Execute {
-                            command: Command::NewWindow,
-                        },
-                    )]),
-                ]);
+                cx.set_menus(app_menus());
                 let options = workspace_window_options(&config, None, cx);
                 let (sender, receiver) = mpsc::channel();
                 let launch_url_paths = {
@@ -22864,5 +23002,182 @@ mod tests {
             assert!(!view.show_search_history);
         });
         assert!(rcx.debug_bounds("search-history-trigger").is_none());
+    }
+
+    #[gpui::test]
+    fn about_window_opens_as_singleton_shows_version_and_closes_cleanly(cx: &mut TestAppContext) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+            register_global_actions(config.clone(), None, cx);
+        });
+
+        let ws_handle =
+            cx.add_window(|window, cx| Workspace::new(config.clone(), Vec::new(), window, cx));
+        let close_key = if cfg!(target_os = "macos") {
+            "cmd-w"
+        } else {
+            "ctrl-w"
+        };
+
+        assert_eq!(
+            AboutWindow::version_label(),
+            format!("Version {}", nox::APP_VERSION)
+        );
+        assert_eq!(nox::APP_VERSION, env!("CARGO_PKG_VERSION"));
+
+        // Click the header About button to open the singleton About window.
+        let about_handle = {
+            let mut ws_cx = VisualTestContext::from_window(ws_handle.into(), cx);
+            ws_cx.run_until_parked();
+            assert!(!ws_cx.read(is_about_window_open));
+
+            let btn = ws_cx
+                .debug_bounds("header-about")
+                .expect("header about button")
+                .center();
+            ws_cx.simulate_click(btn, Modifiers::none());
+            ws_cx.run_until_parked();
+
+            assert_eq!(ws_cx.windows().len(), 2);
+            assert!(ws_cx.read(is_about_window_open));
+
+            // Triggering OpenAbout again from Workspace reuses the existing singleton window.
+            ws_handle
+                .update(&mut ws_cx, |view, window, cx| {
+                    view.command(Command::OpenAbout, window, cx);
+                })
+                .unwrap();
+            ws_cx.run_until_parked();
+            assert_eq!(ws_cx.windows().len(), 2);
+
+            ws_cx
+                .windows()
+                .into_iter()
+                .find_map(|w| w.downcast::<AboutWindow>())
+                .expect("standalone AboutWindow")
+        };
+
+        // Verify About window content elements render and Escape closes it cleanly.
+        {
+            let mut about_cx = VisualTestContext::from_window(about_handle.into(), cx);
+            about_cx.run_until_parked();
+            assert!(about_cx.debug_bounds("about-window").is_some());
+            assert!(about_cx.debug_bounds("about-name").is_some());
+            assert!(about_cx.debug_bounds("about-version").is_some());
+            assert!(about_cx.debug_bounds("about-description").is_some());
+
+            about_cx.simulate_keystrokes("escape");
+            about_cx.run_until_parked();
+        }
+        assert_eq!(cx.windows().len(), 1);
+        assert!(!cx.read(is_about_window_open));
+
+        // Open via App::dispatch_action with the Workspace window active (same path as clicking
+        // "Nox -> About Nox" in the macOS menu bar), then verify Cmd/Ctrl+W closes it cleanly.
+        ws_handle
+            .update(cx, |_, window, _| {
+                window.activate();
+            })
+            .unwrap();
+        cx.update(|cx| {
+            cx.dispatch_action(&Execute {
+                command: Command::OpenAbout,
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 2);
+        let reopened_handle = cx
+            .windows()
+            .into_iter()
+            .find_map(|w| w.downcast::<AboutWindow>())
+            .expect("reopened AboutWindow");
+
+        // Verify live config/theme updates reach an open About window without error.
+        let mut updated = config.clone();
+        updated.appearance.panel = "#10141C".to_owned();
+        cx.update(|cx| {
+            apply_settings_update(updated, vec![ConfigSection::Appearance], false, cx).unwrap();
+        });
+        cx.run_until_parked();
+
+        {
+            let mut about_cx = VisualTestContext::from_window(reopened_handle.into(), cx);
+            about_cx.run_until_parked();
+            about_cx.simulate_keystrokes(close_key);
+            about_cx.run_until_parked();
+        }
+        assert_eq!(cx.windows().len(), 1);
+        assert!(!cx.read(is_about_window_open));
+
+        // OpenAbout also works when the Settings window has focus.
+        ws_handle
+            .update(cx, |view, window, cx| {
+                view.command(Command::OpenSettings, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let settings_handle = cx
+            .windows()
+            .into_iter()
+            .find_map(|w| w.downcast::<SettingsModal>())
+            .expect("SettingsModal window");
+        {
+            let mut scx = VisualTestContext::from_window(settings_handle.into(), cx);
+            scx.run_until_parked();
+            scx.dispatch_action(Execute {
+                command: Command::OpenAbout,
+            });
+            scx.run_until_parked();
+        }
+        assert!(cx.read(is_about_window_open));
+        assert_eq!(cx.windows().len(), 3);
+    }
+
+    #[gpui::test]
+    fn app_menus_include_about_nox_and_window_options_are_cross_platform(cx: &mut TestAppContext) {
+        let menus = app_menus();
+        let nox_menu = menus
+            .iter()
+            .find(|menu| menu.name == "Nox")
+            .expect("Nox app menu");
+        let first_item = nox_menu.items.first().expect("first Nox menu item");
+        match first_item {
+            MenuItem::Action { name, action, .. } => {
+                assert_eq!(name, "About Nox");
+                let execute = action
+                    .as_any()
+                    .downcast_ref::<Execute>()
+                    .expect("Execute action");
+                assert_eq!(execute.command, Command::OpenAbout);
+            }
+            _ => panic!("expected About Nox action as first item"),
+        }
+
+        let options = cx.read(|cx| about_window_options(None, cx));
+        assert!(!options.is_resizable);
+        assert!(!options.is_minimizable);
+        let titlebar = options.titlebar.expect("about titlebar options");
+        assert_eq!(titlebar.title.as_deref(), Some("About Nox"));
+        assert_eq!(titlebar.appears_transparent, cfg!(target_os = "macos"));
+        assert_eq!(
+            titlebar.traffic_light_position.is_some(),
+            cfg!(target_os = "macos")
+        );
+
+        // Global OpenAbout action works even with no active workspace window.
+        let config = Config::load(None).unwrap();
+        cx.update(|cx| {
+            register_global_actions(config, None, cx);
+            cx.dispatch_action(&Execute {
+                command: Command::OpenAbout,
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.read(is_about_window_open));
+        assert_eq!(cx.windows().len(), 1);
     }
 }

@@ -5,7 +5,7 @@ use super::{
         segmented_button, toggle_switch,
     },
     icons::Icon,
-    keybindings, on_settings_window_closed,
+    keybindings, on_settings_window_closed, open_or_focus_about_window,
     theme::{ICON_SM, ICON_XS, Theme, format_shortcut},
 };
 use gpui::{prelude::*, *};
@@ -624,6 +624,9 @@ impl SettingsModal {
     fn handle_action(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         match command {
             Command::CloseSettings => self.handle_escape(window, cx),
+            Command::OpenAbout => {
+                open_or_focus_about_window(self.config.clone(), Some(window), cx);
+            }
             Command::OpenSettings | Command::CloseTab => self.close_window(window, cx),
             Command::Quit => {
                 self.flush_pending_persist(cx);

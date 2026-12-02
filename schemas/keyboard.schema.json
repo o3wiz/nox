@@ -132,7 +132,8 @@
         "select_to_line_start",
         "select_to_line_end",
         "delete_to_line_start",
-        "delete_to_line_end"
+        "delete_to_line_end",
+        "open_about"
       ]
     }
   }

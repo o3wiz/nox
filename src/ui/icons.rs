@@ -48,6 +48,7 @@ pub enum Icon {
     Trash,
     RotateCcw,
     Minus,
+    Info,
 }
 
 impl Icon {
@@ -96,6 +97,7 @@ impl Icon {
         Icon::Trash,
         Icon::RotateCcw,
         Icon::Minus,
+        Icon::Info,
     ];
 
     pub fn svg_bytes(self) -> &'static [u8] {
@@ -185,6 +187,8 @@ impl Icon {
             Icon::RotateCcw => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>"##,
 
             Icon::Minus => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="5.5" y1="12" x2="18.5" y2="12"/></svg>"##,
+
+            Icon::Info => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><line x1="12" y1="11.2" x2="12" y2="16"/><circle cx="12" cy="8.2" r="1" fill="#ffffff" stroke="none"/></svg>"##,
         }
     }
 

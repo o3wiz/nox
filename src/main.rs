@@ -162,7 +162,7 @@ fn start() -> Result<()> {
             Ok(())
         }
         CliAction::Version => {
-            println!("nox {}", env!("CARGO_PKG_VERSION"));
+            println!("nox {}", nox::APP_VERSION);
             Ok(())
         }
         CliAction::InitConfig(path) => {
