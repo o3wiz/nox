@@ -4358,29 +4358,6 @@ impl Workspace {
         cx.notify();
     }
 
-    fn toggle_search_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tabs.is_empty()
-            || self.config.search.history_limit == 0
-            || self.search_history.is_empty()
-        {
-            self.close_search_history();
-            cx.notify();
-            return;
-        }
-        if self.show_search_history {
-            self.close_search_history();
-            self.input.read(cx).focus_handle(cx).focus(window, cx);
-            cx.notify();
-        } else {
-            self.show_goto = false;
-            self.dismiss_presets(cx);
-            self.dismiss_path_editing(cx);
-            self.exit_snippet_mode();
-            self.input.read(cx).focus_handle(cx).focus(window, cx);
-            self.open_search_history(true, cx);
-        }
-    }
-
     fn navigate_search_history(&mut self, command: Command, cx: &mut Context<Self>) {
         if self.config.search.history_limit == 0 || self.search_history.is_empty() {
             self.close_search_history();
@@ -7718,15 +7695,10 @@ impl Workspace {
                     .hover(move |s| if item_highlighted { s } else { s.bg(hover) })
                     .flex()
                     .items_center()
-                    .gap_2()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.apply_search_history_item(history_index, window, cx);
                     }))
-                    .child(
-                        Icon::ClockHistory
-                            .element(ICON_XS, if item_highlighted { t.accent } else { t.muted }),
-                    )
                     .child(
                         div()
                             .flex_1()
@@ -7829,7 +7801,6 @@ impl Workspace {
         let regex_on = options.mode == SearchMode::Regex;
         let in_snippet = self.snippet_session.is_some();
         let search_focused = self.search_input_focused(window, cx);
-        let has_history = self.config.search.history_limit > 0 && !self.search_history.is_empty();
         let history_open =
             search_focused && self.show_search_history && !self.filtered_search_history.is_empty();
         let snippet_step = self
@@ -8116,28 +8087,6 @@ impl Workspace {
                     )
                     .size(px(24.))
                     .on_click(cx.listener(|this, _, _, cx| this.clear_search(cx))),
-                )
-            })
-            .when(has_history && !in_snippet, |el| {
-                el.child(
-                    icon_button(
-                        "search-history-trigger",
-                        Icon::ClockHistory,
-                        "Search history",
-                        Some("↓".into()),
-                        if history_open {
-                            ButtonTone::Active
-                        } else {
-                            ButtonTone::Ghost
-                        },
-                        t,
-                    )
-                    .debug_selector(|| "search-history-trigger".into())
-                    .size(px(24.))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_search_history(window, cx);
-                    })),
                 )
             })
             .child(toolbar_divider(t))
@@ -22661,7 +22610,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn interactive_fuzzy_search_history_triggers_on_typing_down_and_button_without_preselection(
+    fn interactive_fuzzy_search_history_triggers_on_typing_and_down_without_preselection(
         cx: &mut TestAppContext,
     ) {
         let mut config = Config::load(None).unwrap();
@@ -22701,7 +22650,7 @@ mod tests {
             "ctrl-down"
         };
 
-        // Initially history is empty, so Down arrow does not open a menu and trigger is hidden.
+        // Initially history is empty, so Down arrow does not open a menu.
         view.update_in(cx, |view, window, cx| {
             view.command(Command::FocusSearch, window, cx);
         });
@@ -22866,12 +22815,14 @@ mod tests {
             assert!(!view.search_input_focused(window, cx));
         });
 
-        // 5. Clicking the history trigger button opens without selection, and clicking an item applies it.
-        let trigger = cx
-            .debug_bounds("search-history-trigger")
-            .expect("search history trigger button should render")
-            .center();
-        cx.simulate_click(trigger, Modifiers::none());
+        // 5. Re-focusing search and pressing Down opens without selection (no toggle button in search box),
+        //    and clicking an item applies it.
+        assert!(cx.debug_bounds("search-history-trigger").is_none());
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down");
         cx.run_until_parked();
         assert!(cx.debug_bounds("search-history-menu").is_some());
         view.read_with(cx, |view, _| {
@@ -23001,7 +22952,7 @@ mod tests {
             assert!(view.search_history.is_empty());
             assert!(!view.show_search_history);
         });
-        assert!(rcx.debug_bounds("search-history-trigger").is_none());
+        assert!(rcx.debug_bounds("search-history-menu").is_none());
     }
 
     #[gpui::test]

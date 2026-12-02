@@ -61,7 +61,7 @@ Hover any toolbar icon to see its label and shortcut.
 ### Searching & saved patterns
 - **Search**: Type a query and press `Enter`. Toggle **Regex**, **Match case**, **Whole words**, **Exclude matches**, and **Match highlighting** from the icons inside the search bar.
   - In regex mode, match highlighting emphasizes capturing groups when present (or the whole match otherwise).
-  - **Search history**: Past queries are remembered (up to 10 by default, configurable via `search.history_limit` or **Settings → Search**). Start typing, press `↓`, or click the clock icon in the search bar to open interactive fuzzy search history without pre-selecting a result—press `Enter` to search what you typed, or use `↑`/`↓` (or click) to pick a past query.
+  - **Search history**: Past queries are remembered (up to 10 by default, configurable via `search.history_limit` or **Settings → Search**). Start typing or press `↓` in the search bar to open interactive fuzzy search history without pre-selecting a result—press `Enter` to search what you typed, or use `↑`/`↓` (or click) to pick a past query.
 - **Saved patterns**: Press `Cmd/Ctrl+P` (or open **Patterns**) and type to fuzzy-filter your presets.
   - Presets can apply ready-to-run queries, pre-select a placeholder for quick editing, or enter interactive VS Code–style **snippet mode** (`Tab` / `Shift+Tab` to step through `$1`, `$2`, `$0` placeholders).
   - In regex mode, press `Cmd/Ctrl+Enter` (or click `+`) to append a pattern as an `|` alternative to your current search.
