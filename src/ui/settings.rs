@@ -10,7 +10,7 @@ use super::{
 };
 use gpui::{prelude::*, *};
 use gpui_ce_elements::editable_text::{
-    EditableTextState, StringStorage, TextChanged,
+    EditableTextElement, EditableTextState, StringStorage, TextChanged,
     actions::{self as input_actions, DEFAULT_INPUT_CONTEXT},
     text_input,
 };
@@ -1841,7 +1841,7 @@ impl SettingsModal {
         placeholder: &'static str,
         placeholder_color: Hsla,
         mono: bool,
-    ) -> AnyElement {
+    ) -> EditableTextElement {
         let t = &self.theme;
         text_input(id)
             .debug_selector(move || selector.clone())
@@ -1861,7 +1861,7 @@ impl SettingsModal {
             .w_full()
             .whitespace_nowrap()
             .overflow_x_scroll()
-            .into_any_element()
+            .restrict_scroll_to_axis()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2678,6 +2678,7 @@ impl SettingsModal {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .track_scroll(&self.table_scroll)
             .flex()
             .flex_col();
@@ -4578,20 +4579,15 @@ impl SettingsModal {
                 )
                 .child(
                     div().flex_1().min_w_0().overflow_hidden().child(
-                        text_input("new-kb-dropdown-filter")
-                            .debug_selector(|| "settings-new-kb-dropdown-filter".into())
-                            .key_context(format!("{DEFAULT_INPUT_CONTEXT} Settings").as_str())
-                            .state(draft.dropdown_filter.downgrade())
-                            .placeholder(kind.filter_placeholder())
-                            .caret_color(t.accent)
-                            .placeholder_color(t.muted)
-                            .font(t.ui_font_spec())
-                            .text_size(t.xs_size)
-                            .line_height(relative(1.35))
-                            .min_w_0()
-                            .w_full()
-                            .whitespace_nowrap()
-                            .overflow_x_scroll(),
+                        self.build_field_text_input(
+                            "new-kb-dropdown-filter",
+                            "settings-new-kb-dropdown-filter".into(),
+                            &draft.dropdown_filter,
+                            kind.filter_placeholder(),
+                            t.muted,
+                            false,
+                        )
+                        .text_size(t.xs_size),
                     ),
                 )
                 .child(
@@ -4641,6 +4637,7 @@ impl SettingsModal {
                 .debug_selector(move || kind.list_selector().into())
                 .max_h(px(list_max_h))
                 .overflow_y_scroll()
+                .restrict_scroll_to_axis()
                 .track_scroll(&draft.dropdown_scroll)
                 .flex()
                 .flex_col()
@@ -4826,62 +4823,57 @@ impl SettingsModal {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
-        let filter_bar = div()
-            .debug_selector(|| "settings-kb-filter-bar".into())
-            .flex_shrink_0()
-            .h(px(32.0))
-            .px_2p5()
-            .rounded_md()
-            .bg(t.background)
-            .border_1()
-            .border_color(if filter_focused {
-                t.accent_border
-            } else {
-                t.border
-            })
-            .flex()
-            .items_center()
-            .gap_2()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.keyboard_filter
-                        .read(cx)
-                        .focus_handle(cx)
-                        .focus(window, cx);
-                    cx.stop_propagation();
-                }),
-            )
-            .child(Icon::Search.element(ICON_XS, if filter_focused { t.accent } else { t.muted }))
-            .child(
-                div().flex_1().min_w_0().overflow_hidden().child(
-                    text_input("settings-kb-filter")
-                        .debug_selector(|| "settings-kb-filter".into())
-                        .key_context(format!("{DEFAULT_INPUT_CONTEXT} Settings").as_str())
-                        .state(self.keyboard_filter.downgrade())
-                        .placeholder("Filter shortcuts by action, key, or context…")
-                        .caret_color(t.accent)
-                        .placeholder_color(t.muted)
-                        .font(t.ui_font_spec())
-                        .text_size(t.small_size)
-                        .line_height(relative(1.35))
-                        .min_w_0()
-                        .w_full()
-                        .whitespace_nowrap()
-                        .overflow_x_scroll(),
-                ),
-            )
-            .child(
-                div()
-                    .font(t.mono_font_spec())
-                    .text_size(t.xs_size)
-                    .text_color(t.muted)
-                    .child(if query.is_empty() {
-                        format!("{total}")
-                    } else {
-                        format!("{}/{total}", filtered.len())
+        let filter_bar =
+            div()
+                .debug_selector(|| "settings-kb-filter-bar".into())
+                .flex_shrink_0()
+                .h(px(32.0))
+                .px_2p5()
+                .rounded_md()
+                .bg(t.background)
+                .border_1()
+                .border_color(if filter_focused {
+                    t.accent_border
+                } else {
+                    t.border
+                })
+                .flex()
+                .items_center()
+                .gap_2()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.keyboard_filter
+                            .read(cx)
+                            .focus_handle(cx)
+                            .focus(window, cx);
+                        cx.stop_propagation();
                     }),
-            );
+                )
+                .child(
+                    Icon::Search.element(ICON_XS, if filter_focused { t.accent } else { t.muted }),
+                )
+                .child(div().flex_1().min_w_0().overflow_hidden().child(
+                    self.build_field_text_input(
+                        "settings-kb-filter",
+                        "settings-kb-filter".into(),
+                        &self.keyboard_filter,
+                        "Filter shortcuts by action, key, or context…",
+                        t.muted,
+                        false,
+                    ),
+                ))
+                .child(
+                    div()
+                        .font(t.mono_font_spec())
+                        .text_size(t.xs_size)
+                        .text_color(t.muted)
+                        .child(if query.is_empty() {
+                            format!("{total}")
+                        } else {
+                            format!("{}/{total}", filtered.len())
+                        }),
+                );
 
         let new_binding_card = self.new_binding.as_ref().map(|draft| {
             let keys_state = draft.keys.clone();
@@ -4955,25 +4947,14 @@ impl SettingsModal {
                                             this.commit_new_binding(window, cx);
                                         },
                                     ))
-                                    .child(
-                                        text_input("new-kb-keys")
-                                            .debug_selector(|| "settings-new-kb-keys".into())
-                                            .key_context(
-                                                format!("{DEFAULT_INPUT_CONTEXT} Settings")
-                                                    .as_str(),
-                                            )
-                                            .state(draft.keys.downgrade())
-                                            .placeholder("e.g. secondary-k")
-                                            .caret_color(t.accent)
-                                            .placeholder_color(t.muted)
-                                            .font(t.mono_font_spec())
-                                            .text_size(t.small_size)
-                                            .line_height(relative(1.35))
-                                            .min_w_0()
-                                            .w_full()
-                                            .whitespace_nowrap()
-                                            .overflow_x_scroll(),
-                                    ),
+                                    .child(self.build_field_text_input(
+                                        "new-kb-keys",
+                                        "settings-new-kb-keys".into(),
+                                        &draft.keys,
+                                        "e.g. secondary-k",
+                                        t.muted,
+                                        true,
+                                    )),
                             ),
                         ),
                 )
@@ -5272,6 +5253,7 @@ impl Render for SettingsModal {
                 .min_w_0()
                 .h_full()
                 .overflow_y_scroll()
+                .restrict_scroll_to_axis()
                 .track_scroll(&self.content_scroll)
                 .px_5()
                 .py_4()

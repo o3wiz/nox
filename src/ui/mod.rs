@@ -23131,4 +23131,250 @@ mod tests {
         assert!(cx.read(is_about_window_open));
         assert_eq!(cx.windows().len(), 1);
     }
+
+    #[gpui::test]
+    fn settings_horizontal_scroll_in_text_fields_does_not_scroll_vertically(
+        cx: &mut TestAppContext,
+    ) {
+        let mut config = Config::defaults();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        config.appearance.ui_font_family =
+            "Very Long Monospaced Or Sans Serif Font Family Name For Horizontal Scroll Testing"
+                .into();
+        config.search.presets = (0..20)
+            .map(|i| nox::config::Preset {
+                name: format!("Preset {i}"),
+                pattern: Some(format!(
+                    "very_long_regex_pattern_segment_{i}_alpha_beta_gamma_delta_epsilon_zeta_eta_theta"
+                )),
+                snippet: None,
+                mode: SearchMode::Regex,
+                highlight_match: false,
+                match_case: nox::config::PresetToggle::default(),
+                whole_word: nox::config::PresetToggle::default(),
+                select_text: None,
+            })
+            .collect();
+
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let ws_handle =
+            cx.add_window(|window, cx| Workspace::new(config.clone(), Vec::new(), window, cx));
+        cx.run_until_parked();
+
+        ws_handle
+            .update(cx, |view, window, cx| {
+                view.command(Command::OpenSettings, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let settings_handle = cx
+            .windows()
+            .into_iter()
+            .find_map(|w| w.downcast::<SettingsModal>())
+            .expect("SettingsModal window");
+
+        let mut scx = VisualTestContext::from_window(settings_handle.into(), cx);
+        scx.run_until_parked();
+
+        let focused_origin_x = |scx: &mut VisualTestContext| -> Pixels {
+            settings_handle
+                .update(scx, |modal, window, cx| {
+                    let input = modal
+                        .focused_text_input(window, cx)
+                        .expect("focused settings text input");
+                    input.update(cx, |state, cx| {
+                        state
+                            .bounds_for_range(0..0, Bounds::default(), window, cx)
+                            .expect("caret 0 bounds")
+                            .origin
+                            .x
+                    })
+                })
+                .unwrap()
+        };
+
+        // 1. Content-scrolled section (Appearance -> settings-content-scroll).
+        let font_input = scx
+            .debug_bounds("settings-ui-font-family")
+            .expect("ui font family input");
+        scx.simulate_click(font_input.center(), Modifiers::none());
+        scx.run_until_parked();
+
+        let initial_input_y = scx
+            .debug_bounds("settings-ui-font-family")
+            .expect("ui font family input")
+            .origin
+            .y;
+        let initial_text_x = focused_origin_x(&mut scx);
+
+        // Pure horizontal wheel/pixel scroll over the text field scrolls the field horizontally
+        // without scrolling settings-content-scroll vertically.
+        scx.simulate_event(ScrollWheelEvent {
+            position: font_input.center(),
+            delta: ScrollDelta::Lines(point(-4.0, 0.0)),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+        });
+        scx.run_until_parked();
+        let after_line_hscroll_x = focused_origin_x(&mut scx);
+        assert!(
+            after_line_hscroll_x < initial_text_x,
+            "horizontal line scroll should scroll text field horizontally: {after_line_hscroll_x:?} vs {initial_text_x:?}"
+        );
+        assert_eq!(
+            scx.debug_bounds("settings-ui-font-family")
+                .expect("ui font family input")
+                .origin
+                .y,
+            initial_input_y,
+            "horizontal line scroll in text field must not scroll settings content vertically"
+        );
+
+        // Trackpad horizontal gesture with small vertical drift locks to horizontal axis.
+        scx.simulate_event(ScrollWheelEvent {
+            position: font_input.center(),
+            delta: ScrollDelta::Pixels(point(px(-60.0), px(-10.0))),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Started,
+        });
+        scx.simulate_event(ScrollWheelEvent {
+            position: font_input.center(),
+            delta: ScrollDelta::Pixels(point(px(-60.0), px(-10.0))),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+        });
+        scx.simulate_event(ScrollWheelEvent {
+            position: font_input.center(),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Ended,
+        });
+        scx.run_until_parked();
+        let after_trackpad_hscroll_x = focused_origin_x(&mut scx);
+        assert!(
+            after_trackpad_hscroll_x < after_line_hscroll_x,
+            "horizontal trackpad swipe should continue scrolling text field horizontally"
+        );
+        assert_eq!(
+            scx.debug_bounds("settings-ui-font-family")
+                .expect("ui font family input")
+                .origin
+                .y,
+            initial_input_y,
+            "horizontal trackpad swipe in text field must not scroll settings content vertically"
+        );
+
+        // Vertical scroll over the text field scrolls settings content vertically without
+        // horizontally scrolling the text field.
+        scx.simulate_event(ScrollWheelEvent {
+            position: font_input.center(),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-80.0))),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Started,
+        });
+        scx.simulate_event(ScrollWheelEvent {
+            position: font_input.center(),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Ended,
+        });
+        scx.run_until_parked();
+        assert_eq!(
+            focused_origin_x(&mut scx),
+            after_trackpad_hscroll_x,
+            "vertical scroll over text field must not scroll text field horizontally"
+        );
+        assert!(
+            scx.debug_bounds("settings-ui-font-family")
+                .expect("ui font family input")
+                .origin
+                .y
+                < initial_input_y,
+            "vertical scroll over text field should still scroll settings content vertically"
+        );
+
+        // 2. Table-scrolled section (Patterns -> settings-patterns-rows-scroll).
+        let patterns_nav = scx
+            .debug_bounds("settings-nav-patterns")
+            .expect("patterns nav item");
+        scx.simulate_click(patterns_nav.center(), Modifiers::none());
+        scx.run_until_parked();
+
+        let expr_input = scx
+            .debug_bounds("settings-preset-expr-0")
+            .expect("preset 0 expr input");
+        scx.simulate_click(expr_input.center(), Modifiers::none());
+        scx.run_until_parked();
+
+        let initial_row_y = scx
+            .debug_bounds("settings-preset-row-0")
+            .expect("preset row 0")
+            .origin
+            .y;
+        let initial_expr_x = focused_origin_x(&mut scx);
+
+        // Horizontal pixel scroll over a table text field scrolls the field horizontally
+        // without scrolling the table vertically.
+        scx.simulate_event(ScrollWheelEvent {
+            position: expr_input.center(),
+            delta: ScrollDelta::Pixels(point(px(-80.0), px(-12.0))),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Started,
+        });
+        scx.simulate_event(ScrollWheelEvent {
+            position: expr_input.center(),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Ended,
+        });
+        scx.run_until_parked();
+        let after_expr_hscroll_x = focused_origin_x(&mut scx);
+        assert!(
+            after_expr_hscroll_x < initial_expr_x,
+            "horizontal scroll should scroll table text field horizontally"
+        );
+        assert_eq!(
+            scx.debug_bounds("settings-preset-row-0")
+                .expect("preset row 0")
+                .origin
+                .y,
+            initial_row_y,
+            "horizontal scroll in table text field must not scroll table vertically"
+        );
+
+        // Vertical scroll over the table text field still scrolls the table vertically without
+        // disturbing the text field's horizontal scroll position.
+        scx.simulate_event(ScrollWheelEvent {
+            position: expr_input.center(),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-120.0))),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Started,
+        });
+        scx.simulate_event(ScrollWheelEvent {
+            position: expr_input.center(),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Ended,
+        });
+        scx.run_until_parked();
+        assert_eq!(
+            focused_origin_x(&mut scx),
+            after_expr_hscroll_x,
+            "vertical scroll over table text field must not scroll text field horizontally"
+        );
+        assert!(
+            scx.debug_bounds("settings-preset-row-0")
+                .expect("preset row 0")
+                .origin
+                .y
+                < initial_row_y,
+            "vertical scroll over table text field should scroll table vertically"
+        );
+    }
 }
