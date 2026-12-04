@@ -49,6 +49,10 @@ pub enum Icon {
     RotateCcw,
     Minus,
     Info,
+    WindowMinimize,
+    WindowMaximize,
+    WindowRestore,
+    WindowClose,
 }
 
 impl Icon {
@@ -98,6 +102,10 @@ impl Icon {
         Icon::RotateCcw,
         Icon::Minus,
         Icon::Info,
+        Icon::WindowMinimize,
+        Icon::WindowMaximize,
+        Icon::WindowRestore,
+        Icon::WindowClose,
     ];
 
     pub fn svg_bytes(self) -> &'static [u8] {
@@ -189,6 +197,14 @@ impl Icon {
             Icon::Minus => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="5.5" y1="12" x2="18.5" y2="12"/></svg>"##,
 
             Icon::Info => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><line x1="12" y1="11.2" x2="12" y2="16"/><circle cx="12" cy="8.2" r="1" fill="#ffffff" stroke="none"/></svg>"##,
+
+            Icon::WindowMinimize => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8"><line x1="4" y1="12" x2="20" y2="12"/></svg>"##,
+
+            Icon::WindowMaximize => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8"><rect x="4.5" y="4.5" width="15" height="15" rx="1"/></svg>"##,
+
+            Icon::WindowRestore => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8"><rect x="4.5" y="7.5" width="12" height="12" rx="1"/><path d="M8.5 7.5V5.5a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-2"/></svg>"##,
+
+            Icon::WindowClose => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8"><line x1="5" y1="5" x2="19" y2="19"/><line x1="19" y1="5" x2="5" y2="19"/></svg>"##,
         }
     }
 

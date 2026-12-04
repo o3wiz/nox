@@ -209,6 +209,213 @@ pub fn toolbar_divider(theme: &Theme) -> Div {
         .bg(theme.border)
 }
 
+/// Standard Windows 10/11 caption button width (matches WinUI / DWM metrics).
+const WINDOWS_CAPTION_BUTTON_WIDTH: Pixels = px(46.0);
+
+/// Returns whether custom Windows minimize/maximize/close controls should be
+/// rendered in transparent-titlebar headers.
+pub fn should_show_windows_window_controls(window: &Window) -> bool {
+    cfg!(target_os = "windows") && !window.is_fullscreen()
+}
+
+/// Native-style Windows minimize, maximize/restore, and close controls for
+/// custom titlebars (`TitlebarOptions { appears_transparent: true, .. }`).
+///
+/// Mirrors Zed's `WindowsWindowControls`: each button sets `.occlude()` and a
+/// `WindowControlArea` (`Min`, `Max`, `Close`) without stopping mouse
+/// propagation so GPUI's Windows backend handles `WM_NCHITTEST` (`HTMINBUTTON`,
+/// `HTMAXBUTTON`, `HTCLOSE`), native minimize/maximize/close actions, and
+/// Windows 11 Snap Layouts.
+#[derive(IntoElement)]
+pub struct WindowsWindowControls {
+    caption_font: Option<SharedString>,
+    foreground: Hsla,
+    muted: Hsla,
+    hover: Hsla,
+}
+
+impl WindowsWindowControls {
+    pub fn new(theme: &Theme) -> Self {
+        Self {
+            caption_font: theme.windows_caption_font.clone(),
+            foreground: theme.foreground,
+            muted: theme.muted,
+            hover: theme.hover,
+        }
+    }
+}
+
+impl RenderOnce for WindowsWindowControls {
+    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let style = WindowsCaptionStyle {
+            caption_font: self.caption_font.clone(),
+            foreground: self.foreground,
+            muted: self.muted,
+            hover: self.hover,
+        };
+        let maximize_kind = if window.is_maximized() {
+            WindowsCaptionButtonKind::Restore
+        } else {
+            WindowsCaptionButtonKind::Maximize
+        };
+
+        div()
+            .id("windows-window-controls")
+            .debug_selector(|| "windows-window-controls".into())
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .self_stretch()
+            .h_full()
+            .flex_shrink_0()
+            .when_some(self.caption_font, |el, font_name| el.font_family(font_name))
+            .child(WindowsCaptionButton {
+                kind: WindowsCaptionButtonKind::Minimize,
+                style: style.clone(),
+            })
+            .child(WindowsCaptionButton {
+                kind: maximize_kind,
+                style: style.clone(),
+            })
+            .child(WindowsCaptionButton {
+                kind: WindowsCaptionButtonKind::Close,
+                style,
+            })
+    }
+}
+
+#[derive(Clone)]
+struct WindowsCaptionStyle {
+    caption_font: Option<SharedString>,
+    foreground: Hsla,
+    muted: Hsla,
+    hover: Hsla,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowsCaptionButtonKind {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+impl WindowsCaptionButtonKind {
+    #[inline]
+    fn id(self) -> &'static str {
+        match self {
+            Self::Minimize => "window-minimize",
+            Self::Maximize => "window-maximize",
+            Self::Restore => "window-restore",
+            Self::Close => "window-close",
+        }
+    }
+
+    /// Segoe Fluent Icons (Windows 11) / Segoe MDL2 Assets (Windows 10) code points.
+    #[inline]
+    fn glyph(self) -> &'static str {
+        match self {
+            Self::Minimize => "\u{e921}",
+            Self::Maximize => "\u{e922}",
+            Self::Restore => "\u{e923}",
+            Self::Close => "\u{e8bb}",
+        }
+    }
+
+    #[inline]
+    fn fallback_icon(self) -> Icon {
+        match self {
+            Self::Minimize => Icon::WindowMinimize,
+            Self::Maximize => Icon::WindowMaximize,
+            Self::Restore => Icon::WindowRestore,
+            Self::Close => Icon::WindowClose,
+        }
+    }
+
+    #[inline]
+    fn control_area(self) -> WindowControlArea {
+        match self {
+            Self::Minimize => WindowControlArea::Min,
+            Self::Maximize | Self::Restore => WindowControlArea::Max,
+            Self::Close => WindowControlArea::Close,
+        }
+    }
+}
+
+#[derive(IntoElement)]
+struct WindowsCaptionButton {
+    kind: WindowsCaptionButtonKind,
+    style: WindowsCaptionStyle,
+}
+
+impl RenderOnce for WindowsCaptionButton {
+    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let enabled = match self.kind {
+            WindowsCaptionButtonKind::Minimize => window.is_minimizable(),
+            WindowsCaptionButtonKind::Maximize | WindowsCaptionButtonKind::Restore => {
+                window.is_resizable()
+            }
+            WindowsCaptionButtonKind::Close => true,
+        };
+        let fg = if !enabled {
+            self.style.muted.opacity(0.4)
+        } else if window.is_window_active() {
+            self.style.foreground
+        } else {
+            self.style.muted
+        };
+        let (hover_bg, hover_fg, active_bg, active_fg) = match self.kind {
+            WindowsCaptionButtonKind::Close => {
+                let close_red = rgb_to_hsla(rgb(0xE81123));
+                (
+                    close_red,
+                    gpui::white(),
+                    close_red.opacity(0.8),
+                    gpui::white().opacity(0.8),
+                )
+            }
+            _ => (
+                self.style.hover,
+                self.style.foreground,
+                self.style.hover.opacity(0.7),
+                self.style.foreground.opacity(0.85),
+            ),
+        };
+        let id = self.kind.id();
+        let has_font = self.style.caption_font.is_some();
+
+        div()
+            .id(id)
+            .group(id)
+            .debug_selector(move || id.into())
+            .flex()
+            .items_center()
+            .justify_center()
+            .occlude()
+            .w(WINDOWS_CAPTION_BUTTON_WIDTH)
+            .h_full()
+            .text_size(px(10.0))
+            .text_color(fg)
+            .when(enabled, |style| {
+                style
+                    .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
+                    .active(move |style| style.bg(active_bg).text_color(active_fg))
+            })
+            .window_control_area(self.kind.control_area())
+            .child(if has_font {
+                self.kind.glyph().into_any_element()
+            } else {
+                let icon = self.kind.fallback_icon().element(px(12.0), fg);
+                if enabled {
+                    icon.group_hover(id, move |style| style.text_color(hover_fg))
+                        .into_any_element()
+                } else {
+                    icon.into_any_element()
+                }
+            })
+    }
+}
+
 /// Compact pill toggle switch for boolean settings.
 pub fn toggle_switch(id: impl Into<ElementId>, checked: bool, theme: &Theme) -> Stateful<Div> {
     let track_bg = if checked {
@@ -357,4 +564,34 @@ pub fn format_count(value: usize) -> String {
         out.push(ch);
     }
     out.chars().rev().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WindowsCaptionButtonKind;
+    use gpui::WindowControlArea;
+
+    #[test]
+    fn windows_caption_buttons_map_to_expected_control_areas_and_glyphs() {
+        assert_eq!(
+            WindowsCaptionButtonKind::Minimize.control_area(),
+            WindowControlArea::Min
+        );
+        assert_eq!(WindowsCaptionButtonKind::Minimize.glyph(), "\u{e921}");
+        assert_eq!(
+            WindowsCaptionButtonKind::Maximize.control_area(),
+            WindowControlArea::Max
+        );
+        assert_eq!(WindowsCaptionButtonKind::Maximize.glyph(), "\u{e922}");
+        assert_eq!(
+            WindowsCaptionButtonKind::Restore.control_area(),
+            WindowControlArea::Max
+        );
+        assert_eq!(WindowsCaptionButtonKind::Restore.glyph(), "\u{e923}");
+        assert_eq!(
+            WindowsCaptionButtonKind::Close.control_area(),
+            WindowControlArea::Close
+        );
+        assert_eq!(WindowsCaptionButtonKind::Close.glyph(), "\u{e8bb}");
+    }
 }

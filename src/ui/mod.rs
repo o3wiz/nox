@@ -10,8 +10,8 @@ mod theme;
 
 use about::{ABOUT_WINDOW_HEIGHT, ABOUT_WINDOW_WIDTH, AboutWindow};
 use components::{
-    ButtonTone, TOOLTIP_DELAY, Tooltip, format_bytes, format_count, icon_button, search_toggle,
-    toolbar_divider,
+    ButtonTone, TOOLTIP_DELAY, Tooltip, WindowsWindowControls, format_bytes, format_count,
+    icon_button, search_toggle, should_show_windows_window_controls, toolbar_divider,
 };
 use gpui::{prelude::*, *};
 use gpui_ce_elements::editable_text::{
@@ -5922,6 +5922,7 @@ impl Workspace {
             );
         }
 
+        let show_window_controls = should_show_windows_window_controls(window);
         let header_left_padding = if cfg!(target_os = "macos") && !window.is_fullscreen() {
             px(80.)
         } else {
@@ -5933,7 +5934,7 @@ impl Workspace {
             .debug_selector(|| "header".into())
             .h(px(46.))
             .pl(header_left_padding)
-            .pr_3()
+            .when(!show_window_controls, |header| header.pr_3())
             .window_control_area(WindowControlArea::Drag)
             .on_mouse_down_out(cx.listener(|this, _, _, _| {
                 this.header_click_armed = false;
@@ -6174,6 +6175,9 @@ impl Workspace {
                         .debug_selector(|| "header-about".into()),
                     ),
             )
+            .when(show_window_controls, |header| {
+                header.child(WindowsWindowControls::new(t))
+            })
     }
 
     fn render_file_drawer(&self, cx: &Context<Self>) -> Stateful<Div> {
@@ -23376,5 +23380,128 @@ mod tests {
                 < initial_row_y,
             "vertical scroll over table text field should scroll table vertically"
         );
+    }
+
+    #[gpui::test]
+    fn windows_window_controls_render_in_workspace_and_settings_headers_and_hide_in_fullscreen(
+        cx: &mut TestAppContext,
+    ) {
+        let mut config = Config::defaults();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+
+        let (view, ws_cx) =
+            cx.add_window_view(|window, cx| Workspace::new(config.clone(), Vec::new(), window, cx));
+        ws_cx.run_until_parked();
+
+        if cfg!(target_os = "windows") {
+            let header = ws_cx.debug_bounds("header").expect("workspace header");
+            let actions = ws_cx
+                .debug_bounds("header-actions")
+                .expect("workspace header actions");
+            let controls = ws_cx
+                .debug_bounds("windows-window-controls")
+                .expect("workspace windows window controls");
+            let minimize = ws_cx
+                .debug_bounds("window-minimize")
+                .expect("minimize button");
+            let maximize = ws_cx
+                .debug_bounds("window-maximize")
+                .expect("maximize button");
+            let close = ws_cx.debug_bounds("window-close").expect("close button");
+
+            assert!(actions.right() <= controls.left());
+            assert!(minimize.right() <= maximize.left());
+            assert!(maximize.right() <= close.left());
+            assert!(
+                (header.right() - close.right()).abs() < px(1.0),
+                "close button should sit flush with the window's right edge: header={header:?}, close={close:?}"
+            );
+
+            // Clicking/double-clicking caption buttons must not bubble to header double-click zoom.
+            for button_center in [minimize.center(), maximize.center(), close.center()] {
+                for count in [1, 2] {
+                    ws_cx.simulate_event(MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: button_center,
+                        modifiers: Modifiers::none(),
+                        click_count: count,
+                        first_mouse: false,
+                    });
+                    ws_cx.simulate_event(MouseUpEvent {
+                        button: MouseButton::Left,
+                        position: button_center,
+                        modifiers: Modifiers::none(),
+                        click_count: count,
+                    });
+                    ws_cx.run_until_parked();
+                }
+            }
+            view.read_with(ws_cx, |view, _| assert_eq!(view.header_zoom_count, 0));
+
+            // Fullscreen hides Windows caption controls; exiting fullscreen restores them.
+            view.update_in(ws_cx, |_view, window, _cx| {
+                window.toggle_fullscreen();
+                window.refresh();
+            });
+            ws_cx.run_until_parked();
+            assert!(ws_cx.debug_bounds("windows-window-controls").is_none());
+
+            view.update_in(ws_cx, |_view, window, _cx| {
+                window.toggle_fullscreen();
+                window.refresh();
+            });
+            ws_cx.run_until_parked();
+            assert!(ws_cx.debug_bounds("windows-window-controls").is_some());
+        } else {
+            assert!(ws_cx.debug_bounds("windows-window-controls").is_none());
+        }
+
+        // Open Settings window and verify its header window controls match platform behavior.
+        view.update_in(ws_cx, |view, window, cx| {
+            view.command(Command::OpenSettings, window, cx);
+        });
+        ws_cx.run_until_parked();
+
+        let settings_handle = cx
+            .windows()
+            .into_iter()
+            .find_map(|w| w.downcast::<SettingsModal>())
+            .expect("SettingsModal window");
+        let mut scx = VisualTestContext::from_window(settings_handle.into(), cx);
+        scx.run_until_parked();
+
+        if cfg!(target_os = "windows") {
+            let header = scx
+                .debug_bounds("settings-header")
+                .expect("settings header");
+            let minimize = scx
+                .debug_bounds("window-minimize")
+                .expect("settings minimize button");
+            let maximize = scx
+                .debug_bounds("window-maximize")
+                .expect("settings maximize button");
+            let close = scx
+                .debug_bounds("window-close")
+                .expect("settings close button");
+
+            assert!(minimize.right() <= maximize.left());
+            assert!(maximize.right() <= close.left());
+            assert!(
+                (header.right() - close.right()).abs() < px(1.0),
+                "settings close button should sit flush with the window's right edge: header={header:?}, close={close:?}"
+            );
+
+            settings_handle
+                .update(&mut scx, |_view, window, _cx| {
+                    window.toggle_fullscreen();
+                    window.refresh();
+                })
+                .unwrap();
+            scx.run_until_parked();
+            assert!(scx.debug_bounds("windows-window-controls").is_none());
+        } else {
+            assert!(scx.debug_bounds("windows-window-controls").is_none());
+        }
     }
 }

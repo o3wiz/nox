@@ -1,8 +1,9 @@
 use super::{
     Execute, StatusTone, apply_settings_update, apply_text_input_command,
     components::{
-        ButtonTone, CONTROL_HEIGHT, TOOLTIP_DELAY, Tooltip, color_swatch_badge, icon_button,
-        segmented_button, toggle_switch,
+        ButtonTone, CONTROL_HEIGHT, TOOLTIP_DELAY, Tooltip, WindowsWindowControls,
+        color_swatch_badge, icon_button, segmented_button, should_show_windows_window_controls,
+        toggle_switch,
     },
     icons::Icon,
     keybindings, on_settings_window_closed, open_or_focus_about_window,
@@ -2253,6 +2254,7 @@ impl SettingsModal {
         } else {
             "Collapse sidebar"
         };
+        let show_window_controls = should_show_windows_window_controls(window);
         let header_left_padding = if cfg!(target_os = "macos") && !window.is_fullscreen() {
             px(80.0)
         } else {
@@ -2263,7 +2265,7 @@ impl SettingsModal {
             .debug_selector(|| "settings-header".into())
             .h(px(46.0))
             .pl(header_left_padding)
-            .pr_3()
+            .when(!show_window_controls, |header| header.pr_3())
             .window_control_area(WindowControlArea::Drag)
             .flex_shrink_0()
             .bg(t.elevated)
@@ -2330,46 +2332,74 @@ impl SettingsModal {
             )
             .child(
                 div()
+                    .h_full()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_3()
                     .flex_shrink_0()
-                    .when(!self.field_errors.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(t.danger_subtle)
-                                .border_1()
-                                .border_color(t.danger.opacity(0.45))
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .text_size(t.xs_size)
-                                .text_color(t.danger)
-                                .child(Icon::AlertTriangle.element(px(12.0), t.danger))
-                                .child(format!("{} invalid", self.field_errors.len())),
-                        )
-                    })
-                    .when(self.field_errors.is_empty(), |el| {
-                        el.when_some(self.status_notice.clone(), |el, (tone, message)| {
-                            let (icon, color) = match tone {
-                                StatusTone::Success => (Icon::Check, t.accent),
-                                StatusTone::Warning => (Icon::AlertTriangle, t.warning),
-                                StatusTone::Error => (Icon::AlertTriangle, t.danger),
-                            };
-                            el.child(
+                    .when(
+                        !self.field_errors.is_empty() || self.status_notice.is_some(),
+                        |right| {
+                            right.child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_1()
-                                    .text_size(t.xs_size)
-                                    .text_color(color)
-                                    .child(icon.element(px(12.0), color))
-                                    .child(message),
+                                    .gap_2()
+                                    .flex_shrink_0()
+                                    .when(!self.field_errors.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(t.danger_subtle)
+                                                .border_1()
+                                                .border_color(t.danger.opacity(0.45))
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .text_size(t.xs_size)
+                                                .text_color(t.danger)
+                                                .child(
+                                                    Icon::AlertTriangle.element(px(12.0), t.danger),
+                                                )
+                                                .child(format!(
+                                                    "{} invalid",
+                                                    self.field_errors.len()
+                                                )),
+                                        )
+                                    })
+                                    .when(self.field_errors.is_empty(), |el| {
+                                        el.when_some(
+                                            self.status_notice.clone(),
+                                            |el, (tone, message)| {
+                                                let (icon, color) = match tone {
+                                                    StatusTone::Success => (Icon::Check, t.accent),
+                                                    StatusTone::Warning => {
+                                                        (Icon::AlertTriangle, t.warning)
+                                                    }
+                                                    StatusTone::Error => {
+                                                        (Icon::AlertTriangle, t.danger)
+                                                    }
+                                                };
+                                                el.child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .text_size(t.xs_size)
+                                                        .text_color(color)
+                                                        .child(icon.element(px(12.0), color))
+                                                        .child(message),
+                                                )
+                                            },
+                                        )
+                                    }),
                             )
-                        })
+                        },
+                    )
+                    .when(show_window_controls, |right| {
+                        right.child(WindowsWindowControls::new(t))
                     }),
             )
     }

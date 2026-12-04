@@ -38,6 +38,8 @@ const SYMBOL_FONT_FALLBACKS: &[&str] = &[
     "Noto Sans Symbols",
 ];
 
+const WINDOWS_CAPTION_FONT_PREFERENCES: &[&str] = &["Segoe Fluent Icons", "Segoe MDL2 Assets"];
+
 /// Consistent icon sizes (in logical pixels) matching the 4/8px design rhythm.
 pub const ICON_XS: Pixels = px(13.0);
 pub const ICON_SM: Pixels = px(15.0);
@@ -55,6 +57,7 @@ pub struct Theme {
     pub mono_font: SharedString,
     pub mono_fallbacks: FontFallbacks,
     pub mono_size: Pixels,
+    pub windows_caption_font: Option<SharedString>,
 
     pub background: Hsla,
     pub panel: Hsla,
@@ -132,6 +135,8 @@ impl Theme {
 
         let ui_fallbacks = build_fallbacks(&ui_font, UI_FONT_PREFERENCES, installed_fonts);
         let mono_fallbacks = build_fallbacks(&mono_font, MONO_FONT_PREFERENCES, installed_fonts);
+        let windows_caption_font =
+            resolve_windows_caption_font(installed_fonts).map(SharedString::from);
 
         let mut shortcuts = HashMap::new();
         for binding in &config.keyboard.bindings {
@@ -149,6 +154,7 @@ impl Theme {
             mono_font: SharedString::from(mono_font),
             mono_fallbacks,
             mono_size: px(a.font_size),
+            windows_caption_font,
             background,
             panel,
             elevated,
@@ -222,6 +228,12 @@ pub fn resolve_font(configured: &str, preferences: &[&str], installed: &[String]
     } else {
         trimmed.to_owned()
     }
+}
+
+fn resolve_windows_caption_font(installed: &[String]) -> Option<String> {
+    WINDOWS_CAPTION_FONT_PREFERENCES
+        .iter()
+        .find_map(|candidate| find_installed(candidate, installed))
 }
 
 fn find_installed(name: &str, installed: &[String]) -> Option<String> {
@@ -372,5 +384,40 @@ fn split_keystroke_tokens(stroke: &str) -> Vec<&str> {
         parts
     } else {
         stroke.split('-').collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_windows_caption_font_preferring_fluent_over_mdl2() {
+        let config = Config::defaults();
+
+        let win11 = Theme::from_config_with_fonts(
+            &config,
+            &[
+                "Segoe UI".into(),
+                "Segoe MDL2 Assets".into(),
+                "Segoe Fluent Icons".into(),
+            ],
+        );
+        assert_eq!(
+            win11.windows_caption_font.as_deref(),
+            Some("Segoe Fluent Icons")
+        );
+
+        let win10 = Theme::from_config_with_fonts(
+            &config,
+            &["Segoe UI".into(), "segoe mdl2 assets".into()],
+        );
+        assert_eq!(
+            win10.windows_caption_font.as_deref(),
+            Some("segoe mdl2 assets")
+        );
+
+        let fallback = Theme::from_config_with_fonts(&config, &["Segoe UI".into()]);
+        assert_eq!(fallback.windows_caption_font, None);
     }
 }
