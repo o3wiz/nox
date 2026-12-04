@@ -63,6 +63,7 @@ macos-app: release
 	@cp "$(CARGO_TARGET_DIR)/release/$(BIN_NAME)" "$(DIST_DIR)/Nox.app/Contents/MacOS/$(BIN_NAME)"
 	@chmod +x "$(DIST_DIR)/Nox.app/Contents/MacOS/$(BIN_NAME)"
 	@cp packaging/macos/Nox.icns "$(DIST_DIR)/Nox.app/Contents/Resources/Nox.icns"
+	@cp LICENSE "$(DIST_DIR)/Nox.app/Contents/Resources/LICENSE"
 	@sed 's/@VERSION@/$(VERSION)/g' packaging/macos/Info.plist > "$(DIST_DIR)/Nox.app/Contents/Info.plist"
 	@plutil -lint "$(DIST_DIR)/Nox.app/Contents/Info.plist"
 	@codesign --force --deep --sign - "$(DIST_DIR)/Nox.app"
@@ -86,7 +87,7 @@ package-macos: macos-app
 		"$(DIST_DIR)/Nox-$(VERSION)-$(MAC_ARCH).app.zip"
 	@mkdir -p "$(DIST_DIR)/cli-stage/nox-v$(VERSION)-$(MAC_TARGET)"
 	@cp "$(CARGO_TARGET_DIR)/release/$(BIN_NAME)" "$(DIST_DIR)/cli-stage/nox-v$(VERSION)-$(MAC_TARGET)/$(BIN_NAME)"
-	@cp README.md "$(DIST_DIR)/cli-stage/nox-v$(VERSION)-$(MAC_TARGET)/"
+	@cp LICENSE README.md "$(DIST_DIR)/cli-stage/nox-v$(VERSION)-$(MAC_TARGET)/"
 	@cp -R config schemas "$(DIST_DIR)/cli-stage/nox-v$(VERSION)-$(MAC_TARGET)/"
 	@tar -C "$(DIST_DIR)/cli-stage" -czf "$(DIST_DIR)/nox-v$(VERSION)-$(MAC_TARGET).tar.gz" "nox-v$(VERSION)-$(MAC_TARGET)"
 	@rm -rf "$(DIST_DIR)/cli-stage"
@@ -111,7 +112,7 @@ package-linux: release
 	@rm -rf "$(DIST_DIR)/linux-stage"
 	@mkdir -p "$(DIST_DIR)/linux-stage/nox-v$(VERSION)-$(LINUX_TARGET)"
 	@cp "$(CARGO_TARGET_DIR)/release/$(BIN_NAME)" "$(DIST_DIR)/linux-stage/nox-v$(VERSION)-$(LINUX_TARGET)/$(BIN_NAME)"
-	@cp packaging/linux/nox.desktop packaging/assets/nox.svg README.md \
+	@cp packaging/linux/nox.desktop packaging/assets/nox.svg LICENSE README.md \
 		"$(DIST_DIR)/linux-stage/nox-v$(VERSION)-$(LINUX_TARGET)/"
 	@cp -R config schemas "$(DIST_DIR)/linux-stage/nox-v$(VERSION)-$(LINUX_TARGET)/"
 	@tar -C "$(DIST_DIR)/linux-stage" -czf "$(DIST_DIR)/nox-v$(VERSION)-$(LINUX_TARGET).tar.gz" "nox-v$(VERSION)-$(LINUX_TARGET)"

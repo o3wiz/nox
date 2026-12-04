@@ -169,6 +169,7 @@ jobs:
           cp "target/${TARGET}/release/nox" "stage/Nox.app/Contents/MacOS/nox"
           chmod +x "stage/Nox.app/Contents/MacOS/nox"
           cp "packaging/macos/Nox.icns" "stage/Nox.app/Contents/Resources/Nox.icns"
+          cp LICENSE "stage/Nox.app/Contents/Resources/LICENSE"
           sed "s/@VERSION@/${VERSION}/g" packaging/macos/Info.plist > "stage/Nox.app/Contents/Info.plist"
           plutil -lint "stage/Nox.app/Contents/Info.plist"
           codesign --force --deep --sign - "stage/Nox.app"
@@ -193,7 +194,7 @@ jobs:
           CLI_DIR="nox-v${VERSION}-${TARGET}"
           mkdir -p "stage/${CLI_DIR}"
           cp "target/${TARGET}/release/nox" "stage/${CLI_DIR}/nox"
-          cp README.md "stage/${CLI_DIR}/"
+          cp LICENSE README.md "stage/${CLI_DIR}/"
           cp -R config schemas "stage/${CLI_DIR}/"
           tar -C stage -czf "release-artifacts/${CLI_DIR}.tar.gz" "${CLI_DIR}"
 
@@ -209,7 +210,7 @@ jobs:
           mkdir -p release-artifacts "stage/${PKG_DIR}"
           cp "target/${TARGET}/release/nox" "stage/${PKG_DIR}/nox"
           chmod +x "stage/${PKG_DIR}/nox"
-          cp packaging/linux/nox.desktop packaging/assets/nox.svg README.md "stage/${PKG_DIR}/"
+          cp packaging/linux/nox.desktop packaging/assets/nox.svg LICENSE README.md "stage/${PKG_DIR}/"
           cp -R config schemas "stage/${PKG_DIR}/"
           tar -C stage -czf "release-artifacts/${PKG_DIR}.tar.gz" "${PKG_DIR}"
 
@@ -224,6 +225,7 @@ jobs:
           $stageDir = Join-Path "stage" $pkgName
           New-Item -ItemType Directory -Force -Path "release-artifacts", $stageDir | Out-Null
           Copy-Item "target\$($env:TARGET)\release\nox.exe" -Destination $stageDir
+          Copy-Item "LICENSE" -Destination $stageDir
           Copy-Item "README.md" -Destination $stageDir
           Copy-Item "config" -Destination $stageDir -Recurse
           Copy-Item "schemas" -Destination $stageDir -Recurse
@@ -277,3 +279,74 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: release-artifacts/*
+
+  update-homebrew-tap:
+    name: Update Homebrew Tap
+    needs:
+      - verify
+      - publish
+    if: github.ref_type == 'tag' && inputs.draft != true && needs.verify.outputs.prerelease != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Homebrew tap token
+        id: token_check
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -n "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::HOMEBREW_TAP_TOKEN secret is not configured; skipping Homebrew tap update."
+          fi
+
+      - name: Checkout nox repository
+        if: steps.token_check.outputs.configured == 'true'
+        uses: actions/checkout@v7
+        with:
+          path: nox
+
+      - name: Download release checksums
+        if: steps.token_check.outputs.configured == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: release-checksums
+          path: checksums
+
+      - name: Checkout o3wiz/homebrew-tap
+        if: steps.token_check.outputs.configured == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: o3wiz/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Render and validate Casks/nox.rb
+        if: steps.token_check.outputs.configured == 'true'
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p homebrew-tap/Casks
+          ./nox/packaging/homebrew/render-cask.sh \
+            --version "$VERSION" \
+            --checksums checksums/SHA256SUMS.txt \
+            --output homebrew-tap/Casks/nox.rb
+          ruby -c homebrew-tap/Casks/nox.rb
+
+      - name: Commit and push updated cask
+        if: steps.token_check.outputs.configured == 'true'
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        working-directory: homebrew-tap
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/nox.rb
+          if git diff --cached --quiet; then
+            echo "Casks/nox.rb is already up to date for v${VERSION}"
+            exit 0
+          fi
+          git commit -m "Update nox to ${VERSION}"
+          git push

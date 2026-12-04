@@ -112,8 +112,14 @@ jobs:
       - name: Build optimized release binary
         run: cargo build --release --locked
 
-      - name: Verify release binary and macOS plist
+      - name: Verify release binary, macOS plist, and Homebrew cask renderer
         run: |
           ./target/release/nox --version
           ./target/release/nox --check-config
           plutil -lint packaging/macos/Info.plist
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          TMP_DIR="$(mktemp -d)"
+          printf '%064d  Nox-%s-arm64.dmg\n%064d  Nox-%s-x86_64.dmg\n' 1 "$VERSION" 2 "$VERSION" > "$TMP_DIR/SHA256SUMS.txt"
+          ./packaging/homebrew/render-cask.sh --version "$VERSION" --checksums "$TMP_DIR/SHA256SUMS.txt" --output "$TMP_DIR/nox.rb"
+          ruby -c "$TMP_DIR/nox.rb"
+          rm -rf "$TMP_DIR"

@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/o3wiz/nox/actions/workflows/ci.yml/badge.svg)](https://github.com/o3wiz/nox/actions/workflows/ci.yml)
 [![Release](https://github.com/o3wiz/nox/actions/workflows/release.yml/badge.svg)](https://github.com/o3wiz/nox/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 A fast, native GPU-accelerated log explorer written in Rust with [GPUI Community Edition](https://gpui-ce.github.io/), inspired by the workflow of [Klogg](https://github.com/variar/klogg).
 
@@ -17,6 +18,14 @@ cat app.log | nox - /var/log/worker.log
 ```
 
 ## Installation
+
+### Homebrew (macOS)
+
+```sh
+brew install --cask o3wiz/tap/nox
+```
+
+Installs **Nox.app** into `/Applications` and links the `nox` CLI onto your `PATH` (if Homebrew's Python `nox` formula is already installed, Homebrew keeps the formula binary and installs **Nox.app** alongside it). Release builds are ad-hoc signed, so if Gatekeeper blocks first launch, run `xattr -cr /Applications/Nox.app` or right-click **Nox.app** → **Open**.
 
 ### Pre-built releases
 
@@ -199,3 +208,7 @@ make package-linux   # Release .tar.gz with desktop entry, icon, and SHA256SUMS.
 ```
 
 If you change Rust config or session structs, regenerate the checked-in schemas with `cargo run -- --write-schemas schemas`. To cut a GitHub release, bump `version` in `Cargo.toml`, verify `make check`, push to the default branch, and push a matching `vX.Y.Z` tag.
+
+## License
+
+Nox is licensed under the [MIT License](LICENSE).
