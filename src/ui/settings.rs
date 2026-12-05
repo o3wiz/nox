@@ -790,12 +790,8 @@ impl SettingsModal {
         cx.notify();
     }
 
-    fn scroll_table_to_bottom(&self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.on_next_frame(window, |this, _, cx| {
-            let max_y = this.table_scroll.max_offset().y;
-            this.table_scroll.set_offset(point(px(0.), -max_y));
-            cx.notify();
-        });
+    fn scroll_table_to_bottom(&self) {
+        self.table_scroll.scroll_to_bottom();
     }
 
     fn handle_table_scrollbar_press(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
@@ -1385,7 +1381,7 @@ impl SettingsModal {
         if let Some(slot) = self.fields.get(&FieldKey::HighlightName(next_index)) {
             slot.state.read(cx).focus_handle(cx).focus(window, cx);
         }
-        self.scroll_table_to_bottom(window, cx);
+        self.scroll_table_to_bottom();
         self.emit_change(ConfigSection::Highlighting, true, cx);
         cx.notify();
     }
@@ -1443,7 +1439,7 @@ impl SettingsModal {
         if let Some(slot) = self.fields.get(&FieldKey::PresetName(next_index)) {
             slot.state.read(cx).focus_handle(cx).focus(window, cx);
         }
-        self.scroll_table_to_bottom(window, cx);
+        self.scroll_table_to_bottom();
         self.emit_change(ConfigSection::Search, true, cx);
         cx.notify();
     }
@@ -1813,7 +1809,7 @@ impl SettingsModal {
         self.new_binding = None;
         self.refresh_theme(cx);
         self.rebuild_section_fields(window, cx);
-        self.scroll_table_to_bottom(window, cx);
+        self.scroll_table_to_bottom();
         self.emit_change(ConfigSection::Keyboard, true, cx);
         cx.notify();
     }

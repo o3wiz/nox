@@ -23727,4 +23727,166 @@ mod tests {
             .unwrap();
         assert!(scx.debug_bounds("settings-kb-vscroll").is_some());
     }
+
+    #[gpui::test]
+    fn settings_adding_row_scrolls_newly_added_record_fully_into_view(cx: &mut TestAppContext) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+
+        config.search.presets = (0..12)
+            .map(|i| nox::config::Preset {
+                name: format!("Preset {i}"),
+                pattern: Some(format!("ERROR_{i}")),
+                snippet: None,
+                select_text: None,
+                mode: SearchMode::Regex,
+                highlight_match: true,
+                match_case: nox::config::PresetToggle::default(),
+                whole_word: nox::config::PresetToggle::default(),
+            })
+            .collect();
+
+        config.highlighting.rules = (0..18)
+            .map(|i| nox::config::HighlightRule {
+                name: format!("Rule {i}"),
+                pattern: format!("LEVEL_{i}"),
+                color: "#F38BA8".to_owned(),
+                case_sensitive: false,
+            })
+            .collect();
+
+        // Seed enough keyboard bindings (20) to overflow Keyboard Shortcuts with a known next index.
+        config.keyboard.bindings.truncate(20);
+        assert_eq!(config.keyboard.bindings.len(), 20);
+
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let (view, ws_cx) =
+            cx.add_window_view(|window, cx| Workspace::new(config, vec![], window, cx));
+        ws_cx.run_until_parked();
+
+        view.update_in(ws_cx, |view, window, cx| {
+            view.command(Command::OpenSettings, window, cx);
+        });
+        ws_cx.run_until_parked();
+
+        let settings_handle = cx
+            .windows()
+            .into_iter()
+            .find_map(|w| w.downcast::<SettingsModal>())
+            .expect("SettingsModal window");
+        let mut scx = VisualTestContext::from_window(settings_handle.into(), cx);
+        scx.run_until_parked();
+
+        let assert_row_visible_at_bottom =
+            |scx: &mut VisualTestContext,
+             scroll_id: &'static str,
+             row_id: &'static str,
+             label: &str| {
+                let scroll_bounds = scx
+                    .debug_bounds(scroll_id)
+                    .unwrap_or_else(|| panic!("{label}: missing scroll container {scroll_id}"));
+                let row_bounds = scx
+                    .debug_bounds(row_id)
+                    .unwrap_or_else(|| panic!("{label}: missing newly added row {row_id}"));
+                assert!(
+                    row_bounds.origin.y >= scroll_bounds.origin.y - px(1.0)
+                        && row_bounds.bottom() <= scroll_bounds.bottom() + px(1.0),
+                    "{label}: newly added row ({row_bounds:?}) must be fully inside scroll viewport ({scroll_bounds:?})"
+                );
+                settings_handle
+                    .read_with(scx, |modal, _| {
+                        let layout = modal.table_vscroll_layout().unwrap_or_else(|| {
+                            panic!("{label}: expected overflowing scrollbar layout")
+                        });
+                        let end_gap = f32::from(layout.track_bounds.size.height)
+                            - (layout.thumb.start + layout.thumb.length);
+                        assert!(
+                            end_gap.abs() < 1.5,
+                            "{label}: scrollbar thumb should reach bottom, end_gap={end_gap}"
+                        );
+                    })
+                    .unwrap();
+            };
+
+        // Saved Patterns: add from top of scroll, then add again while already at bottom.
+        let nav = scx
+            .debug_bounds("settings-nav-patterns")
+            .expect("patterns nav");
+        scx.simulate_click(nav.center(), Modifiers::none());
+        scx.run_until_parked();
+
+        for (step, row_id) in [(1, "settings-preset-row-12"), (2, "settings-preset-row-13")] {
+            let add_btn = scx
+                .debug_bounds("settings-preset-add")
+                .expect("add preset button");
+            scx.simulate_click(add_btn.center(), Modifiers::none());
+            scx.run_until_parked();
+            assert_row_visible_at_bottom(
+                &mut scx,
+                "settings-patterns-rows-scroll",
+                row_id,
+                &format!("Saved Patterns add #{step}"),
+            );
+        }
+
+        // Highlighting: add from top of scroll, then add again while already at bottom.
+        let nav = scx
+            .debug_bounds("settings-nav-highlighting")
+            .expect("highlighting nav");
+        scx.simulate_click(nav.center(), Modifiers::none());
+        scx.run_until_parked();
+
+        for (step, row_id) in [(1, "settings-hl-row-18"), (2, "settings-hl-row-19")] {
+            let add_btn = scx
+                .debug_bounds("settings-hl-add")
+                .expect("add highlight rule button");
+            scx.simulate_click(add_btn.center(), Modifiers::none());
+            scx.run_until_parked();
+            assert_row_visible_at_bottom(
+                &mut scx,
+                "settings-hl-rows-scroll",
+                row_id,
+                &format!("Highlighting add #{step}"),
+            );
+        }
+
+        // Keyboard Shortcuts: add a new binding and verify it scrolls fully into view.
+        let nav = scx
+            .debug_bounds("settings-nav-keyboard")
+            .expect("keyboard nav");
+        scx.simulate_click(nav.center(), Modifiers::none());
+        scx.run_until_parked();
+
+        let add_btn = scx
+            .debug_bounds("settings-kb-add")
+            .expect("add binding button");
+        scx.simulate_click(add_btn.center(), Modifiers::none());
+        scx.run_until_parked();
+
+        let keys_box = scx
+            .debug_bounds("settings-new-kb-keys-box")
+            .expect("new binding keys input");
+        scx.simulate_click(keys_box.center(), Modifiers::none());
+        scx.run_until_parked();
+        scx.simulate_input("ctrl-alt-shift-k");
+        scx.run_until_parked();
+
+        let save_btn = scx
+            .debug_bounds("settings-new-kb-save")
+            .expect("save new binding button");
+        scx.simulate_click(save_btn.center(), Modifiers::none());
+        scx.run_until_parked();
+
+        assert_row_visible_at_bottom(
+            &mut scx,
+            "settings-kb-rows-scroll",
+            "settings-kb-row-20",
+            "Keyboard add",
+        );
+    }
 }
