@@ -7,6 +7,11 @@ use super::{
     },
     icons::Icon,
     keybindings, on_settings_window_closed, open_or_focus_about_window,
+    scrollbar::{
+        DEFAULT_SCROLLBAR_WIDTH, ScrollAxis, ScrollbarSource, ScrollbarTrackState,
+        resolve_track_press, scroll_offset_for_drag, set_scroll_handle_axis_offset,
+        vertical_scrollbar_rail,
+    },
     theme::{ICON_SM, ICON_XS, Theme, format_shortcut},
 };
 use gpui::{prelude::*, *};
@@ -488,6 +493,8 @@ pub struct SettingsModal {
     focus_handle: FocusHandle,
     content_scroll: ScrollHandle,
     table_scroll: ScrollHandle,
+    table_vscroll_state: ScrollbarTrackState,
+    table_scrollbar_drag: Option<f32>,
     fields: HashMap<FieldKey, FieldSlot>,
     field_errors: HashMap<FieldKey, String>,
     active_color_picker: Option<ColorPickerTarget>,
@@ -518,6 +525,7 @@ impl SettingsModal {
                 window,
                 |this, _, _: &TextChanged, _, cx| {
                     this.table_scroll.set_offset(point(px(0.), px(0.)));
+                    this.table_scrollbar_drag = None;
                     cx.notify();
                 },
             ),
@@ -549,6 +557,8 @@ impl SettingsModal {
             focus_handle,
             content_scroll: ScrollHandle::new(),
             table_scroll: ScrollHandle::new(),
+            table_vscroll_state: ScrollbarTrackState::new(),
+            table_scrollbar_drag: None,
             fields: HashMap::new(),
             field_errors: HashMap::new(),
             active_color_picker: None,
@@ -571,6 +581,21 @@ impl SettingsModal {
     #[cfg(test)]
     pub fn sidebar_collapsed(&self) -> bool {
         self.sidebar_collapsed
+    }
+
+    #[cfg(test)]
+    pub fn table_vscroll_layout(&self) -> Option<super::scrollbar::ScrollbarLayout> {
+        self.table_vscroll_state.layout()
+    }
+
+    #[cfg(test)]
+    pub fn is_table_scrollbar_dragging(&self) -> bool {
+        self.table_scrollbar_drag.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn table_scroll_offset(&self) -> Point<Pixels> {
+        self.table_scroll.offset()
     }
 
     #[cfg(test)]
@@ -722,6 +747,8 @@ impl SettingsModal {
         self.new_binding = None;
         self.content_scroll.set_offset(point(px(0.), px(0.)));
         self.table_scroll.set_offset(point(px(0.), px(0.)));
+        self.table_vscroll_state.clear();
+        self.table_scrollbar_drag = None;
         self.rebuild_section_fields(window, cx);
         self.focus_handle.focus(window, cx);
         cx.notify();
@@ -750,6 +777,8 @@ impl SettingsModal {
         self.active_color_picker = None;
         self.new_binding = None;
         self.table_scroll.set_offset(point(px(0.), px(0.)));
+        self.table_vscroll_state.clear();
+        self.table_scrollbar_drag = None;
         self.refresh_theme(cx);
         self.rebuild_section_fields(window, cx);
         if self.emit_change(config_section, true, cx) {
@@ -767,6 +796,36 @@ impl SettingsModal {
             this.table_scroll.set_offset(point(px(0.), -max_y));
             cx.notify();
         });
+    }
+
+    fn handle_table_scrollbar_press(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(layout) = self.table_vscroll_state.layout() else {
+            return;
+        };
+        let press = resolve_track_press(layout, ScrollAxis::Vertical, position);
+        self.table_scrollbar_drag = Some(press.grab_offset);
+        if let Some(offset) = press.jump_to {
+            set_scroll_handle_axis_offset(&self.table_scroll, ScrollAxis::Vertical, offset);
+        }
+        cx.notify();
+    }
+
+    fn handle_table_scrollbar_drag_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(grab_offset) = self.table_scrollbar_drag else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.table_scrollbar_drag = None;
+            cx.notify();
+            return;
+        }
+        let Some(layout) = self.table_vscroll_state.layout() else {
+            return;
+        };
+        let offset =
+            scroll_offset_for_drag(layout, ScrollAxis::Vertical, event.position, grab_offset);
+        set_scroll_handle_axis_offset(&self.table_scroll, ScrollAxis::Vertical, offset);
+        cx.notify();
     }
 
     fn refresh_theme(&mut self, cx: &App) {
@@ -2682,10 +2741,8 @@ impl SettingsModal {
         div()
             .h(px(34.0))
             .px_3p5()
-            .flex_shrink_0()
-            .bg(t.elevated)
-            .border_b_1()
-            .border_color(t.border)
+            .flex_1()
+            .min_w_0()
             .flex()
             .items_center()
             .text_size(t.xs_size)
@@ -2693,20 +2750,25 @@ impl SettingsModal {
             .text_color(t.muted)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_scrollable_table(
         &self,
         table_selector: &'static str,
         scroll_id: &'static str,
+        vscroll_selector: &'static str,
         dimmed: bool,
         header: Div,
         rows: Vec<AnyElement>,
+        cx: &Context<Self>,
     ) -> Div {
         let t = &self.theme;
         let mut rows_body = div()
             .id(scroll_id)
             .debug_selector(move || scroll_id.into())
             .flex_1()
+            .min_w_0()
             .min_h_0()
+            .h_full()
             .overflow_y_scroll()
             .restrict_scroll_to_axis()
             .track_scroll(&self.table_scroll)
@@ -2715,6 +2777,41 @@ impl SettingsModal {
         for row in rows {
             rows_body = rows_body.child(row);
         }
+
+        let header_row = div()
+            .flex_shrink_0()
+            .bg(t.elevated)
+            .border_b_1()
+            .border_color(t.border)
+            .flex()
+            .flex_row()
+            .items_center()
+            .child(header)
+            .child(div().w(px(DEFAULT_SCROLLBAR_WIDTH)).flex_shrink_0());
+
+        let view = cx.entity().downgrade();
+        let scrollbar = vertical_scrollbar_rail(
+            ScrollbarSource::ScrollHandle(self.table_scroll.clone()),
+            self.table_vscroll_state.clone(),
+            self.table_scrollbar_drag.is_some(),
+            true,
+            DEFAULT_SCROLLBAR_WIDTH,
+            vscroll_selector,
+            t.clone(),
+            move |pos, _window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    this.handle_table_scrollbar_press(pos, cx);
+                });
+            },
+        );
+
+        let body_row = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_row()
+            .child(rows_body)
+            .child(scrollbar);
 
         div()
             .debug_selector(move || table_selector.into())
@@ -2728,8 +2825,8 @@ impl SettingsModal {
             .flex()
             .flex_col()
             .when(dimmed, |el| el.opacity(0.65))
-            .child(header.flex_shrink_0())
-            .child(rows_body)
+            .child(header_row)
+            .child(body_row)
     }
 
     fn render_card_shell(&self, title: &'static str) -> Div {
@@ -3132,9 +3229,11 @@ impl SettingsModal {
         let table = self.render_scrollable_table(
             "settings-hl-table",
             "settings-hl-rows-scroll",
+            "settings-hl-vscroll",
             !enabled,
             table_header,
             rows,
+            cx,
         );
 
         div()
@@ -4048,9 +4147,11 @@ impl SettingsModal {
         let table = self.render_scrollable_table(
             "settings-patterns-table",
             "settings-patterns-rows-scroll",
+            "settings-patterns-vscroll",
             false,
             table_header,
             rows,
+            cx,
         );
 
         div()
@@ -5184,9 +5285,11 @@ impl SettingsModal {
         let table = self.render_scrollable_table(
             "settings-kb-table",
             "settings-kb-rows-scroll",
+            "settings-kb-vscroll",
             false,
             table_header,
             rows,
+            cx,
         );
 
         div()
@@ -5311,6 +5414,32 @@ impl Render for SettingsModal {
                 cx.listener(|this, _, window, cx| {
                     if this.focused_text_input(window, cx).is_none() {
                         this.focus_handle.focus(window, cx);
+                    }
+                }),
+            )
+            .on_mouse_move_all({
+                let view = cx.entity().downgrade();
+                move |event: &MouseMoveEvent, phase, _hitbox, _window, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ = view.update(cx, |this, cx| {
+                            this.handle_table_scrollbar_drag_move(event, cx);
+                        });
+                    }
+                }
+            })
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.table_scrollbar_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.table_scrollbar_drag.take().is_some() {
+                        cx.notify();
                     }
                 }),
             )

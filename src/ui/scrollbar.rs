@@ -1,8 +1,9 @@
 use super::theme::Theme;
 use gpui::{
-    App, Bounds, ColorExt, Corners, CursorStyle, DispatchPhase, HitboxBehavior, MouseButton,
-    MouseDownEvent, MouseExitEvent, MouseMoveEvent, PaintQuad, Pixels, Point, ScrollStrategy, Size,
-    UniformListScrollHandle, Window, canvas, point, prelude::*, px, size,
+    App, Bounds, ColorExt, Corners, CursorStyle, DispatchPhase, Div, HitboxBehavior, MouseButton,
+    MouseDownEvent, MouseExitEvent, MouseMoveEvent, PaintQuad, Pixels, Point, ScrollHandle,
+    ScrollStrategy, Size, UniformListScrollHandle, Window, canvas, div, point, prelude::*, px,
+    size,
 };
 use std::{cell::Cell, rc::Rc};
 
@@ -71,6 +72,59 @@ impl ScrollMetrics {
             offset: offset.clamp(0.0, max_offset),
             max_offset,
         })
+    }
+
+    /// Extracts scrollable metrics for `axis` from a `ScrollHandle` after prepaint.
+    ///
+    /// Returns `None` if the scroll container has not been laid out yet or does not overflow along `axis`.
+    pub fn from_scroll_handle(handle: &ScrollHandle, axis: ScrollAxis) -> Option<Self> {
+        let bounds = handle.bounds();
+        let max = handle.max_offset();
+        let offset_pt = handle.offset();
+        let (viewport, max_offset, offset) = match axis {
+            ScrollAxis::Vertical => (
+                f32::from(bounds.size.height),
+                f32::from(max.y),
+                -f32::from(offset_pt.y),
+            ),
+            ScrollAxis::Horizontal => (
+                f32::from(bounds.size.width),
+                f32::from(max.x),
+                -f32::from(offset_pt.x),
+            ),
+        };
+        if !viewport.is_finite() || !max_offset.is_finite() || viewport <= 0.0 || max_offset <= 0.5
+        {
+            return None;
+        }
+        Some(Self {
+            viewport,
+            content: viewport + max_offset,
+            offset: offset.clamp(0.0, max_offset),
+            max_offset,
+        })
+    }
+}
+
+/// Source scroll handle read during prepaint to compute scrollbar metrics.
+#[derive(Clone)]
+pub enum ScrollbarSource {
+    UniformList {
+        handle: UniformListScrollHandle,
+        leading_inset: f32,
+    },
+    ScrollHandle(ScrollHandle),
+}
+
+impl ScrollbarSource {
+    pub fn metrics(&self, axis: ScrollAxis) -> Option<ScrollMetrics> {
+        match self {
+            Self::UniformList {
+                handle,
+                leading_inset,
+            } => ScrollMetrics::from_uniform_list_with_inset(handle, axis, *leading_inset),
+            Self::ScrollHandle(handle) => ScrollMetrics::from_scroll_handle(handle, axis),
+        }
     }
 }
 
@@ -157,12 +211,11 @@ pub fn scroll_offset_for_thumb_start(
 
 /// Computes the padded track bounds and thumb span for a scrollbar element.
 pub fn compute_scrollbar_layout(
-    handle: &UniformListScrollHandle,
+    source: &ScrollbarSource,
     axis: ScrollAxis,
-    leading_inset: f32,
     outer_bounds: Bounds<Pixels>,
 ) -> Option<ScrollbarLayout> {
-    let metrics = ScrollMetrics::from_uniform_list_with_inset(handle, axis, leading_inset)?;
+    let metrics = source.metrics(axis)?;
     let (track_bounds, track_len, min_thumb) = match axis {
         ScrollAxis::Vertical => {
             let h = (f32::from(outer_bounds.size.height) - TRACK_END_PADDING * 2.0).max(0.0);
@@ -356,6 +409,25 @@ pub fn set_uniform_list_axis_offset(
     state.base_handle.set_offset(current);
 }
 
+/// Applies a positive scroll offset along `axis` to a `ScrollHandle`, preserving the orthogonal axis.
+pub fn set_scroll_handle_axis_offset(
+    handle: &ScrollHandle,
+    axis: ScrollAxis,
+    positive_offset: f32,
+) {
+    let mut current = handle.offset();
+    let clamped = if positive_offset <= 0.0 {
+        0.0
+    } else {
+        -positive_offset
+    };
+    match axis {
+        ScrollAxis::Vertical => current.y = px(clamped),
+        ScrollAxis::Horizontal => current.x = px(clamped),
+    }
+    handle.set_offset(current);
+}
+
 /// Placement preference when revealing a target row in a uniform list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RevealStrategy {
@@ -519,15 +591,14 @@ pub fn reveal_uniform_list_row(
     }
 }
 
-/// Renders a zero-lag scrollbar canvas that reads scroll geometry after sibling `uniform_list` prepaint.
+/// Renders a zero-lag scrollbar canvas that reads scroll geometry after sibling list/container prepaint.
 ///
 /// For `ScrollAxis::Horizontal`, the hitbox uses `HitboxBehavior::BlockMouseExceptScroll` and is
 /// only inserted when horizontal overflow exists, so clicks pass cleanly through to rows when no
 /// horizontal scrollbar is visible.
 pub fn scrollbar_canvas(
-    scroll: UniformListScrollHandle,
+    source: ScrollbarSource,
     axis: ScrollAxis,
-    leading_inset: f32,
     track_state: ScrollbarTrackState,
     dragging: bool,
     theme: Theme,
@@ -537,7 +608,7 @@ pub fn scrollbar_canvas(
     let paint_state = track_state;
     canvas(
         move |bounds, window, _cx| {
-            let layout = compute_scrollbar_layout(&scroll, axis, leading_inset, bounds);
+            let layout = compute_scrollbar_layout(&source, axis, bounds);
             prepaint_state.layout.set(layout);
             if layout.is_some() {
                 let behavior = match axis {
@@ -662,6 +733,40 @@ pub fn scrollbar_canvas(
         },
     )
     .size_full()
+}
+
+/// Renders the vertical scrollbar rail container shared across log views and scrollable settings tables.
+#[allow(clippy::too_many_arguments)]
+pub fn vertical_scrollbar_rail(
+    source: ScrollbarSource,
+    track_state: ScrollbarTrackState,
+    dragging: bool,
+    with_left_border: bool,
+    width: f32,
+    debug_name: &'static str,
+    theme: Theme,
+    on_press: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static,
+) -> Div {
+    let bg = theme.panel;
+    let border = theme.border;
+    div()
+        .debug_selector(move || debug_name.into())
+        .relative()
+        .h_full()
+        .w(px(width))
+        .flex_shrink_0()
+        .bg(bg)
+        .when(with_left_border, |rail| {
+            rail.border_l_1().border_color(border)
+        })
+        .child(scrollbar_canvas(
+            source,
+            ScrollAxis::Vertical,
+            track_state,
+            dragging,
+            theme,
+            on_press,
+        ))
 }
 
 #[cfg(test)]
@@ -1023,5 +1128,28 @@ mod tests {
         assert_eq!(narrow_fallback.viewport, 800.0);
         assert_eq!(narrow_fallback.content, 1600.0);
         assert_eq!(narrow_fallback.max_offset, 800.0);
+    }
+
+    #[test]
+    fn scroll_handle_metrics_and_axis_offset_behave_consistently() {
+        let handle = ScrollHandle::new();
+        assert_eq!(
+            ScrollMetrics::from_scroll_handle(&handle, ScrollAxis::Vertical),
+            None
+        );
+        assert_eq!(
+            ScrollMetrics::from_scroll_handle(&handle, ScrollAxis::Horizontal),
+            None
+        );
+
+        handle.set_offset(point(px(-25.0), px(-40.0)));
+        set_scroll_handle_axis_offset(&handle, ScrollAxis::Vertical, 120.0);
+        assert_eq!(handle.offset(), point(px(-25.0), px(-120.0)));
+
+        set_scroll_handle_axis_offset(&handle, ScrollAxis::Horizontal, 80.0);
+        assert_eq!(handle.offset(), point(px(-80.0), px(-120.0)));
+
+        set_scroll_handle_axis_offset(&handle, ScrollAxis::Vertical, -10.0);
+        assert_eq!(handle.offset(), point(px(-80.0), px(0.0)));
     }
 }

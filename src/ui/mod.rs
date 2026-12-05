@@ -55,9 +55,9 @@ use resize::{
 };
 use scrollbar::{
     DEFAULT_SCROLLBAR_WIDTH, HORIZONTAL_BAR_HEIGHT, RevealOutcome, RevealStrategy, ScrollAxis,
-    ScrollbarTrackState, horizontal_scroll_step, resolve_track_press, reveal_uniform_list_row,
-    scroll_offset_for_drag, scrollbar_canvas, set_uniform_list_axis_offset,
-    step_uniform_list_axis_offset,
+    ScrollbarSource, ScrollbarTrackState, horizontal_scroll_step, resolve_track_press,
+    reveal_uniform_list_row, scroll_offset_for_drag, scrollbar_canvas,
+    set_uniform_list_axis_offset, step_uniform_list_axis_offset, vertical_scrollbar_rail,
 };
 use selectable_text::{RowLayoutCache, SelectableRowText, TextPressEvent};
 use serde::Deserialize;
@@ -5370,29 +5370,23 @@ impl Workspace {
         let dragging = self.scrollbar_drag.is_some_and(|drag| drag.id == id);
         let view = cx.entity().downgrade();
 
-        div()
-            .debug_selector(move || debug_name.into())
-            .relative()
-            .h_full()
-            .w(px(width))
-            .flex_shrink_0()
-            .bg(t.panel)
-            .when(with_left_border, |rail| {
-                rail.border_l_1().border_color(t.border)
-            })
-            .child(scrollbar_canvas(
-                scroll,
-                ScrollAxis::Vertical,
-                0.0,
-                track_state,
-                dragging,
-                t.clone(),
-                move |pos, window, cx| {
-                    let _ = view.update(cx, |this, cx| {
-                        this.handle_scrollbar_press(id, pos, window, cx);
-                    });
-                },
-            ))
+        vertical_scrollbar_rail(
+            ScrollbarSource::UniformList {
+                handle: scroll,
+                leading_inset: 0.0,
+            },
+            track_state,
+            dragging,
+            with_left_border,
+            width,
+            debug_name,
+            t.clone(),
+            move |pos, window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    this.handle_scrollbar_press(id, pos, window, cx);
+                });
+            },
+        )
     }
 
     fn render_horizontal_scrollbar(
@@ -5421,9 +5415,11 @@ impl Workspace {
             .right_0()
             .h(px(HORIZONTAL_BAR_HEIGHT))
             .child(scrollbar_canvas(
-                scroll,
+                ScrollbarSource::UniformList {
+                    handle: scroll,
+                    leading_inset: gutter_width,
+                },
                 ScrollAxis::Horizontal,
-                gutter_width,
                 track_state,
                 dragging,
                 self.theme.clone(),
@@ -23503,5 +23499,232 @@ mod tests {
         } else {
             assert!(scx.debug_bounds("windows-window-controls").is_none());
         }
+    }
+
+    #[gpui::test]
+    fn settings_table_scrollbars_render_and_scroll_in_patterns_keyboard_and_highlighting(
+        cx: &mut TestAppContext,
+    ) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+
+        // Seed enough presets (both patterns and snippets) to overflow Saved Patterns.
+        config.search.presets = (0..12)
+            .map(|i| nox::config::Preset {
+                name: format!("Preset {i}"),
+                pattern: if i % 2 == 0 {
+                    Some(format!("ERROR_{i}"))
+                } else {
+                    None
+                },
+                snippet: if i % 2 == 1 {
+                    Some(format!("req=${{1:id_{i}}}$0"))
+                } else {
+                    None
+                },
+                select_text: None,
+                mode: SearchMode::Regex,
+                highlight_match: true,
+                match_case: nox::config::PresetToggle::default(),
+                whole_word: nox::config::PresetToggle::default(),
+            })
+            .collect();
+
+        // Seed enough highlight rules to overflow Highlighting.
+        config.highlighting.rules = (0..18)
+            .map(|i| nox::config::HighlightRule {
+                name: format!("Rule {i}"),
+                pattern: format!("LEVEL_{i}"),
+                color: "#F38BA8".to_owned(),
+                case_sensitive: false,
+            })
+            .collect();
+
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let (view, ws_cx) =
+            cx.add_window_view(|window, cx| Workspace::new(config, vec![], window, cx));
+        ws_cx.run_until_parked();
+
+        view.update_in(ws_cx, |view, window, cx| {
+            view.command(Command::OpenSettings, window, cx);
+        });
+        ws_cx.run_until_parked();
+
+        let settings_handle = cx
+            .windows()
+            .into_iter()
+            .find_map(|w| w.downcast::<SettingsModal>())
+            .expect("SettingsModal window");
+        let mut scx = VisualTestContext::from_window(settings_handle.into(), cx);
+        scx.run_until_parked();
+
+        let assert_section_scrollbar_works =
+            |scx: &mut VisualTestContext,
+             nav_id: &'static str,
+             rows_scroll_id: &'static str,
+             vscroll_id: &'static str,
+             section_label: &str| {
+                let nav = scx
+                    .debug_bounds(nav_id)
+                    .unwrap_or_else(|| panic!("{section_label}: missing nav button {nav_id}"));
+                scx.simulate_click(nav.center(), Modifiers::none());
+                scx.run_until_parked();
+
+                let rows_bounds = scx.debug_bounds(rows_scroll_id).unwrap_or_else(|| {
+                    panic!("{section_label}: missing rows scroll {rows_scroll_id}")
+                });
+                let rail_bounds = scx.debug_bounds(vscroll_id).unwrap_or_else(|| {
+                    panic!("{section_label}: missing vscroll rail {vscroll_id}")
+                });
+
+                assert!(
+                    (f32::from(rail_bounds.size.width) - DEFAULT_SCROLLBAR_WIDTH).abs() <= 0.5,
+                    "{section_label}: expected rail width {DEFAULT_SCROLLBAR_WIDTH}, got {:?}",
+                    rail_bounds.size.width
+                );
+                assert!(
+                    (f32::from(rail_bounds.origin.x) - f32::from(rows_bounds.right())).abs() <= 0.5,
+                    "{section_label}: scrollbar rail ({rail_bounds:?}) should sit flush right of rows ({rows_bounds:?})"
+                );
+                assert!(
+                    (f32::from(rail_bounds.size.height) - f32::from(rows_bounds.size.height)).abs()
+                        <= 0.5,
+                    "{section_label}: scrollbar rail height should match rows scroll height"
+                );
+
+                let initial = settings_handle
+                    .read_with(scx, |modal, _| {
+                        assert!(!modal.is_table_scrollbar_dragging());
+                        assert_eq!(modal.table_scroll_offset().y, px(0.0));
+                        modal.table_vscroll_layout().unwrap_or_else(|| {
+                            panic!("{section_label}: expected overflowing layout")
+                        })
+                    })
+                    .unwrap();
+                assert!(
+                    initial.thumb.start.abs() < 0.5,
+                    "{section_label}: thumb should start at top, got {}",
+                    initial.thumb.start
+                );
+                assert!(
+                    initial.thumb.length < f32::from(initial.track_bounds.size.height),
+                    "{section_label}: thumb length should be shorter than track"
+                );
+
+                // Clicking the track below the thumb jumps the scroll position down.
+                let jump_point = point(
+                    initial.track_bounds.center().x,
+                    initial.track_bounds.origin.y
+                        + px(f32::from(initial.track_bounds.size.height) * 0.65),
+                );
+                scx.simulate_click(jump_point, Modifiers::none());
+                scx.run_until_parked();
+
+                let after_click = settings_handle
+                    .read_with(scx, |modal, _| {
+                        assert!(!modal.is_table_scrollbar_dragging());
+                        let offset_y = f32::from(modal.table_scroll_offset().y);
+                        assert!(
+                            offset_y < -10.0,
+                            "{section_label}: track click should scroll down, got {offset_y}"
+                        );
+                        modal
+                            .table_vscroll_layout()
+                            .expect("layout after track click")
+                    })
+                    .unwrap();
+                assert!(
+                    after_click.thumb.start > 5.0,
+                    "{section_label}: thumb should advance after track click, got {}",
+                    after_click.thumb.start
+                );
+
+                // Grabbing the thumb and dragging to the bottom scrolls to the end and clears drag on release.
+                let thumb_grab = point(
+                    after_click.track_bounds.center().x,
+                    after_click.track_bounds.origin.y
+                        + px(after_click.thumb.start + after_click.thumb.length * 0.5),
+                );
+                let drag_bottom = point(
+                    after_click.track_bounds.center().x,
+                    after_click.track_bounds.bottom(),
+                );
+                scx.simulate_mouse_down(thumb_grab, MouseButton::Left, Modifiers::none());
+                scx.run_until_parked();
+                settings_handle
+                    .read_with(scx, |modal, _| {
+                        assert!(
+                            modal.is_table_scrollbar_dragging(),
+                            "{section_label}: thumb press should start drag"
+                        );
+                    })
+                    .unwrap();
+
+                scx.simulate_mouse_move(drag_bottom, Some(MouseButton::Left), Modifiers::none());
+                scx.run_until_parked();
+                scx.simulate_mouse_up(drag_bottom, MouseButton::Left, Modifiers::none());
+                scx.run_until_parked();
+
+                settings_handle
+                    .read_with(scx, |modal, _| {
+                        assert!(
+                            !modal.is_table_scrollbar_dragging(),
+                            "{section_label}: mouse up should finish drag"
+                        );
+                        let layout = modal.table_vscroll_layout().expect("layout after drag");
+                        let end_gap = f32::from(layout.track_bounds.size.height)
+                            - (layout.thumb.start + layout.thumb.length);
+                        assert!(
+                            end_gap.abs() < 1.5,
+                            "{section_label}: thumb should reach bottom after drag, end_gap={end_gap}"
+                        );
+                    })
+                    .unwrap();
+            };
+
+        assert_section_scrollbar_works(
+            &mut scx,
+            "settings-nav-patterns",
+            "settings-patterns-rows-scroll",
+            "settings-patterns-vscroll",
+            "Saved Patterns",
+        );
+        assert_section_scrollbar_works(
+            &mut scx,
+            "settings-nav-highlighting",
+            "settings-hl-rows-scroll",
+            "settings-hl-vscroll",
+            "Highlighting",
+        );
+        assert_section_scrollbar_works(
+            &mut scx,
+            "settings-nav-keyboard",
+            "settings-kb-rows-scroll",
+            "settings-kb-vscroll",
+            "Keyboard",
+        );
+
+        // Filtering Keyboard to a single shortcut fits in the viewport: no thumb is painted.
+        let filter_bounds = scx
+            .debug_bounds("settings-kb-filter")
+            .expect("keyboard filter input");
+        scx.simulate_click(filter_bounds.center(), Modifiers::none());
+        scx.run_until_parked();
+        scx.simulate_input("open_about");
+        scx.run_until_parked();
+        settings_handle
+            .read_with(&scx, |modal, _| {
+                assert!(
+                    modal.table_vscroll_layout().is_none(),
+                    "keyboard scrollbar thumb should hide when filtered rows fit"
+                );
+            })
+            .unwrap();
+        assert!(scx.debug_bounds("settings-kb-vscroll").is_some());
     }
 }
