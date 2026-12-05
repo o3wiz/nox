@@ -40,6 +40,7 @@ const SIDEBAR_EXPANDED_WIDTH: f32 = 196.0;
 const SIDEBAR_COLLAPSED_WIDTH: f32 = 48.0;
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
 const HIGHLIGHT_COLOR_COL_WIDTH: Pixels = px(40.0);
+const ROW_ACTIONS_COL_WIDTH: Pixels = px(82.0);
 const COLOR_HEX_INPUT_WIDTH: Pixels = px(88.0);
 pub(super) const PRESET_SELECT_TEXT_WIDTH: Pixels = px(176.0);
 pub(super) const PRESET_SELECT_TEXT_PLACEHOLDER: &str = "Select text";
@@ -1814,6 +1815,24 @@ impl SettingsModal {
         cx.notify();
     }
 
+    fn move_binding(
+        &mut self,
+        index: usize,
+        target: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let len = self.config.keyboard.bindings.len();
+        if index >= len || target >= len || index == target {
+            return;
+        }
+        self.config.keyboard.bindings.swap(index, target);
+        self.refresh_theme(cx);
+        self.rebuild_section_fields(window, cx);
+        self.emit_change(ConfigSection::Keyboard, true, cx);
+        cx.notify();
+    }
+
     fn delete_binding(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.config.keyboard.bindings.len() {
             return;
@@ -2976,7 +2995,7 @@ impl SettingsModal {
             )
             .child(
                 div()
-                    .w(px(82.0))
+                    .w(ROW_ACTIONS_COL_WIDTH)
                     .flex_shrink_0()
                     .flex()
                     .justify_end()
@@ -3015,9 +3034,6 @@ impl SettingsModal {
             let tip_theme = t.clone();
             let tip_label = SharedString::from(format!("Pick highlight color · {}", rule.color));
             let case_tip_theme = t.clone();
-            let up_tip_theme = t.clone();
-            let down_tip_theme = t.clone();
-            let del_tip_theme = t.clone();
 
             let row = div()
                 .debug_selector(move || format!("settings-hl-row-{index}"))
@@ -3155,49 +3171,25 @@ impl SettingsModal {
                                 ),
                         )
                         .child(
-                            div()
-                                .w(px(82.0))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .gap_0p5()
-                                .child(self.render_row_action_button(
-                                    ("hl-up", index),
-                                    format!("settings-hl-up-{index}"),
-                                    Icon::ChevronUp,
-                                    "Move rule up",
-                                    is_first,
-                                    false,
-                                    up_tip_theme,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.move_highlight_rule(index, true, window, cx);
-                                    }),
-                                ))
-                                .child(self.render_row_action_button(
-                                    ("hl-down", index),
-                                    format!("settings-hl-down-{index}"),
-                                    Icon::ChevronDown,
-                                    "Move rule down",
-                                    is_last,
-                                    false,
-                                    down_tip_theme,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.move_highlight_rule(index, false, window, cx);
-                                    }),
-                                ))
-                                .child(self.render_row_action_button(
-                                    ("hl-del", index),
-                                    format!("settings-hl-delete-{index}"),
-                                    Icon::Trash,
-                                    "Delete rule",
-                                    false,
-                                    true,
-                                    del_tip_theme,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.delete_highlight_rule(index, window, cx);
-                                    }),
-                                )),
+                            self.render_reorder_delete_buttons(
+                                "hl",
+                                index,
+                                "rule",
+                                is_first,
+                                is_last,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.move_highlight_rule(index, true, window, cx);
+                                }),
+                                cx.listener(move |this, _, window, cx| {
+                                    this.move_highlight_rule(index, false, window, cx);
+                                }),
+                                cx.listener(move |this, _, window, cx| {
+                                    this.delete_highlight_rule(index, window, cx);
+                                }),
+                            )
+                            .w(ROW_ACTIONS_COL_WIDTH)
+                            .flex_shrink_0()
+                            .justify_end(),
                         ),
                 )
                 .when_some(pattern_err, |el, msg| {
@@ -3881,9 +3873,6 @@ impl SettingsModal {
             let hl_tip_theme = t.clone();
             let case_tip_theme = t.clone();
             let word_tip_theme = t.clone();
-            let up_tip_theme = t.clone();
-            let down_tip_theme = t.clone();
-            let del_tip_theme = t.clone();
 
             rows.push(
                 div()
@@ -3993,48 +3982,22 @@ impl SettingsModal {
                                     ),
                             )
                             .child(div().flex_1())
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_0p5()
-                                    .child(self.render_row_action_button(
-                                        ("preset-up", index),
-                                        format!("settings-preset-up-{index}"),
-                                        Icon::ChevronUp,
-                                        "Move preset up",
-                                        is_first,
-                                        false,
-                                        up_tip_theme,
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.move_preset(index, true, window, cx);
-                                        }),
-                                    ))
-                                    .child(self.render_row_action_button(
-                                        ("preset-down", index),
-                                        format!("settings-preset-down-{index}"),
-                                        Icon::ChevronDown,
-                                        "Move preset down",
-                                        is_last,
-                                        false,
-                                        down_tip_theme,
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.move_preset(index, false, window, cx);
-                                        }),
-                                    ))
-                                    .child(self.render_row_action_button(
-                                        ("preset-del", index),
-                                        format!("settings-preset-delete-{index}"),
-                                        Icon::Trash,
-                                        "Delete preset",
-                                        false,
-                                        true,
-                                        del_tip_theme,
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.delete_preset(index, window, cx);
-                                        }),
-                                    )),
-                            ),
+                            .child(self.render_reorder_delete_buttons(
+                                "preset",
+                                index,
+                                "preset",
+                                is_first,
+                                is_last,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.move_preset(index, true, window, cx);
+                                }),
+                                cx.listener(move |this, _, window, cx| {
+                                    this.move_preset(index, false, window, cx);
+                                }),
+                                cx.listener(move |this, _, window, cx| {
+                                    this.delete_preset(index, window, cx);
+                                }),
+                            )),
                     )
                     .child(
                         div()
@@ -5174,7 +5137,7 @@ impl SettingsModal {
             .child(div().flex_1().min_w_0().child("Action"))
             .child(div().w(px(164.0)).flex_shrink_0().child("Context"))
             .child(div().w(px(168.0)).flex_shrink_0().child("Key Sequence"))
-            .child(div().w(px(28.0)).flex_shrink_0());
+            .child(div().w(ROW_ACTIONS_COL_WIDTH).flex_shrink_0());
 
         let mut rows: Vec<AnyElement> = Vec::new();
         if filtered.is_empty() {
@@ -5190,12 +5153,13 @@ impl SettingsModal {
             );
         }
 
-        for (index, binding) in filtered {
+        for (pos, &(index, binding)) in filtered.iter().enumerate() {
+            let prev_index = pos.checked_sub(1).map(|p| filtered[p].0);
+            let next_index = filtered.get(pos + 1).map(|&(i, _)| i);
             let err = self
                 .field_errors
                 .get(&FieldKey::BindingKeys(index))
                 .cloned();
-            let tip_theme = t.clone();
             rows.push(
                 div()
                     .debug_selector(move || format!("settings-kb-row-{index}"))
@@ -5258,18 +5222,31 @@ impl SettingsModal {
                                 window,
                                 cx,
                             ))
-                            .child(self.render_row_action_button(
-                                ("kb-del", index),
-                                format!("settings-kb-delete-{index}"),
-                                Icon::Trash,
-                                "Delete binding",
-                                false,
-                                true,
-                                tip_theme,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.delete_binding(index, window, cx);
-                                }),
-                            )),
+                            .child(
+                                self.render_reorder_delete_buttons(
+                                    "kb",
+                                    index,
+                                    "binding",
+                                    prev_index.is_none(),
+                                    next_index.is_none(),
+                                    cx.listener(move |this, _, window, cx| {
+                                        if let Some(target) = prev_index {
+                                            this.move_binding(index, target, window, cx);
+                                        }
+                                    }),
+                                    cx.listener(move |this, _, window, cx| {
+                                        if let Some(target) = next_index {
+                                            this.move_binding(index, target, window, cx);
+                                        }
+                                    }),
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.delete_binding(index, window, cx);
+                                    }),
+                                )
+                                .w(ROW_ACTIONS_COL_WIDTH)
+                                .flex_shrink_0()
+                                .justify_end(),
+                            ),
                     )
                     .when_some(err, |el, msg| {
                         el.child(div().text_size(t.xs_size).text_color(t.danger).child(msg))
@@ -5300,18 +5277,67 @@ impl SettingsModal {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn render_reorder_delete_buttons(
+        &self,
+        prefix: &'static str,
+        index: usize,
+        item_label: &'static str,
+        up_disabled: bool,
+        down_disabled: bool,
+        on_up: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        on_down: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        on_delete: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap_0p5()
+            .child(self.render_row_action_button(
+                (SharedString::from(format!("{prefix}-up")), index),
+                format!("settings-{prefix}-up-{index}"),
+                Icon::ChevronUp,
+                format!("Move {item_label} up"),
+                up_disabled,
+                false,
+                self.theme.clone(),
+                on_up,
+            ))
+            .child(self.render_row_action_button(
+                (SharedString::from(format!("{prefix}-down")), index),
+                format!("settings-{prefix}-down-{index}"),
+                Icon::ChevronDown,
+                format!("Move {item_label} down"),
+                down_disabled,
+                false,
+                self.theme.clone(),
+                on_down,
+            ))
+            .child(self.render_row_action_button(
+                (SharedString::from(format!("{prefix}-del")), index),
+                format!("settings-{prefix}-delete-{index}"),
+                Icon::Trash,
+                format!("Delete {item_label}"),
+                false,
+                true,
+                self.theme.clone(),
+                on_delete,
+            ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_row_action_button(
         &self,
         id: impl Into<ElementId>,
         selector: String,
         icon: Icon,
-        tooltip: &'static str,
+        tooltip: impl Into<SharedString>,
         disabled: bool,
         danger: bool,
         tip_theme: Theme,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Stateful<Div> {
         let t = &self.theme;
+        let tooltip = tooltip.into();
         let fg = if disabled {
             t.muted.opacity(0.3)
         } else {
@@ -5335,7 +5361,7 @@ impl SettingsModal {
                 el.group_hover(group_name, move |s| s.text_color(hover_fg))
             }))
             .tooltip_show_delay(TOOLTIP_DELAY)
-            .tooltip(move |_, cx| Tooltip::view(tooltip, None, tip_theme.clone(), cx));
+            .tooltip(move |_, cx| Tooltip::view(tooltip.clone(), None, tip_theme.clone(), cx));
 
         if !disabled {
             btn = btn

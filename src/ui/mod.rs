@@ -23889,4 +23889,209 @@ mod tests {
             "Keyboard add",
         );
     }
+
+    #[gpui::test]
+    fn settings_keyboard_reorder_buttons_move_bindings_and_persist(cx: &mut TestAppContext) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        config.keyboard.bindings = vec![
+            nox::config::Binding {
+                keys: "secondary-,".to_owned(),
+                context: nox::config::KeyContext::Workspace,
+                action: Command::OpenSettings,
+            },
+            nox::config::Binding {
+                keys: "secondary-o".to_owned(),
+                context: nox::config::KeyContext::Workspace,
+                action: Command::Open,
+            },
+            nox::config::Binding {
+                keys: "secondary-q".to_owned(),
+                context: nox::config::KeyContext::Workspace,
+                action: Command::Quit,
+            },
+            nox::config::Binding {
+                keys: "secondary-;".to_owned(),
+                context: nox::config::KeyContext::Workspace,
+                action: Command::OpenSettings,
+            },
+        ];
+
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        let ws_handle = cx.add_window(|window, cx| {
+            Workspace::new_with_config_dir(config, Some(cfg_dir.clone()), vec![], window, cx)
+        });
+        ws_handle
+            .update(cx, |view, window, cx| {
+                view.command(Command::OpenSettings, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let settings_handle = cx
+            .windows()
+            .into_iter()
+            .find_map(|w| w.downcast::<SettingsModal>())
+            .expect("SettingsModal window");
+
+        let mut scx = VisualTestContext::from_window(settings_handle.into(), cx);
+        scx.run_until_parked();
+
+        let click = |scx: &mut VisualTestContext, id: &'static str| {
+            let bounds = scx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("expected element {id}"));
+            scx.simulate_click(bounds.center(), Modifiers::none());
+            scx.run_until_parked();
+        };
+
+        click(&mut scx, "settings-nav-keyboard");
+
+        // Boundary buttons are disabled no-ops on first and last rows.
+        click(&mut scx, "settings-kb-up-0");
+        click(&mut scx, "settings-kb-down-3");
+        ws_handle
+            .read_with(&scx, |view, _| {
+                let keys: Vec<&str> = view
+                    .config
+                    .keyboard
+                    .bindings
+                    .iter()
+                    .map(|b| b.keys.as_str())
+                    .collect();
+                assert_eq!(
+                    keys,
+                    vec!["secondary-,", "secondary-o", "secondary-q", "secondary-;"]
+                );
+            })
+            .unwrap();
+
+        // Move row 0 down below row 1, then move it back up.
+        click(&mut scx, "settings-kb-down-0");
+        ws_handle
+            .read_with(&scx, |view, _| {
+                let keys: Vec<&str> = view
+                    .config
+                    .keyboard
+                    .bindings
+                    .iter()
+                    .map(|b| b.keys.as_str())
+                    .collect();
+                assert_eq!(
+                    keys,
+                    vec!["secondary-o", "secondary-,", "secondary-q", "secondary-;"]
+                );
+            })
+            .unwrap();
+        let disk_after_down = Config::load(Some(&cfg_dir)).unwrap();
+        assert_eq!(disk_after_down.keyboard.bindings[0].keys, "secondary-o");
+        assert_eq!(disk_after_down.keyboard.bindings[1].keys, "secondary-,");
+
+        click(&mut scx, "settings-kb-up-1");
+        ws_handle
+            .read_with(&scx, |view, _| {
+                let keys: Vec<&str> = view
+                    .config
+                    .keyboard
+                    .bindings
+                    .iter()
+                    .map(|b| b.keys.as_str())
+                    .collect();
+                assert_eq!(
+                    keys,
+                    vec!["secondary-,", "secondary-o", "secondary-q", "secondary-;"]
+                );
+            })
+            .unwrap();
+
+        // Filter to the two `open_settings` bindings (indices 0 and 3):
+        // moving row 3 up swaps indices 0 and 3 without disturbing rows 1 and 2,
+        // and updates the primary shortcut displayed in tooltips live.
+        click(&mut scx, "settings-kb-filter");
+        scx.simulate_input("open_settings");
+        scx.run_until_parked();
+        assert!(scx.debug_bounds("settings-kb-row-0").is_some());
+        assert!(scx.debug_bounds("settings-kb-row-1").is_none());
+        assert!(scx.debug_bounds("settings-kb-row-2").is_none());
+        assert!(scx.debug_bounds("settings-kb-row-3").is_some());
+
+        // First visible row's Up and last visible row's Down are disabled no-ops.
+        click(&mut scx, "settings-kb-up-0");
+        click(&mut scx, "settings-kb-down-3");
+        ws_handle
+            .read_with(&scx, |view, _| {
+                assert_eq!(view.config.keyboard.bindings[0].keys, "secondary-,");
+                assert_eq!(view.config.keyboard.bindings[3].keys, "secondary-;");
+            })
+            .unwrap();
+
+        click(&mut scx, "settings-kb-up-3");
+        ws_handle
+            .read_with(&scx, |view, _| {
+                let keys: Vec<&str> = view
+                    .config
+                    .keyboard
+                    .bindings
+                    .iter()
+                    .map(|b| b.keys.as_str())
+                    .collect();
+                assert_eq!(
+                    keys,
+                    vec!["secondary-;", "secondary-o", "secondary-q", "secondary-,"]
+                );
+                #[cfg(target_os = "macos")]
+                assert_eq!(
+                    view.theme.shortcut(Command::OpenSettings).as_deref(),
+                    Some("⌘;")
+                );
+                #[cfg(not(target_os = "macos"))]
+                assert_eq!(
+                    view.theme.shortcut(Command::OpenSettings).as_deref(),
+                    Some("Ctrl+;")
+                );
+            })
+            .unwrap();
+        let disk_after_filtered = Config::load(Some(&cfg_dir)).unwrap();
+        assert_eq!(disk_after_filtered.keyboard.bindings[0].keys, "secondary-;");
+        assert_eq!(disk_after_filtered.keyboard.bindings[1].keys, "secondary-o");
+        assert_eq!(disk_after_filtered.keyboard.bindings[2].keys, "secondary-q");
+        assert_eq!(disk_after_filtered.keyboard.bindings[3].keys, "secondary-,");
+
+        // Filtering to a single match disables both Move Up and Move Down.
+        let select_all = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        click(&mut scx, "settings-kb-filter");
+        scx.simulate_keystrokes(select_all);
+        scx.simulate_input("quit");
+        scx.run_until_parked();
+        assert!(scx.debug_bounds("settings-kb-row-2").is_some());
+        assert!(scx.debug_bounds("settings-kb-row-0").is_none());
+        click(&mut scx, "settings-kb-up-2");
+        click(&mut scx, "settings-kb-down-2");
+        ws_handle
+            .read_with(&scx, |view, _| {
+                let keys: Vec<&str> = view
+                    .config
+                    .keyboard
+                    .bindings
+                    .iter()
+                    .map(|b| b.keys.as_str())
+                    .collect();
+                assert_eq!(
+                    keys,
+                    vec!["secondary-;", "secondary-o", "secondary-q", "secondary-,"]
+                );
+            })
+            .unwrap();
+    }
 }
