@@ -183,6 +183,39 @@ On a normal exit, Nox saves your open tabs, active queries, bookmarks, selected 
 
 Your last session restores automatically when Nox starts with no file arguments; passing files on the command line (or via OS open) opens those files instead. Override the state path with `NOX_STATE_DIR` or `files.state_file`, or toggle `save_session` / `restore_session` in `files.json`.
 
+## MCP server (AI agents)
+
+Nox includes a built-in, token-efficient [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server (`nox --mcp`) so AI coding agents can visually demonstrate log findings directly in Nox—opening files, applying filters, bookmarking or selecting key lines, adding temporary color highlights, jumping to a line, and displaying a short status summary in a single call. If Nox isn't open yet, it launches automatically.
+
+- **Claude Code**:
+  ```sh
+  claude mcp add nox -- nox --mcp
+  ```
+- **Codex CLI**:
+  ```sh
+  codex mcp add nox -- nox --mcp
+  ```
+- **Cursor / Antigravity / generic MCP JSON** (`mcp.json` / `mcp_config.json`):
+  ```json
+  {
+    "mcpServers": {
+      "nox": {
+        "command": "nox",
+        "args": ["--mcp"]
+      }
+    }
+  }
+  ```
+
+<details>
+<summary>Exposed tools (3 minimal tools)</summary>
+
+- `nox_show`: Open/focus a file and apply any combination of `query`, `mode`, `case_sensitive`, `whole_word`, `invert`, `highlight_matches`, `context_lines`, `mark` (`mark_mode`: `replace`/`add`/`remove`), `select_lines`, `line`, `highlights` (session-only regex color rules), `pane`, `results_height`, `follow`, and `status`.
+- `nox_state`: Compact snapshot of open tabs, active filter, bookmarks, and cursor line.
+- `nox_tab`: `switch`, `close`, `reload`, `clear` (reset filter/marks/highlights/status), or `export` visible results.
+
+</details>
+
 ## Good to know
 
 - **UTF-8 text**: Files are decoded as UTF-8 (invalid bytes appear as replacement characters).

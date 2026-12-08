@@ -10,6 +10,7 @@ const USAGE: &str = "\
 Nox — native log explorer
 
 Usage: nox [--config-dir DIR] [FILE | - ...]
+       nox --mcp [--config-dir DIR]
        nox --init-config DIR
        nox --migrate-config [DIR]
        nox --write-schemas DIR
@@ -17,6 +18,9 @@ Usage: nox [--config-dir DIR] [FILE | - ...]
        nox --version
 
 NOX_CONFIG_DIR selects a configuration directory. Missing files/fields use built-in defaults.
+--mcp runs the Nox Model Context Protocol (MCP) server over stdio so AI coding agents
+(Claude Code, Codex, Cursor, Antigravity, etc.) can filter, mark, highlight, and present
+log findings directly in Nox.
 --migrate-config adds missing config files/fields/keybindings and updates schemas in an existing
 configuration directory (default: $NOX_CONFIG_DIR, ~/.config/nox on macOS/Linux, or
 %APPDATA%/nox on Windows) without removing existing fields.
@@ -33,6 +37,9 @@ enum CliInput {
 enum CliAction {
     Help,
     Version,
+    Mcp {
+        directory: Option<PathBuf>,
+    },
     InitConfig(PathBuf),
     WriteSchemas(PathBuf),
     MigrateConfig {
@@ -62,11 +69,13 @@ fn parse_cli_args(
     let mut validate = false;
     let mut migrate = false;
     let mut migrate_dir = None;
+    let mut mcp = false;
 
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => return Ok(CliAction::Help),
             Some("--version" | "-V") => return Ok(CliAction::Version),
+            Some("--mcp") => mcp = true,
             Some("--config-dir") => {
                 directory = Some(PathBuf::from(
                     args.next().context("--config-dir requires a directory")?,
@@ -110,6 +119,15 @@ fn parse_cli_args(
             }
             _ => inputs.push(CliInput::File(PathBuf::from(arg))),
         }
+    }
+
+    if mcp {
+        ensure!(
+            !migrate && !validate,
+            "--mcp cannot be combined with --migrate-config or --check-config"
+        );
+        ensure!(inputs.is_empty(), "--mcp does not accept file arguments");
+        return Ok(CliAction::Mcp { directory });
     }
 
     if migrate {
@@ -165,6 +183,7 @@ fn start() -> Result<()> {
             println!("nox {}", nox::APP_VERSION);
             Ok(())
         }
+        CliAction::Mcp { directory } => nox::mcp::run_stdio(directory),
         CliAction::InitConfig(path) => {
             config::write_defaults(&path)?;
             println!("Created configuration in {}", path.display());
@@ -338,5 +357,22 @@ mod tests {
     #[test]
     fn rejects_dash_with_migrate_config() {
         assert!(parse_cli_args(os(&["--migrate-config", "-"]), None).is_err());
+    }
+
+    #[test]
+    fn parses_mcp_flag_and_rejects_incompatible_arguments() {
+        assert_eq!(
+            parse_cli_args(os(&["--mcp"]), None).unwrap(),
+            CliAction::Mcp { directory: None }
+        );
+        assert_eq!(
+            parse_cli_args(os(&["--mcp", "--config-dir", "cfg"]), None).unwrap(),
+            CliAction::Mcp {
+                directory: Some(PathBuf::from("cfg")),
+            }
+        );
+        assert!(parse_cli_args(os(&["--mcp", "app.log"]), None).is_err());
+        assert!(parse_cli_args(os(&["--mcp", "--check-config"]), None).is_err());
+        assert!(parse_cli_args(os(&["--mcp", "--migrate-config"]), None).is_err());
     }
 }
