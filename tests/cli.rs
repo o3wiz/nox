@@ -12,6 +12,7 @@ fn help_version_and_configuration_validation_do_not_require_a_window() {
     assert!(help.status.success());
     let help_stdout = String::from_utf8_lossy(&help.stdout);
     assert!(help_stdout.contains("--config-dir"));
+    assert!(help_stdout.contains("--mcp"));
     assert!(help_stdout.contains("--migrate-config"));
     assert!(help_stdout.contains("--version"));
     assert!(help_stdout.contains("[FILE | - ...]"));
@@ -436,4 +437,137 @@ fn check_config_handles_snippet_presets_exclusivity_and_select_text_warning() {
             "--check-config unexpectedly succeeded for {invalid}"
         );
     }
+}
+
+#[test]
+fn mcp_stdio_handshake_tools_list_and_ipc_round_trip() {
+    use nox::ipc::{IpcRequest, IpcResponse, IpcServer, ShowResponse, TabResponse};
+    use std::io::{BufRead, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("nox-test.sock");
+
+    // 1. Spawn `nox --mcp` with auto-launch disabled and no server running yet.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nox"))
+        .arg("--mcp")
+        .env("NOX_IPC_SOCKET", &socket)
+        .env("NOX_MCP_NO_LAUNCH", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    fn send_and_read(
+        stdin: &mut impl Write,
+        stdout: &mut impl BufRead,
+        msg: &str,
+    ) -> serde_json::Value {
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(line.trim()).unwrap()
+    }
+
+    // Initialize + initialized notification.
+    let init = send_and_read(
+        &mut stdin,
+        &mut stdout,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"cli-test","version":"1.0"}}}"#,
+    );
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(init["result"]["serverInfo"]["name"], "nox");
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    // tools/list returns the minimal 3-tool surface.
+    let listed = send_and_read(
+        &mut stdin,
+        &mut stdout,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+    );
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 3);
+
+    // nox_state when Nox GUI is not running returns {"running":false}.
+    let offline = send_and_read(
+        &mut stdin,
+        &mut stdout,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nox_state","arguments":{}}}"#,
+    );
+    assert_eq!(
+        offline["result"]["content"][0]["text"],
+        r#"{"running":false}"#
+    );
+
+    // 2. Start a real local IPC server and verify live nox_show + nox_tab round-trips.
+    let (server, rx) = IpcServer::bind(socket.clone()).unwrap();
+    let worker = std::thread::spawn(move || {
+        let first = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        match first.request {
+            IpcRequest::Show(req) => {
+                assert_eq!(req.query.as_deref(), Some("ERROR"));
+                assert_eq!(req.mark, Some(vec![10, 20]));
+                let _ = first.reply.send(IpcResponse::Show(ShowResponse {
+                    tab: 0,
+                    file: "demo.log".into(),
+                    lines: 100,
+                    matches: Some(5),
+                    visible: Some(7),
+                    marks: 2,
+                    line: Some(10),
+                    ..Default::default()
+                }));
+            }
+            other => panic!("Unexpected first IPC request: {other:?}"),
+        }
+
+        let second = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        match second.request {
+            IpcRequest::Tab(_) => {
+                let _ = second.reply.send(IpcResponse::Tab(TabResponse {
+                    ok: true,
+                    tab: Some(0),
+                    tabs: Some(1),
+                    ..Default::default()
+                }));
+            }
+            other => panic!("Unexpected second IPC request: {other:?}"),
+        }
+    });
+
+    let show = send_and_read(
+        &mut stdin,
+        &mut stdout,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nox_show","arguments":{"query":"ERROR","mark":[10,20],"line":10}}}"#,
+    );
+    let show_payload: serde_json::Value =
+        serde_json::from_str(show["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(show_payload["file"], "demo.log");
+    assert_eq!(show_payload["matches"], 5);
+    assert_eq!(show_payload["marks"], 2);
+
+    let tab = send_and_read(
+        &mut stdin,
+        &mut stdout,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"nox_tab","arguments":{"action":"clear"}}}"#,
+    );
+    let tab_payload: serde_json::Value =
+        serde_json::from_str(tab["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(tab_payload["ok"], true);
+
+    worker.join().unwrap();
+    drop(server);
+    drop(stdin);
+
+    let status = child.wait().unwrap();
+    assert!(status.success(), "nox --mcp did not exit cleanly on EOF");
 }

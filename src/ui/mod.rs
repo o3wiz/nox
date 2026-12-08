@@ -28,6 +28,10 @@ use nox::{
         SearchMode,
     },
     fuzzy::{self, HistoryMatch, PresetMatch},
+    ipc::{
+        self, IpcRequest, IpcResponse, IpcServer, MarkMode, PaneTarget, ShowRequest, ShowResponse,
+        StateResponse, TabAction, TabRequest, TabResponse, TabSummary,
+    },
     logfile::{LogFile, Stamp},
     path_complete::{
         CompletionResult, PathCompletion, complete_path, ensure_trailing_separator, home_dir,
@@ -279,6 +283,7 @@ struct Tab {
     query: String,
     options: SearchConfig,
     highlight_regex: Option<Regex>,
+    ephemeral_highlights: Vec<(Regex, u32)>,
     results: SearchResults,
     bookmarks: BTreeSet<usize>,
     selected: usize,
@@ -313,6 +318,7 @@ impl Tab {
             query: String::new(),
             options,
             highlight_regex: None,
+            ephemeral_highlights: Vec::new(),
             results: SearchResults::default(),
             bookmarks: BTreeSet::new(),
             selected: 0,
@@ -471,6 +477,20 @@ struct SharedAppConfig {
 }
 
 impl Global for SharedAppConfig {}
+
+struct IpcServerGuard {
+    _server: IpcServer,
+}
+
+impl Global for IpcServerGuard {}
+
+struct PendingIpcShow {
+    tab_id: usize,
+    select_lines: Option<(usize, usize)>,
+    jump_line: Option<usize>,
+    reply: Sender<IpcResponse>,
+    deadline: Instant,
+}
 
 #[derive(Default)]
 struct SettingsWindowState {
@@ -736,6 +756,7 @@ pub struct Workspace {
     recent: Vec<PathBuf>,
     show_files: bool,
     header_click_armed: bool,
+    pending_ipc_shows: Vec<PendingIpcShow>,
     #[cfg(test)]
     header_zoom_count: usize,
     #[cfg(test)]
@@ -1083,6 +1104,7 @@ impl Workspace {
             recent,
             show_files: false,
             header_click_armed: false,
+            pending_ipc_shows: Vec::new(),
             #[cfg(test)]
             header_zoom_count: 0,
             #[cfg(test)]
@@ -1465,6 +1487,7 @@ impl Workspace {
         tab.sync_highlight_regex();
         tab.results = SearchResults::default();
         tab.bookmarks.clear();
+        tab.ephemeral_highlights.clear();
         tab.selected = 0;
         tab.main_selection = LineSelection::single(0);
         tab.result_selection = LineSelection::empty();
@@ -1670,6 +1693,7 @@ impl Workspace {
                 tab.result_text_selection = None;
             }
         }
+        self.flush_pending_ipc_shows(cx);
         cx.notify();
     }
 
@@ -1851,8 +1875,513 @@ impl Workspace {
                 }
             }
         }
+        if self.flush_pending_ipc_shows(cx) {
+            changed = true;
+        }
         if changed {
             cx.notify();
+        }
+    }
+
+    fn build_show_response(&self, tab_index: usize) -> ShowResponse {
+        let tab = &self.tabs[tab_index];
+        let lines = tab.log.as_ref().map_or(0, |log| log.len());
+        let has_query = !tab.query.is_empty();
+        let has_visible = has_query || !tab.results.visible.is_empty();
+        ShowResponse {
+            tab: tab_index,
+            file: tab.label(),
+            lines,
+            matches: has_query.then_some(tab.results.matches.len()),
+            visible: has_visible.then_some(tab.results.visible.len()),
+            marks: tab.bookmarks.len(),
+            line: (lines > 0).then_some(tab.selected + 1),
+            truncated: tab.results.limited,
+            loading: tab.loading,
+            searching: tab.searching,
+            error: tab.error.clone(),
+        }
+    }
+
+    fn apply_ipc_selection_and_reveal(
+        tab: &mut Tab,
+        select_lines: Option<(usize, usize)>,
+        jump_line: Option<usize>,
+        line_height: f32,
+        surrounding_lines: usize,
+    ) {
+        let Some(log) = &tab.log else {
+            return;
+        };
+        let len = log.len();
+        if len == 0 {
+            return;
+        }
+        if let Some((start, end)) = select_lines {
+            let s = start.min(len - 1);
+            let e = end.min(len - 1);
+            tab.main_selection.select_single(s);
+            if e != s {
+                tab.main_selection.extend_to(e);
+            }
+            let focus_row = jump_line.map_or(s, |line| line.min(len - 1));
+            tab.selected = focus_row;
+            tab.main_text_selection = None;
+            tab.follow = false;
+            Self::reveal_main_row_in_tab(
+                tab,
+                focus_row,
+                line_height,
+                surrounding_lines,
+                RevealStrategy::Center,
+            );
+        } else if let Some(target) = jump_line {
+            let row = target.min(len - 1);
+            tab.selected = row;
+            tab.main_selection.select_single(row);
+            tab.main_text_selection = None;
+            tab.follow = false;
+            Self::reveal_main_row_in_tab(
+                tab,
+                row,
+                line_height,
+                surrounding_lines,
+                RevealStrategy::Center,
+            );
+        }
+    }
+
+    fn flush_pending_ipc_shows(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.pending_ipc_shows.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let line_height = self.zoom_metrics().line_height;
+        let surrounding_lines = self.config.viewer.cursor_surrounding_lines;
+        let mut remaining = Vec::with_capacity(self.pending_ipc_shows.len());
+        let mut changed = false;
+
+        for pending in std::mem::take(&mut self.pending_ipc_shows) {
+            let Some(tab_index) = self.tabs.iter().position(|tab| tab.id == pending.tab_id) else {
+                let _ = pending
+                    .reply
+                    .send(IpcResponse::error("Target tab was closed"));
+                continue;
+            };
+            let ready = {
+                let tab = &self.tabs[tab_index];
+                (!tab.loading && !tab.searching) || now >= pending.deadline
+            };
+            if ready {
+                if self.tabs[tab_index].log.is_some()
+                    && (pending.select_lines.is_some() || pending.jump_line.is_some())
+                {
+                    Self::apply_ipc_selection_and_reveal(
+                        &mut self.tabs[tab_index],
+                        pending.select_lines,
+                        pending.jump_line,
+                        line_height,
+                        surrounding_lines,
+                    );
+                    changed = true;
+                }
+                let response = self.build_show_response(tab_index);
+                let _ = pending.reply.send(IpcResponse::Show(response));
+            } else {
+                remaining.push(pending);
+            }
+        }
+        self.pending_ipc_shows = remaining;
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
+    fn resolve_ipc_tab_index(
+        &self,
+        index: Option<usize>,
+        path: Option<&str>,
+    ) -> Result<usize, String> {
+        if self.tabs.is_empty() {
+            return Err("No open tabs in Nox".to_owned());
+        }
+        if let Some(idx) = index {
+            if idx < self.tabs.len() {
+                return Ok(idx);
+            }
+            return Err(format!(
+                "Tab index {idx} out of range (open tabs: {})",
+                self.tabs.len()
+            ));
+        }
+        if let Some(raw) = path {
+            let requested = PathBuf::from(raw);
+            let canonical = requested.canonicalize().ok();
+            if let Some(pos) = self.tabs.iter().position(|tab| {
+                !tab.is_stdin()
+                    && (canonical.as_ref().is_some_and(|c| &tab.path == c) || tab.path == requested)
+            }) {
+                return Ok(pos);
+            }
+            if let Some(pos) = self
+                .tabs
+                .iter()
+                .position(|tab| tab.label() == raw || tab.path.to_string_lossy().ends_with(raw))
+            {
+                return Ok(pos);
+            }
+            return Err(format!("No open tab matching {raw:?}"));
+        }
+        Ok(self.active)
+    }
+
+    fn handle_ipc_request(
+        &mut self,
+        request: IpcRequest,
+        reply: Sender<IpcResponse>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match request {
+            IpcRequest::Show(req) => self.handle_ipc_show(req, reply, window, cx),
+            IpcRequest::State => {
+                let _ = reply.send(IpcResponse::State(self.handle_ipc_state()));
+            }
+            IpcRequest::Tab(req) => {
+                let response = self.handle_ipc_tab(req, window, cx);
+                let _ = reply.send(response);
+            }
+        }
+    }
+
+    fn handle_ipc_state(&self) -> StateResponse {
+        let tabs = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| {
+                let lines = tab.log.as_ref().map_or(0, |log| log.len());
+                let has_query = !tab.query.is_empty();
+                TabSummary {
+                    i,
+                    path: tab.tooltip(),
+                    lines,
+                    query: tab.query.clone(),
+                    mode: has_query.then_some(tab.options.mode),
+                    matches: has_query.then_some(tab.results.matches.len()),
+                    marks: tab.bookmarks.iter().map(|&line| line + 1).collect(),
+                    line: (lines > 0).then_some(tab.selected + 1),
+                    highlights: tab.ephemeral_highlights.len(),
+                    follow: tab.follow,
+                    error: tab.error.clone(),
+                }
+            })
+            .collect();
+        StateResponse {
+            running: true,
+            active: (!self.tabs.is_empty()).then_some(self.active),
+            tabs,
+        }
+    }
+
+    fn handle_ipc_show(
+        &mut self,
+        req: ShowRequest,
+        reply: Sender<IpcResponse>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = req.validate() {
+            let _ = reply.send(IpcResponse::error(err.to_string()));
+            return;
+        }
+
+        let compiled_highlights = match &req.highlights {
+            Some(specs) => {
+                let mut compiled = Vec::with_capacity(specs.len());
+                for spec in specs {
+                    match spec.compile() {
+                        Ok(entry) => compiled.push(entry),
+                        Err(err) => {
+                            let _ = reply.send(IpcResponse::error(err.to_string()));
+                            return;
+                        }
+                    }
+                }
+                Some(compiled)
+            }
+            None => None,
+        };
+
+        if let Some(raw_path) = &req.path {
+            let path = PathBuf::from(raw_path);
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => {
+                    self.open(path, cx);
+                }
+                Ok(_) => {
+                    let _ = reply.send(IpcResponse::error(format!(
+                        "{} is not a regular file",
+                        path.display()
+                    )));
+                    return;
+                }
+                Err(err) => {
+                    let _ = reply.send(IpcResponse::error(format!(
+                        "Cannot open {}: {err}",
+                        path.display()
+                    )));
+                    return;
+                }
+            }
+        } else if self.tabs.is_empty() {
+            let _ = reply.send(IpcResponse::error(
+                "No open tab in Nox; pass \"path\" to open a log file",
+            ));
+            return;
+        }
+
+        let tab_index = self.active;
+        let tab_id = self.tabs[tab_index].id;
+        let line_height = self.zoom_metrics().line_height;
+        let surrounding_lines = self.config.viewer.cursor_surrounding_lines;
+
+        let mut search_dirty = false;
+        let mut marks_dirty = false;
+
+        if let Some(query) = &req.query {
+            self.set_search_input_silently(query, None, cx);
+            self.tabs[tab_index].query = query.clone();
+            search_dirty = true;
+        }
+
+        {
+            let tab = &mut self.tabs[tab_index];
+            if let Some(mode) = req.mode
+                && tab.options.mode != mode
+            {
+                tab.options.mode = mode;
+                search_dirty = true;
+            }
+            if let Some(cs) = req.case_sensitive
+                && tab.options.case_sensitive != cs
+            {
+                tab.options.case_sensitive = cs;
+                search_dirty = true;
+            }
+            if let Some(ww) = req.whole_word
+                && tab.options.whole_word != ww
+            {
+                tab.options.whole_word = ww;
+                search_dirty = true;
+            }
+            if let Some(inv) = req.invert
+                && tab.options.invert != inv
+            {
+                tab.options.invert = inv;
+                search_dirty = true;
+            }
+            if let Some(hm) = req.highlight_matches {
+                tab.options.highlight_matches = hm;
+            }
+            if let Some(ctx_lines) = req.context_lines
+                && tab.options.context_lines != ctx_lines
+            {
+                tab.options.context_lines = ctx_lines;
+                search_dirty = true;
+            }
+            if search_dirty {
+                tab.sync_highlight_regex();
+            }
+
+            if let Some(marks) = &req.mark {
+                let zero_based: Vec<usize> = marks.iter().map(|&line| line - 1).collect();
+                match req.mark_mode.unwrap_or(MarkMode::Replace) {
+                    MarkMode::Replace => {
+                        tab.bookmarks = zero_based.into_iter().collect();
+                    }
+                    MarkMode::Add => {
+                        tab.bookmarks.extend(zero_based);
+                    }
+                    MarkMode::Remove => {
+                        for line in zero_based {
+                            tab.bookmarks.remove(&line);
+                        }
+                    }
+                }
+                if let Some(log) = &tab.log {
+                    let len = log.len();
+                    tab.bookmarks.retain(|&line| line < len);
+                }
+                marks_dirty = true;
+            }
+
+            if let Some(highlights) = compiled_highlights {
+                tab.ephemeral_highlights = highlights;
+            }
+
+            if let Some(follow) = req.follow {
+                tab.follow = follow;
+                if follow {
+                    tab.pending_main_reveal = None;
+                    tab.scroll.scroll_to_bottom();
+                }
+            }
+        }
+
+        let select_lines = req.select_lines.map(|[a, b]| (a.min(b) - 1, a.max(b) - 1));
+        let jump_line = req.line.map(|line| line - 1);
+
+        if let Some(height) = req.results_height {
+            let (min_h, max_h) = self.results_height_bounds(window);
+            let clamped = height.clamp(min_h, max_h);
+            self.resize_motion.cancel();
+            self.results_height = clamped;
+            self.target_results_height = clamped;
+            self.sync_focus_for_visibility(window, cx);
+        }
+
+        if let Some(status_text) = &req.status {
+            self.status = if status_text.is_empty() {
+                None
+            } else {
+                Some(StatusMessage::success(status_text.clone()))
+            };
+        }
+
+        if let Some(pane) = req.pane {
+            let target = match pane {
+                PaneTarget::Main => Pane::Main,
+                PaneTarget::Results => Pane::Results,
+            };
+            self.focus_visible_pane(target, window, cx);
+        }
+
+        if self.tabs[tab_index].log.is_some() {
+            if select_lines.is_some() || jump_line.is_some() {
+                Self::apply_ipc_selection_and_reveal(
+                    &mut self.tabs[tab_index],
+                    select_lines,
+                    jump_line,
+                    line_height,
+                    surrounding_lines,
+                );
+            }
+            if search_dirty {
+                self.start_search(tab_index, cx);
+            } else if marks_dirty {
+                self.refresh_bookmarks(tab_index, cx);
+            }
+        } else if let Some(target) = jump_line.or_else(|| select_lines.map(|(s, _)| s)) {
+            self.tabs[tab_index].selected = target;
+            self.tabs[tab_index].follow = false;
+        }
+
+        cx.activate(true);
+        cx.notify();
+
+        let waiting = self.tabs[tab_index].loading || self.tabs[tab_index].searching;
+        if waiting {
+            self.pending_ipc_shows.push(PendingIpcShow {
+                tab_id,
+                select_lines,
+                jump_line,
+                reply,
+                deadline: Instant::now() + Duration::from_millis(2500),
+            });
+        } else {
+            let response = self.build_show_response(tab_index);
+            let _ = reply.send(IpcResponse::Show(response));
+        }
+    }
+
+    fn handle_ipc_tab(
+        &mut self,
+        req: TabRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> IpcResponse {
+        let idx = match self.resolve_ipc_tab_index(req.index, req.path.as_deref()) {
+            Ok(idx) => idx,
+            Err(err) => return IpcResponse::error(err),
+        };
+
+        match req.action {
+            TabAction::Switch => {
+                self.switch(idx, cx);
+                cx.activate(true);
+                IpcResponse::Tab(TabResponse {
+                    ok: true,
+                    tab: Some(self.active),
+                    tabs: Some(self.tabs.len()),
+                    ..Default::default()
+                })
+            }
+            TabAction::Close => {
+                self.close_tab_at(idx, cx);
+                if self.tabs.is_empty() {
+                    self.focus.focus(window, cx);
+                }
+                IpcResponse::Tab(TabResponse {
+                    ok: true,
+                    tab: (!self.tabs.is_empty()).then_some(self.active),
+                    tabs: Some(self.tabs.len()),
+                    ..Default::default()
+                })
+            }
+            TabAction::Reload => {
+                self.load(idx);
+                cx.notify();
+                IpcResponse::Tab(TabResponse {
+                    ok: true,
+                    tab: Some(idx),
+                    tabs: Some(self.tabs.len()),
+                    ..Default::default()
+                })
+            }
+            TabAction::Clear => {
+                if idx == self.active {
+                    self.set_search_input_silently("", None, cx);
+                }
+                {
+                    let tab = &mut self.tabs[idx];
+                    tab.query.clear();
+                    tab.bookmarks.clear();
+                    tab.ephemeral_highlights.clear();
+                    tab.sync_highlight_regex();
+                }
+                self.status = None;
+                self.start_search(idx, cx);
+                cx.notify();
+                IpcResponse::Tab(TabResponse {
+                    ok: true,
+                    tab: Some(idx),
+                    tabs: Some(self.tabs.len()),
+                    ..Default::default()
+                })
+            }
+            TabAction::Export => {
+                let Some(dest_str) = req.destination.as_deref().filter(|s| !s.trim().is_empty())
+                else {
+                    return IpcResponse::error("Export requires a non-empty \"destination\" path");
+                };
+                let Some(log) = self.tabs[idx].log.clone() else {
+                    return IpcResponse::error("Tab is still loading; cannot export yet");
+                };
+                let indices = self.tabs[idx].results.visible.clone();
+                let dest = PathBuf::from(dest_str);
+                match log.export(&indices, &dest) {
+                    Ok(()) => IpcResponse::Tab(TabResponse {
+                        ok: true,
+                        tab: Some(idx),
+                        exported: Some(dest.display().to_string()),
+                        lines: Some(indices.len()),
+                        ..Default::default()
+                    }),
+                    Err(err) => IpcResponse::error(format!("Export failed: {err}")),
+                }
+            }
         }
     }
 
@@ -5490,9 +6019,10 @@ impl Workspace {
                     highlight_regex,
                     search_mode,
                 );
-                let text_color: Hsla = self
-                    .highlights
+                let text_color: Hsla = tab
+                    .ephemeral_highlights
                     .iter()
+                    .chain(self.highlights.iter())
                     .find(|(pattern, _)| pattern.is_match(&text))
                     .map(|(_, color)| rgb_to_hsla(rgb(*color)))
                     .unwrap_or(t.foreground);
@@ -9538,6 +10068,51 @@ pub fn run(
                 }) {
                     eprintln!("Cannot open window: {error}");
                     cx.quit();
+                    return;
+                }
+                match IpcServer::bind(ipc::default_endpoint_path()) {
+                    Ok((server, ipc_rx)) => {
+                        cx.set_global(IpcServerGuard { _server: server });
+                        cx.spawn(async move |cx| {
+                            loop {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(20))
+                                    .await;
+                                while let Ok(incoming) = ipc_rx.try_recv() {
+                                    cx.update(|cx| {
+                                        let target = cx
+                                            .windows()
+                                            .into_iter()
+                                            .filter_map(|win| win.downcast::<Workspace>())
+                                            .max_by_key(|ws| {
+                                                ws.update(cx, |_, window, _| {
+                                                    u8::from(window.is_window_active())
+                                                })
+                                                .unwrap_or(0)
+                                            });
+                                        if let Some(ws) = target {
+                                            let _ = ws.update(cx, |workspace, window, cx| {
+                                                workspace.handle_ipc_request(
+                                                    incoming.request,
+                                                    incoming.reply,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        } else {
+                                            let _ = incoming.reply.send(IpcResponse::error(
+                                                "No active Nox workspace window",
+                                            ));
+                                        }
+                                    });
+                                }
+                            }
+                        })
+                        .detach();
+                    }
+                    Err(error) => {
+                        eprintln!("nox: warning: IPC disabled ({error:#})");
+                    }
                 }
                 cx.activate(true);
             });
@@ -24093,5 +24668,258 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn ipc_show_filters_marks_highlights_selects_and_reports_state(cx: &mut TestAppContext) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("finding.log");
+        std::fs::write(
+            &path,
+            "INFO startup\nWARN retrying req-42\nERROR timeout req-42\nINFO recovered\nERROR fatal req-99\n",
+        )
+        .unwrap();
+        let log = Arc::new(LogFile::open(&path, &AtomicBool::new(false)).unwrap());
+        let (view, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(config, vec![path.clone()], window, cx));
+        view.update(cx, |view, _| {
+            view.tabs[0].log = Some(log);
+            view.tabs[0].loading = false;
+        });
+
+        let (reply_tx, reply_rx) = mpsc::channel();
+        view.update_in(cx, |view, window, cx| {
+            view.handle_ipc_request(
+                IpcRequest::Show(ShowRequest {
+                    query: Some("ERROR".into()),
+                    mode: Some(SearchMode::Regex),
+                    context_lines: Some(1),
+                    mark: Some(vec![2, 3]),
+                    mark_mode: Some(MarkMode::Replace),
+                    select_lines: Some([2, 4]),
+                    line: Some(3),
+                    highlights: Some(vec![nox::ipc::HighlightSpec {
+                        pattern: "req-42".into(),
+                        color: "#89DCEB".into(),
+                        case_sensitive: false,
+                    }]),
+                    results_height: Some(320.0),
+                    status: Some("Timeout cascade on req-42".into()),
+                    ..Default::default()
+                }),
+                reply_tx,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let response = reply_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        match response {
+            IpcResponse::Show(show) => {
+                assert_eq!(show.tab, 0);
+                assert_eq!(show.file, "finding.log");
+                assert_eq!(show.lines, 5);
+                assert_eq!(show.matches, Some(2));
+                assert_eq!(show.marks, 2);
+                assert_eq!(show.line, Some(3));
+                assert!(!show.loading);
+                assert!(!show.searching);
+                assert!(show.error.is_none());
+            }
+            other => panic!("Expected Show response, got {other:?}"),
+        }
+
+        // Verify live workspace state and nox_state snapshot.
+        let (state_tx, state_rx) = mpsc::channel();
+        view.update_in(cx, |view, window, cx| {
+            assert_eq!(view.tabs[0].main_selection.ranges(), &[(1, 3)]);
+            assert_eq!(view.tabs[0].ephemeral_highlights.len(), 1);
+            assert_eq!(
+                view.status.as_ref().map(|s| s.text.as_str()),
+                Some("Timeout cascade on req-42")
+            );
+            view.handle_ipc_request(IpcRequest::State, state_tx, window, cx);
+        });
+        match state_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            IpcResponse::State(state) => {
+                assert!(state.running);
+                assert_eq!(state.active, Some(0));
+                assert_eq!(state.tabs.len(), 1);
+                assert_eq!(state.tabs[0].query, "ERROR");
+                assert_eq!(state.tabs[0].marks, vec![2, 3]);
+                assert_eq!(state.tabs[0].line, Some(3));
+                assert_eq!(state.tabs[0].highlights, 1);
+            }
+            other => panic!("Expected State response, got {other:?}"),
+        }
+
+        // Add and remove marks incrementally.
+        let (add_tx, add_rx) = mpsc::channel();
+        view.update_in(cx, |view, window, cx| {
+            view.handle_ipc_request(
+                IpcRequest::Show(ShowRequest {
+                    mark: Some(vec![5]),
+                    mark_mode: Some(MarkMode::Add),
+                    ..Default::default()
+                }),
+                add_tx,
+                window,
+                cx,
+            );
+        });
+        match add_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            IpcResponse::Show(show) => assert_eq!(show.marks, 3),
+            other => panic!("Expected Show response, got {other:?}"),
+        }
+
+        // Clear resets query, bookmarks, ephemeral highlights, and status.
+        let (clear_tx, clear_rx) = mpsc::channel();
+        view.update_in(cx, |view, window, cx| {
+            view.handle_ipc_request(
+                IpcRequest::Tab(TabRequest {
+                    action: TabAction::Clear,
+                    index: Some(0),
+                    path: None,
+                    destination: None,
+                }),
+                clear_tx,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        match clear_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            IpcResponse::Tab(tab_resp) => assert!(tab_resp.ok),
+            other => panic!("Expected Tab response, got {other:?}"),
+        }
+        view.read_with(cx, |view, cx| {
+            assert!(view.tabs[0].query.is_empty());
+            assert!(view.input.read(cx).as_str().is_empty());
+            assert!(view.tabs[0].bookmarks.is_empty());
+            assert!(view.tabs[0].ephemeral_highlights.is_empty());
+            assert!(view.status.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn ipc_tab_exports_switches_and_closes(cx: &mut TestAppContext) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let path_a = directory.path().join("a.log");
+        let path_b = directory.path().join("b.log");
+        std::fs::write(&path_a, "INFO a1\nERROR a2\n").unwrap();
+        std::fs::write(&path_b, "INFO b1\n").unwrap();
+        let log_a = Arc::new(LogFile::open(&path_a, &AtomicBool::new(false)).unwrap());
+        let log_b = Arc::new(LogFile::open(&path_b, &AtomicBool::new(false)).unwrap());
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new(config, vec![path_a.clone(), path_b.clone()], window, cx)
+        });
+        view.update(cx, |view, _| {
+            view.tabs[0].log = Some(log_a);
+            view.tabs[0].loading = false;
+            view.tabs[1].log = Some(log_b);
+            view.tabs[1].loading = false;
+        });
+
+        // Switch to tab 0 by filename.
+        let (sw_tx, sw_rx) = mpsc::channel();
+        view.update_in(cx, |view, window, cx| {
+            view.handle_ipc_request(
+                IpcRequest::Tab(TabRequest {
+                    action: TabAction::Switch,
+                    index: None,
+                    path: Some("a.log".into()),
+                    destination: None,
+                }),
+                sw_tx,
+                window,
+                cx,
+            );
+        });
+        match sw_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            IpcResponse::Tab(resp) => {
+                assert!(resp.ok);
+                assert_eq!(resp.tab, Some(0));
+            }
+            other => panic!("Expected Tab response, got {other:?}"),
+        }
+
+        // Filter a.log and export visible results.
+        let (show_tx, show_rx) = mpsc::channel();
+        view.update_in(cx, |view, window, cx| {
+            view.handle_ipc_request(
+                IpcRequest::Show(ShowRequest {
+                    query: Some("ERROR".into()),
+                    ..Default::default()
+                }),
+                show_tx,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let _ = show_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let export_path = directory.path().join("out.log");
+        let (exp_tx, exp_rx) = mpsc::channel();
+        view.update_in(cx, |view, window, cx| {
+            view.handle_ipc_request(
+                IpcRequest::Tab(TabRequest {
+                    action: TabAction::Export,
+                    index: Some(0),
+                    path: None,
+                    destination: Some(export_path.display().to_string()),
+                }),
+                exp_tx,
+                window,
+                cx,
+            );
+        });
+        match exp_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            IpcResponse::Tab(resp) => {
+                assert!(resp.ok);
+                assert_eq!(resp.lines, Some(1));
+            }
+            other => panic!("Expected Tab export response, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&export_path).unwrap(), "ERROR a2\n");
+
+        // Close tab 0 leaves 1 tab remaining.
+        let (close_tx, close_rx) = mpsc::channel();
+        view.update_in(cx, |view, window, cx| {
+            view.handle_ipc_request(
+                IpcRequest::Tab(TabRequest {
+                    action: TabAction::Close,
+                    index: Some(0),
+                    path: None,
+                    destination: None,
+                }),
+                close_tx,
+                window,
+                cx,
+            );
+        });
+        match close_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            IpcResponse::Tab(resp) => {
+                assert!(resp.ok);
+                assert_eq!(resp.tabs, Some(1));
+            }
+            other => panic!("Expected Tab close response, got {other:?}"),
+        }
     }
 }
