@@ -9,6 +9,7 @@ A fast, native GPU-accelerated log explorer written in Rust with [GPUI Community
 - **Split view**: Browse the full file on top and filtered search results below, with a clickable match overview along the side.
 - **Fast on large files**: Background indexing and searching with virtualized rendering for both panes.
 - **Built for daily log work**: Multiple tabs, regex & literal search, saved patterns & snippets, syntax highlighting, bookmarks, live tailing, and session restore.
+- **AI agent integration (MCP)**: Built-in MCP server (`nox --mcp`) so coding agents can open logs, filter, highlight, bookmark, and pinpoint findings directly in Nox.
 
 ```sh
 nox fixtures/demo.log
@@ -182,6 +183,85 @@ On a normal exit, Nox saves your open tabs, active queries, bookmarks, selected 
 - **Windows**: `%LOCALAPPDATA%/nox/session.json`
 
 Your last session restores automatically when Nox starts with no file arguments; passing files on the command line (or via OS open) opens those files instead. Override the state path with `NOX_STATE_DIR` or `files.state_file`, or toggle `save_session` / `restore_session` in `files.json`.
+
+## MCP server (AI agents)
+
+Nox includes a built-in, token-efficient [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server (`nox --mcp`) so AI coding agents can visually demonstrate log findings directly inside Nox—opening files, applying filters, bookmarking or selecting key lines, adding temporary color highlights, jumping to a line, and showing a status summary in a single call.
+
+### Installing the MCP server
+
+First install Nox (see [Installation](#installation)) and confirm the CLI works with `nox --version`. Then register `nox --mcp` in your AI client:
+
+- **Claude Code**:
+  ```sh
+  claude mcp add nox -- nox --mcp
+  ```
+- **Codex CLI**:
+  ```sh
+  codex mcp add nox -- nox --mcp
+  ```
+- **Cursor / Antigravity / Claude Desktop / generic MCP JSON** (`mcp.json` / `mcp_config.json`):
+  ```json
+  {
+    "mcpServers": {
+      "nox": {
+        "command": "nox",
+        "args": ["--mcp"]
+      }
+    }
+  }
+  ```
+
+- **If `nox` isn't on `PATH` (or conflicts with Python `nox`)**: Replace `nox` in the command above with the full binary path—for example, `/Applications/Nox.app/Contents/MacOS/nox` on macOS (when installed from the `.dmg` or alongside Homebrew's Python `nox` formula) or `C:\path\to\nox.exe` on Windows.
+- **Custom config directory**: Pass `--config-dir DIR` after `--mcp` (for example, `["--mcp", "--config-dir", "/path/to/config"]`) or set `NOX_CONFIG_DIR`.
+
+### Using the MCP server
+
+You don't need to run `nox --mcp` manually in a terminal—once configured, your AI client starts and communicates with it over stdio automatically.
+
+- **Auto-connect & auto-launch**: Calls update your already-open Nox window immediately; if Nox isn't open yet, `nox_show` launches it automatically.
+- **Non-destructive presentation**: Temporary highlights and status banners stay session-only and never overwrite your saved `highlighting.json`.
+- **Example prompts to try with your agent**:
+  - *"Open `server.log` in Nox, filter for `ERROR|timeout`, bookmark the failing requests, and jump to the first failure."*
+  - *"Highlight `payment-svc` in cyan and `504` in red in the active Nox tab, and select lines 410–425."*
+  - *"Check what I currently have open in Nox, then export the visible results to `errors.log`."*
+  - *"Clear the filter, bookmarks, and temporary highlights in Nox."*
+
+<details>
+<summary>MCP tools reference (<code>nox_show</code>, <code>nox_state</code>, <code>nox_tab</code>)</summary>
+
+- **`nox_show`**: Open or focus a log file (or act on the active tab when `path` is omitted) and update the view in one call:
+  - **Search & filter**: `query` (`""` clears), `mode` (`"regex"` / `"literal"`), `case_sensitive`, `whole_word`, `invert`, `highlight_matches`, `context_lines` (`0`–`100`).
+  - **Navigation & emphasis**: `line` (1-based jump line), `select_lines` (`[start, end]`, 1-based), `mark` (1-based line numbers; `[]` clears), `mark_mode` (`"replace"`, `"add"`, or `"remove"`), `highlights` (session-only `{ pattern, color, case_sensitive? }` regex rules with `#RRGGBB` colors; `[]` clears).
+  - **Layout & status**: `pane` (`"main"` / `"results"`), `results_height` (`0`–`1200`), `follow` (live tailing), `status` (banner text; `""` clears).
+- **`nox_state`**: Read-only snapshot of whether Nox is running, open tabs, active filters, bookmarks, and cursor lines (does not auto-launch Nox).
+- **`nox_tab`**: Manage a tab (targeted by `index`, `path`, or the active tab) with `action`: `"switch"`, `"close"`, `"reload"`, `"clear"` (resets filter, bookmarks, temporary highlights, and status banner), or `"export"` (writes visible results to a new `destination` file).
+
+Example `nox_show` call:
+
+```json
+{
+  "path": "/var/log/app.log",
+  "query": "ERROR|timeout",
+  "mode": "regex",
+  "mark": [42, 108],
+  "line": 42,
+  "highlights": [{ "pattern": "req-7", "color": "#89DCEB" }],
+  "status": "2 timeout errors found for req-7"
+}
+```
+
+</details>
+
+<details>
+<summary>MCP CLI options & environment variables</summary>
+
+- `nox --mcp [--config-dir DIR]`: Run the MCP stdio server (cannot be combined with file arguments, `--check-config`, or `--migrate-config`).
+- `NOX_CONFIG_DIR`: Config directory used if Nox auto-launches (`--config-dir` takes precedence).
+- `NOX_MCP_NO_LAUNCH=1`: Disable auto-launching the Nox GUI when no Nox window is running (`1`, `true`, or `yes`).
+- `NOX_IPC_SOCKET`: Override the local IPC socket (macOS/Linux) or discovery file path (Windows) used to reach a running Nox instance.
+
+</details>
 
 ## Good to know
 

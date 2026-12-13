@@ -1,6 +1,8 @@
 pub mod config;
 pub mod fuzzy;
+pub mod ipc;
 pub mod logfile;
+pub mod mcp;
 pub mod path_complete;
 pub mod search;
 pub mod selection;
