@@ -56,7 +56,9 @@ use nox::{
 use regex::Regex;
 use resize::{
     FILE_PATH_BAR_HEIGHT, RESIZE_SASH_HEIGHT, ResizeDirection, ResizeMotion, ResultsResizeDrag,
-    height_for_drag, is_main_hidden, is_results_hidden, results_height_bounds,
+    SEARCH_BAR_BOTTOM_PADDING, SEARCH_BAR_CONTROL_HEIGHT, SEARCH_BAR_HEIGHT,
+    SEARCH_BAR_TOP_PADDING, height_for_drag, is_main_hidden, is_results_hidden,
+    results_height_bounds,
 };
 use scrollbar::{
     DEFAULT_SCROLLBAR_WIDTH, HORIZONTAL_BAR_HEIGHT, RevealOutcome, RevealStrategy, ScrollAxis,
@@ -8942,10 +8944,11 @@ impl Workspace {
         .inset_0();
 
         let search_box = div()
+            .debug_selector(|| "search-box".into())
             .relative()
             .flex_1()
             .min_w(px(160.))
-            .h(px(34.))
+            .h(px(SEARCH_BAR_CONTROL_HEIGHT))
             .pl_2p5()
             .pr_1()
             .rounded_md()
@@ -9327,7 +9330,7 @@ impl Workspace {
                 this.submit_search(window, cx);
             }))
             .flex_shrink_0()
-            .h(px(34.))
+            .h(px(SEARCH_BAR_CONTROL_HEIGHT))
             .pl_2()
             .pr_1()
             .rounded_md()
@@ -9483,7 +9486,10 @@ impl Workspace {
             .child(clear_range_slot);
 
         let mut bar = div()
-            .h(px(44.))
+            .debug_selector(|| "search-bar".into())
+            .h(px(SEARCH_BAR_HEIGHT))
+            .pt(px(SEARCH_BAR_TOP_PADDING))
+            .pb(px(SEARCH_BAR_BOTTOM_PADDING))
             .flex_shrink_0()
             .bg(t.panel)
             .px_3()
@@ -9935,6 +9941,7 @@ impl Render for Workspace {
 
             let results_header =
                 div()
+                    .debug_selector(|| "results-header".into())
                     .h(px(30.))
                     .px_3()
                     .flex_shrink_0()
@@ -13657,6 +13664,65 @@ mod tests {
                 "clicking file path bar chrome while main is hidden should keep filter pane focused"
             );
         });
+    }
+
+    #[gpui::test]
+    fn search_bar_bottom_padding_balances_resize_sash_above(cx: &mut TestAppContext) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("sample.log");
+        std::fs::write(&file, "INFO hello\nERROR world\n").unwrap();
+
+        let (view, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(config, vec![file], window, cx));
+        wait_for_tab_loaded(&view, 0, cx);
+
+        let sash = cx
+            .debug_bounds("results-resize-sash")
+            .expect("resize sash should render");
+        let search_bar = cx
+            .debug_bounds("search-bar")
+            .expect("search bar should render");
+        let search_box = cx
+            .debug_bounds("search-box")
+            .expect("search box should render");
+        let line_range = cx
+            .debug_bounds("search-line-range")
+            .expect("line range box should render");
+        let results_header = cx
+            .debug_bounds("results-header")
+            .expect("results header should render");
+
+        assert_eq!(search_bar.size.height, px(SEARCH_BAR_HEIGHT));
+        assert_eq!(search_box.size.height, px(SEARCH_BAR_CONTROL_HEIGHT));
+        assert_eq!(line_range.size.height, px(SEARCH_BAR_CONTROL_HEIGHT));
+
+        // The resize sash owns a 1px top border plus 7px of panel background seamlessly above
+        // the search bar; the search bar's bottom padding must match the full panel band above
+        // the search controls before the results header's 1px top border.
+        let inner_top_pad = search_box.origin.y - search_bar.origin.y;
+        let visible_above = search_box.origin.y - (sash.origin.y + px(1.0));
+        let visible_below = results_header.origin.y - search_box.bottom();
+
+        assert!(
+            visible_below > inner_top_pad,
+            "search bar bottom padding ({visible_below:?}) should exceed inner top padding ({inner_top_pad:?}) to offset the resize sash"
+        );
+        assert!(
+            (visible_above - visible_below).abs() <= px(0.5),
+            "visible panel space above ({visible_above:?}) and below ({visible_below:?}) search box should match"
+        );
+        assert!(
+            (search_box.origin.y - line_range.origin.y).abs() <= px(0.5),
+            "search controls should stay vertically aligned"
+        );
     }
 
     #[gpui::test]
