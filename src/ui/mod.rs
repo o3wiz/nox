@@ -4475,6 +4475,14 @@ impl Workspace {
                 self.set_search_line_bound_from_log(false, window, cx);
                 return;
             }
+            Command::FocusSearchStartLine => {
+                self.focus_start_line_input(window, cx);
+                return;
+            }
+            Command::FocusSearchEndLine => {
+                self.focus_end_line_input(window, cx);
+                return;
+            }
             Command::MoveToLineStart
             | Command::MoveToLineEnd
             | Command::SelectToLineStart
@@ -5197,26 +5205,34 @@ impl Workspace {
         cx.notify();
     }
 
-    fn focus_start_line_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_line_input.update(cx, |input, cx| {
+    fn focus_line_range_input(
+        &mut self,
+        is_start: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        self.on_line_range_input_focus(cx);
+        let target = if is_start {
+            &self.start_line_input
+        } else {
+            &self.end_line_input
+        };
+        target.update(cx, |input, cx| {
             input.select_document(cx);
         });
-        self.start_line_input
-            .read(cx)
-            .focus_handle(cx)
-            .focus(window, cx);
+        target.read(cx).focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 
+    fn focus_start_line_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_line_range_input(true, window, cx);
+    }
+
     fn focus_end_line_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.end_line_input.update(cx, |input, cx| {
-            input.select_document(cx);
-        });
-        self.end_line_input
-            .read(cx)
-            .focus_handle(cx)
-            .focus(window, cx);
-        cx.notify();
+        self.focus_line_range_input(false, window, cx);
     }
 
     fn set_search_line_bound_from_log(
@@ -9289,10 +9305,10 @@ impl Workspace {
         let start_tip_label: SharedString = start_tip_text.into();
         let end_tip_label: SharedString = end_tip_text.into();
         let start_tip_shortcut = (!start_invalid)
-            .then(|| t.shortcut(Command::SetSearchStartLine))
+            .then(|| t.shortcut(Command::FocusSearchStartLine))
             .flatten();
         let end_tip_shortcut = (!end_invalid)
-            .then(|| t.shortcut(Command::SetSearchEndLine))
+            .then(|| t.shortcut(Command::FocusSearchEndLine))
             .flatten();
         let start_tip_theme = t.clone();
         let end_tip_theme = t.clone();
@@ -27899,6 +27915,201 @@ mod tests {
                 view.search_apply_button_state(cx),
                 (ButtonTone::Disabled, None)
             );
+        });
+    }
+
+    #[gpui::test]
+    fn workspace_shortcuts_focus_search_start_and_end_line_inputs(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let log_path = directory.path().join("app.log");
+        std::fs::write(
+            &log_path,
+            concat!(
+                "ERROR line 1\n",
+                "INFO line 2\n",
+                "ERROR line 3\n",
+                "ERROR line 4\n",
+                "INFO line 5\n",
+                "ERROR line 6\n",
+            ),
+        )
+        .unwrap();
+
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        config.search.mode = SearchMode::Literal;
+
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let focus_start_key = if cfg!(target_os = "macos") {
+            "cmd-alt-s"
+        } else {
+            "ctrl-alt-s"
+        };
+        let focus_end_key = if cfg!(target_os = "macos") {
+            "cmd-alt-e"
+        } else {
+            "ctrl-alt-e"
+        };
+        let expected_start_shortcut = if cfg!(target_os = "macos") {
+            "⌘⌥S"
+        } else {
+            "Ctrl+Alt+S"
+        };
+        let expected_end_shortcut = if cfg!(target_os = "macos") {
+            "⌘⌥E"
+        } else {
+            "Ctrl+Alt+E"
+        };
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new(config.clone(), vec![log_path.clone()], window, cx)
+        });
+        wait_for_tab_loaded(&view, 0, cx);
+
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.theme
+                    .shortcut(Command::FocusSearchStartLine)
+                    .as_deref(),
+                Some(expected_start_shortcut)
+            );
+            assert_eq!(
+                view.theme.shortcut(Command::FocusSearchEndLine).as_deref(),
+                Some(expected_end_shortcut)
+            );
+        });
+
+        // Start with an active query and focus in the main log pane.
+        view.update_in(cx, |view, window, cx| {
+            view.set_search_input_silently("ERROR", None, cx);
+            view.command(Command::Search, window, cx);
+            view.focus_pane(Pane::Main, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs[0].results.matches, vec![0, 2, 3, 5]);
+        });
+
+        // Pressing secondary-alt-s from the log pane focuses Start; typing and pressing Enter filters.
+        cx.simulate_keystrokes(focus_start_key);
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.start_line_input_focused(window, cx));
+            assert!(!view.end_line_input_focused(window, cx));
+        });
+        cx.simulate_input("3");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.tabs[0].line_range,
+                SearchLineRange {
+                    start: Some(3),
+                    end: None,
+                }
+            );
+            assert_eq!(view.tabs[0].results.matches, vec![2, 3, 5]);
+        });
+
+        // From Search with search history open, secondary-alt-e dismisses history and focuses End.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+            view.open_search_history(true, cx);
+            assert!(view.show_search_history);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(focus_end_key);
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.end_line_input_focused(window, cx));
+            assert!(!view.show_search_history);
+        });
+        cx.simulate_input("4");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.tabs[0].line_range,
+                SearchLineRange {
+                    start: Some(3),
+                    end: Some(4),
+                }
+            );
+            assert_eq!(view.tabs[0].results.matches, vec![2, 3]);
+        });
+
+        // Re-focusing Start selects its existing value so typing replaces it cleanly.
+        cx.simulate_keystrokes(focus_start_key);
+        cx.run_until_parked();
+        cx.simulate_input("2");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.start_line_input.read(cx).as_str(), "2");
+        });
+
+        // Triggering from GoTo, Presets, and FilePath overlays dismisses them and focuses the field.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::GoToLine, window, cx);
+            assert!(view.show_goto);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(focus_end_key);
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(!view.show_goto);
+            assert!(view.end_line_input_focused(window, cx));
+        });
+
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::TogglePresets, window, cx);
+            assert!(view.show_presets);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(focus_start_key);
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(!view.show_presets);
+            assert!(view.start_line_input_focused(window, cx));
+        });
+
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusFilePath, window, cx);
+            assert!(view.path_input_focused(window, cx));
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(focus_end_key);
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(!view.path_input_focused(window, cx));
+            assert!(view.end_line_input_focused(window, cx));
+        });
+
+        // Pressing Escape returns focus to the log pane.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(!view.end_line_input_focused(window, cx));
+            assert!(!view.start_line_input_focused(window, cx));
+        });
+
+        // On the empty welcome screen (no open tabs), both shortcuts are safe no-ops.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::CloseTab, window, cx);
+            assert!(view.tabs.is_empty());
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(focus_start_key);
+        cx.simulate_keystrokes(focus_end_key);
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(!view.start_line_input_focused(window, cx));
+            assert!(!view.end_line_input_focused(window, cx));
+            assert!(view.focus.is_focused(window));
         });
     }
 }

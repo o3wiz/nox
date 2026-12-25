@@ -72,6 +72,16 @@
       "context": "Workspace"
     },
     {
+      "keys": "secondary-alt-s",
+      "action": "focus_search_start_line",
+      "context": "Workspace"
+    },
+    {
+      "keys": "secondary-alt-e",
+      "action": "focus_search_end_line",
+      "context": "Workspace"
+    },
+    {
       "keys": "secondary-p",
       "action": "toggle_presets",
       "context": "Workspace"
