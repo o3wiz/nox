@@ -289,6 +289,38 @@ enum WindowLaunch {
     },
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct ExecutedSearch {
+    query: String,
+    mode: SearchMode,
+    case_sensitive: bool,
+    whole_word: bool,
+    invert: bool,
+    line_range: SearchLineRange,
+}
+
+impl ExecutedSearch {
+    fn new(query: String, options: &SearchConfig, line_range: SearchLineRange) -> Self {
+        Self {
+            query,
+            mode: options.mode,
+            case_sensitive: options.case_sensitive,
+            whole_word: options.whole_word,
+            invert: options.invert,
+            line_range,
+        }
+    }
+
+    fn matches(&self, query: &str, options: &SearchConfig, line_range: SearchLineRange) -> bool {
+        self.query == query
+            && self.mode == options.mode
+            && self.case_sensitive == options.case_sensitive
+            && self.whole_word == options.whole_word
+            && self.invert == options.invert
+            && self.line_range == line_range
+    }
+}
+
 struct Tab {
     id: usize,
     path: PathBuf,
@@ -307,6 +339,7 @@ struct Tab {
     line_range: SearchLineRange,
     start_line_draft: String,
     end_line_draft: String,
+    last_searched: Option<ExecutedSearch>,
     options: SearchConfig,
     highlight_regex: Option<Regex>,
     ephemeral_highlights: Vec<(Regex, u32)>,
@@ -345,6 +378,7 @@ impl Tab {
             line_range: SearchLineRange::default(),
             start_line_draft: String::new(),
             end_line_draft: String::new(),
+            last_searched: None,
             options,
             highlight_regex: None,
             ephemeral_highlights: Vec::new(),
@@ -385,6 +419,7 @@ impl Tab {
         };
         self.start_line_draft = self.line_range.start_text();
         self.end_line_draft = self.line_range.end_text();
+        self.last_searched = None;
         self.options = saved.options;
         self.sync_highlight_regex();
         self.bookmarks = saved.bookmarks;
@@ -452,6 +487,12 @@ impl Tab {
 
     fn show_searching_indicator(&self) -> bool {
         self.searching_visible && !self.query.is_empty()
+    }
+
+    fn matches_last_search(&self, query: &str, line_range: SearchLineRange) -> bool {
+        self.last_searched
+            .as_ref()
+            .is_some_and(|last| last.matches(query, &self.options, line_range))
     }
 
     fn sync_highlight_regex(&mut self) {
@@ -1611,6 +1652,7 @@ impl Workspace {
         if let Some(range) = current_range {
             tab.line_range = range;
         }
+        tab.last_searched = None;
         tab.sync_highlight_regex();
         tab.results = SearchResults::default();
         tab.bookmarks.clear();
@@ -1711,6 +1753,7 @@ impl Workspace {
             BTreeSet::new()
         };
         if tab.query.is_empty() {
+            tab.last_searched = None;
             tab.clear_searching();
             let (visible, widest_row) =
                 search::visible_rows(&log, &[], tab.options.context_lines, &marks);
@@ -1739,6 +1782,11 @@ impl Workspace {
             cx.notify();
             return;
         }
+        tab.last_searched = Some(ExecutedSearch::new(
+            tab.query.clone(),
+            &tab.options,
+            tab.line_range,
+        ));
         tab.searching = true;
         tab.searching_since = Some(Instant::now());
         tab.searching_visible = false;
@@ -1881,9 +1929,8 @@ impl Workspace {
         }
         if has_query {
             self.start_search(self.active, cx);
-        } else {
-            cx.notify();
         }
+        cx.notify();
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
@@ -2503,6 +2550,7 @@ impl Workspace {
                     tab.line_range = SearchLineRange::default();
                     tab.start_line_draft.clear();
                     tab.end_line_draft.clear();
+                    tab.last_searched = None;
                     tab.bookmarks.clear();
                     tab.ephemeral_highlights.clear();
                     tab.sync_highlight_regex();
@@ -5438,6 +5486,7 @@ impl Workspace {
             if self.search_input_focused(window, cx) {
                 self.refresh_search_history_for_typing(cx);
             }
+            cx.notify();
             return;
         }
         let has_ime_marked = self
@@ -5796,15 +5845,59 @@ impl Workspace {
         tone: ButtonTone,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        icon_button(
+        let disabled = tone == ButtonTone::Disabled;
+        let btn = icon_button(
             id,
             icon,
             tooltip,
-            self.theme.shortcut(command),
+            (!disabled).then(|| self.theme.shortcut(command)).flatten(),
             tone,
             &self.theme,
-        )
-        .on_click(cx.listener(move |this, _, window, cx| this.command(command, window, cx)))
+        );
+        if disabled {
+            btn
+        } else {
+            btn.on_click(cx.listener(move |this, _, window, cx| this.command(command, window, cx)))
+        }
+    }
+
+    fn search_apply_button_state_for(
+        &self,
+        input: &str,
+        range_validation: &Result<SearchLineRange, LineRangeError>,
+    ) -> (ButtonTone, Option<SharedString>) {
+        if input.is_empty() {
+            return (ButtonTone::Disabled, Some("Enter a search term".into()));
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return (ButtonTone::Disabled, Some("No log loaded".into()));
+        };
+        if tab.log.is_none() {
+            let tooltip = if tab.loading {
+                "Opening file…"
+            } else {
+                "No log loaded"
+            };
+            return (ButtonTone::Disabled, Some(tooltip.into()));
+        }
+        let line_range = match range_validation {
+            Ok(range) => *range,
+            Err(error) => return (ButtonTone::Disabled, Some(error.to_string().into())),
+        };
+        if tab.matches_last_search(input, line_range) {
+            (ButtonTone::Disabled, None)
+        } else {
+            (ButtonTone::Primary, Some("Apply search".into()))
+        }
+    }
+
+    #[cfg(test)]
+    fn search_apply_button_state(&self, cx: &App) -> (ButtonTone, Option<SharedString>) {
+        let input = self.input.read(cx).as_str();
+        let start_raw = self.start_line_input.read(cx).as_str();
+        let end_raw = self.end_line_input.read(cx).as_str();
+        let range_validation = SearchLineRange::parse(start_raw, end_raw);
+        self.search_apply_button_state_for(input, &range_validation)
     }
 
     fn scrollbar_state(&self, id: ScrollbarId) -> &ScrollbarTrackState {
@@ -9200,6 +9293,8 @@ impl Workspace {
             .flatten();
         let start_tip_theme = t.clone();
         let end_tip_theme = t.clone();
+        let (search_tone, search_tooltip) =
+            self.search_apply_button_state_for(&current_input, &range_validation);
 
         let clear_range_slot = div()
             .debug_selector(|| "clear-search-range-slot".into())
@@ -9434,9 +9529,9 @@ impl Workspace {
                 self.cmd_icon(
                     "search",
                     Icon::ArrowRight,
-                    "Apply search",
+                    search_tooltip.unwrap_or_default(),
                     Command::Search,
-                    ButtonTone::Primary,
+                    search_tone,
                     cx,
                 )
                 .debug_selector(|| "search-apply".into()),
@@ -26570,6 +26665,1174 @@ mod tests {
             assert_eq!(view.start_line_input.read(cx).as_str(), "");
             assert_eq!(view.end_line_input.read(cx).as_str(), "");
             assert_eq!(view.tabs[1].line_range, SearchLineRange::default());
+        });
+    }
+
+    #[test]
+    fn executed_search_matches_query_and_effective_search_options_only() {
+        let base = Config::defaults().search;
+        let range = SearchLineRange {
+            start: Some(2),
+            end: Some(10),
+        };
+        let executed = ExecutedSearch::new("ERROR".into(), &base, range);
+
+        assert!(executed.matches("ERROR", &base, range));
+        assert!(!executed.matches("WARN", &base, range));
+        assert!(!executed.matches("", &base, range));
+
+        let mut changed_mode = base.clone();
+        changed_mode.mode = if base.mode == SearchMode::Regex {
+            SearchMode::Literal
+        } else {
+            SearchMode::Regex
+        };
+        assert!(!executed.matches("ERROR", &changed_mode, range));
+
+        let mut changed_case = base.clone();
+        changed_case.case_sensitive = !base.case_sensitive;
+        assert!(!executed.matches("ERROR", &changed_case, range));
+
+        let mut changed_word = base.clone();
+        changed_word.whole_word = !base.whole_word;
+        assert!(!executed.matches("ERROR", &changed_word, range));
+
+        let mut changed_invert = base.clone();
+        changed_invert.invert = !base.invert;
+        assert!(!executed.matches("ERROR", &changed_invert, range));
+
+        // Changing start or end line limits invalidates the applied search.
+        assert!(!executed.matches(
+            "ERROR",
+            &base,
+            SearchLineRange {
+                start: Some(3),
+                end: Some(10),
+            }
+        ));
+        assert!(!executed.matches(
+            "ERROR",
+            &base,
+            SearchLineRange {
+                start: Some(2),
+                end: Some(11),
+            }
+        ));
+        assert!(!executed.matches(
+            "ERROR",
+            &base,
+            SearchLineRange {
+                start: Some(2),
+                end: None,
+            }
+        ));
+        assert!(!executed.matches("ERROR", &base, SearchLineRange::default()));
+
+        // Visual-only highlighting and unrelated config fields do not invalidate the applied search.
+        let mut changed_visual = base.clone();
+        changed_visual.highlight_matches = !base.highlight_matches;
+        changed_visual.context_lines = base.context_lines.saturating_add(2);
+        assert!(executed.matches("ERROR", &changed_visual, range));
+    }
+
+    #[gpui::test]
+    fn search_apply_button_reflects_searchable_state_and_ignores_inactive_clicks(
+        cx: &mut TestAppContext,
+    ) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        config.search.presets.push(config::Preset {
+            name: "Snippet Error".into(),
+            pattern: None,
+            snippet: Some("${1:ERROR}".into()),
+            mode: SearchMode::Regex,
+            highlight_match: true,
+            match_case: PresetToggle::Leave,
+            whole_word: PresetToggle::Leave,
+            select_text: None,
+        });
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let path_a = directory.path().join("a.log");
+        let path_b = directory.path().join("b.log");
+        std::fs::write(
+            &path_a,
+            "INFO boot\nERROR timeout\nWARN retry\nERROR crash\n",
+        )
+        .unwrap();
+        std::fs::write(&path_b, "INFO ready\nWARN slow\n").unwrap();
+        let log_a = Arc::new(LogFile::open(&path_a, &AtomicBool::new(false)).unwrap());
+        let log_b = Arc::new(LogFile::open(&path_b, &AtomicBool::new(false)).unwrap());
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new(config.clone(), vec![path_a.clone()], window, cx)
+        });
+        cx.run_until_parked();
+
+        // While the tab has no loaded log yet, the search button stays inactive even with text.
+        view.update(cx, |view, cx| {
+            view.tabs[0].log = None;
+            view.tabs[0].loading = true;
+            view.set_search_input_silently("ERROR", None, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, Some("Opening file…".into()))
+            );
+        });
+
+        // If loading failed (not loading and no log), the button stays inactive with "No log loaded".
+        view.update(cx, |view, cx| {
+            view.tabs[0].loading = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, Some("No log loaded".into()))
+            );
+        });
+
+        // Attach loaded log and reset to fresh empty input.
+        view.update(cx, |view, cx| {
+            view.tabs[0].log = Some(log_a);
+            view.tabs[0].loading = false;
+            view.tabs[0].last_searched = None;
+            view.tabs[0].query.clear();
+            view.set_search_input_silently("", None, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let select_all = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        let click_search_apply = |cx: &mut VisualTestContext| {
+            let center = cx
+                .debug_bounds("search-apply")
+                .expect("search-apply button bounds")
+                .center();
+            cx.simulate_click(center, Modifiers::none());
+            cx.run_until_parked();
+        };
+
+        // 1. Fresh tab with empty search box: inactive and clicking is a no-op.
+        let initial_rev = view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, Some("Enter a search term".into()))
+            );
+            view.tabs[0].revision
+        });
+        click_search_apply(cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs[0].revision, initial_rev);
+            assert!(view.search_history.is_empty());
+        });
+
+        // Focusing the search box while still empty keeps the button inactive.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, Some("Enter a search term".into()))
+            );
+        });
+
+        // 2. Typing a first search term activates the button even when search history is empty.
+        cx.simulate_input("ERROR");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+
+        // Moving focus to the log pane keeps the unsearched term active and clickable.
+        view.update_in(cx, |view, window, cx| {
+            view.focus_pane(Pane::Main, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        click_search_apply(cx);
+        let after_first_rev = view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].query, "ERROR");
+            assert_eq!(view.tabs[0].results.matches, vec![1, 3]);
+            assert_eq!(view.search_history, vec!["ERROR"]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+            view.tabs[0].revision
+        });
+
+        // 3. Clicking the button again with the same query is functionally inactive (no-op)
+        //    and shows no tooltip.
+        click_search_apply(cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs[0].revision, after_first_rev);
+        });
+
+        // Toggling match highlighting does not activate the search button.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::ToggleHighlightMatches, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 4. Focusing the search box with the same query stays inactive; editing activates it,
+        //    and editing back to the previous query deactivates it again.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+        cx.simulate_input("2");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.input.read(cx).as_str(), "ERROR2");
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.input.read(cx).as_str(), "ERROR");
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 5. Backspacing the box to empty after a previous search keeps the button inactive
+        //    and ignores clicks (leaving previous results untouched).
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.input.read(cx).as_str().is_empty());
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, Some("Enter a search term".into()))
+            );
+        });
+        click_search_apply(cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs[0].revision, after_first_rev);
+            assert_eq!(view.tabs[0].query, "ERROR");
+            assert_eq!(view.tabs[0].results.matches, vec![1, 3]);
+        });
+
+        // 6. Typing a new term while focused and clicking search-apply runs it and deactivates.
+        cx.simulate_input("WARN");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        click_search_apply(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].query, "WARN");
+            assert_eq!(view.tabs[0].results.matches, vec![2]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 7. Clearing the search resets last_searched so typing the same term activates again.
+        view.update(cx, |view, cx| view.clear_search(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, Some("Enter a search term".into()))
+            );
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+        });
+        cx.simulate_input("WARN");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        click_search_apply(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].results.matches, vec![2]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 8. Tab switching preserves unsearched edits on one tab independently of another tab.
+        view.update(cx, |view, cx| {
+            view.open(path_b.clone(), cx);
+            view.tabs[1].log = Some(log_b);
+            view.tabs[1].loading = false;
+            view.set_search_input_silently("INFO", None, cx);
+            view.start_search(1, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.active, 1);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+        // Switch back to tab 0 ("WARN" already searched), edit to "INFO" without running, switch away & back.
+        view.update(cx, |view, cx| {
+            view.switch(0, cx);
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+        });
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_input("INFO");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        view.update(cx, |view, cx| view.switch(1, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.input.read(cx).as_str(), "INFO");
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+        view.update(cx, |view, cx| view.switch(0, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.input.read(cx).as_str(), "INFO");
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        click_search_apply(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].results.matches, vec![0]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 9. Toggling a search option during snippet mode (deferred search) activates the button
+        //    even when the snippet text matches the previously searched text.
+        view.update_in(cx, |view, window, cx| {
+            view.set_search_input_silently("ERROR", None, cx);
+            view.start_search(0, cx);
+            let snippet_idx = view.config.search.presets.len() - 1;
+            view.apply_preset(snippet_idx, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.snippet_session.is_some());
+            assert_eq!(view.input.read(cx).as_str(), "ERROR");
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::ToggleCaseSensitive, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        click_search_apply(cx);
+        view.read_with(cx, |view, cx| {
+            assert!(view.snippet_session.is_none());
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn search_apply_button_updates_for_presets_selected_text_options_history_and_restore(
+        cx: &mut TestAppContext,
+    ) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        config.search.presets = vec![
+            config::Preset {
+                name: "Errors".into(),
+                pattern: Some("ERROR".into()),
+                snippet: None,
+                mode: SearchMode::Regex,
+                highlight_match: true,
+                match_case: PresetToggle::Leave,
+                whole_word: PresetToggle::Leave,
+                select_text: None,
+            },
+            config::Preset {
+                name: "User Filter".into(),
+                pattern: Some("user=NAME".into()),
+                snippet: None,
+                mode: SearchMode::Literal,
+                highlight_match: true,
+                match_case: PresetToggle::Leave,
+                whole_word: PresetToggle::Leave,
+                select_text: Some("NAME".into()),
+            },
+        ];
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let path_a = directory.path().join("first.log");
+        let path_b = directory.path().join("second.log");
+        std::fs::write(
+            &path_a,
+            "INFO user=alice\nERROR timeout req-1\nWARN slow user=bob\nERROR [unclosed] ok\n",
+        )
+        .unwrap();
+        std::fs::write(&path_b, "ERROR replaced\nINFO done\n").unwrap();
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new(config.clone(), vec![path_a.clone()], window, cx)
+        });
+        wait_for_tab_loaded(&view, 0, cx);
+        cx.run_until_parked();
+
+        let select_all = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        let click_search_apply = |cx: &mut VisualTestContext| {
+            let center = cx
+                .debug_bounds("search-apply")
+                .expect("search-apply button bounds")
+                .center();
+            cx.simulate_click(center, Modifiers::none());
+            cx.run_until_parked();
+        };
+
+        // 1. Plain preset applies immediately and settles into inactive with no tooltip.
+        view.update_in(cx, |view, window, cx| {
+            view.apply_preset(0, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].query, "ERROR");
+            assert_eq!(view.tabs[0].results.matches, vec![1, 3]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 2. Selectable preset defers search, activating the button until clicked.
+        view.update_in(cx, |view, window, cx| {
+            view.apply_preset(1, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.input.read(cx).as_str(), "user=NAME");
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        cx.simulate_input("alice");
+        cx.run_until_parked();
+        click_search_apply(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].query, "user=alice");
+            assert_eq!(view.tabs[0].results.matches, vec![0]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 3. SearchSelectedText activates only when the selected text differs from last search;
+        //    AppendSelectedTextToSearch in Regex mode activates and applies on click.
+        view.update_in(cx, |view, window, cx| {
+            view.tabs[0].options.mode = SearchMode::Regex;
+            view.set_search_input_silently("ERROR", None, cx);
+            view.start_search(0, cx);
+            view.focus_pane(Pane::Main, window, cx);
+            view.tabs[0].main_text_selection = Some(TextSelection {
+                anchor: TextPosition { row: 1, offset: 0 },
+                head: TextPosition { row: 1, offset: 5 },
+            });
+            view.command(Command::SearchSelectedText, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.input.read(cx).as_str(), "ERROR");
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.focus_pane(Pane::Main, window, cx);
+            view.tabs[0].main_text_selection = Some(TextSelection {
+                anchor: TextPosition { row: 2, offset: 0 },
+                head: TextPosition { row: 2, offset: 4 },
+            });
+            view.command(Command::SearchSelectedText, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.input.read(cx).as_str(), "WARN");
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        // Toggling a search option outside snippet mode immediately runs the unsearched input
+        // and deactivates the button.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::ToggleCaseSensitive, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].query, "WARN");
+            assert!(view.tabs[0].options.case_sensitive);
+            assert_eq!(view.tabs[0].results.matches, vec![2]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+        // Appending selected text activates the button until applied.
+        view.update_in(cx, |view, window, cx| {
+            view.focus_pane(Pane::Main, window, cx);
+            view.tabs[0].main_text_selection = Some(TextSelection {
+                anchor: TextPosition { row: 0, offset: 0 },
+                head: TextPosition { row: 0, offset: 4 },
+            });
+            view.command(Command::AppendSelectedTextToSearch, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.input.read(cx).as_str(), "WARN|INFO");
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        click_search_apply(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].results.matches, vec![0, 2]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 4. Typing a prefix that opens search history activates the button; clicking search-apply
+        //    closes the history popup, applies the typed text, and deactivates.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+        });
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_input("ERR");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.show_search_history);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        click_search_apply(cx);
+        view.read_with(cx, |view, cx| {
+            assert!(!view.show_search_history);
+            assert_eq!(view.tabs[0].query, "ERR");
+            assert_eq!(view.tabs[0].results.matches, vec![1, 3]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // Applying an entry from search history immediately settles into inactive with no tooltip.
+        view.update_in(cx, |view, window, cx| {
+            let err_idx = view
+                .search_history
+                .iter()
+                .position(|entry| entry == "ERROR")
+                .expect("ERROR in search history");
+            view.apply_search_history_item(err_idx, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].query, "ERROR");
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 5. Invalid regex search transitions to inactive (no-op clicks) until edited to valid regex.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+        });
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_input("[unclosed");
+        cx.run_until_parked();
+        click_search_apply(cx);
+        let invalid_rev = view.read_with(cx, |view, cx| {
+            assert!(view.tabs[0].error.is_some());
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+            view.tabs[0].revision
+        });
+        click_search_apply(cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs[0].revision, invalid_rev);
+        });
+        cx.simulate_input("]");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        click_search_apply(cx);
+        view.read_with(cx, |view, cx| {
+            assert!(view.tabs[0].error.is_none());
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 6. Restoring a closed tab and replacing the active tab both re-run the saved query on
+        //    load and settle into inactive with no tooltip.
+        view.update_in(cx, |view, window, cx| {
+            view.set_search_input_silently("ERROR", None, cx);
+            view.start_search(0, cx);
+            view.focus_pane(Pane::Main, window, cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.close_tab_at(0, cx);
+            assert!(view.restore_closed_tab(cx));
+        });
+        wait_for_tab_loaded(&view, 0, cx);
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].query, "ERROR");
+            assert_eq!(view.tabs[0].results.matches, vec![1, 3]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        view.update(cx, |view, cx| {
+            view.replace_active_tab(path_b.clone(), cx);
+        });
+        wait_for_tab_loaded(&view, 0, cx);
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].query, "ERROR");
+            assert_eq!(view.tabs[0].results.matches, vec![0]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn search_apply_button_updates_for_search_line_range_limits(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let log_a = directory.path().join("a.log");
+        let log_b = directory.path().join("b.log");
+        std::fs::write(
+            &log_a,
+            concat!(
+                "ERROR line 1\n",
+                "ERROR line 2\n",
+                "INFO line 3\n",
+                "ERROR line 4\n",
+                "ERROR line 5\n",
+                "ERROR line 6\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(&log_b, "ERROR b1\nERROR b2\nERROR b3\nERROR b4\n").unwrap();
+
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        config.search.mode = SearchMode::Literal;
+        config.search.presets.push(config::Preset {
+            name: "Snippet Error".into(),
+            pattern: None,
+            snippet: Some("${1:ERROR}".into()),
+            mode: SearchMode::Literal,
+            highlight_match: true,
+            match_case: PresetToggle::Leave,
+            whole_word: PresetToggle::Leave,
+            select_text: None,
+        });
+
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new(
+                config.clone(),
+                vec![log_a.clone(), log_b.clone()],
+                window,
+                cx,
+            )
+        });
+        wait_for_tab_loaded(&view, 0, cx);
+        wait_for_tab_loaded(&view, 1, cx);
+        view.update(cx, |view, cx| view.switch(0, cx));
+        cx.run_until_parked();
+
+        let select_all = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        let click_search_apply = |cx: &mut VisualTestContext| {
+            let center = cx
+                .debug_bounds("search-apply")
+                .expect("search-apply button bounds")
+                .center();
+            cx.simulate_click(center, Modifiers::none());
+            cx.run_until_parked();
+        };
+
+        // 1. Empty search term stays inactive ("Enter a search term") regardless of valid or invalid limits.
+        view.update(cx, |view, cx| {
+            view.set_line_range_inputs_silently("2", "5", cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, Some("Enter a search term".into()))
+            );
+        });
+        view.update(cx, |view, cx| {
+            view.set_line_range_inputs_silently("10", "2", cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, Some("Enter a search term".into()))
+            );
+        });
+
+        // 2. Non-empty query with valid line limits activates the button; clicking applies limits and deactivates.
+        view.update(cx, |view, cx| {
+            view.set_search_input_silently("ERROR", None, cx);
+            view.set_line_range_inputs_silently("2", "5", cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        click_search_apply(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.tabs[0].line_range,
+                SearchLineRange {
+                    start: Some(2),
+                    end: Some(5)
+                }
+            );
+            assert_eq!(view.tabs[0].results.matches, vec![1, 3, 4]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 3. Editing start/end activates the button; reverting (or semantically equivalent " 02 ")
+        //    deactivates it again.
+        let start_bounds = cx
+            .debug_bounds("search-start-line")
+            .expect("start line input bounds");
+        cx.simulate_click(start_bounds.center(), Modifiers::none());
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_input("4");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_input(" 02 ");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // Clearing end manually (open-ended 2..) differs from 2..=5, so the button activates and applies on click.
+        let end_bounds = cx
+            .debug_bounds("search-end-line")
+            .expect("end line input bounds");
+        cx.simulate_click(end_bounds.center(), Modifiers::none());
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        click_search_apply(cx);
+        let after_open_end_rev = view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.tabs[0].line_range,
+                SearchLineRange {
+                    start: Some(2),
+                    end: None
+                }
+            );
+            assert_eq!(view.tabs[0].results.matches, vec![1, 3, 4, 5]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+            view.tabs[0].revision
+        });
+
+        // 4. Invalid line range inputs disable the button with the validation reason and ignore clicks.
+        for (start, end, expected_tooltip) in [
+            ("4", "2", "Start line (4) must be <= end line (2)"),
+            ("0", "4", "Start line must be >= 1"),
+            ("2", "0", "End line must be >= 1"),
+            ("abc", "4", "Invalid start line number"),
+            ("2", "xyz", "Invalid end line number"),
+        ] {
+            view.update(cx, |view, cx| {
+                view.set_line_range_inputs_silently(start, end, cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |view, cx| {
+                assert_eq!(
+                    view.search_apply_button_state(cx),
+                    (ButtonTone::Disabled, Some(expected_tooltip.into()))
+                );
+            });
+            click_search_apply(cx);
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.tabs[0].revision, after_open_end_rev);
+                assert_eq!(
+                    view.tabs[0].line_range,
+                    SearchLineRange {
+                        start: Some(2),
+                        end: None
+                    }
+                );
+                assert_eq!(view.tabs[0].results.matches, vec![1, 3, 4, 5]);
+            });
+        }
+
+        // Fixing an invalid draft back to the already-searched range deactivates; changing to a new valid
+        // range activates.
+        view.update(cx, |view, cx| {
+            view.set_line_range_inputs_silently("2", "", cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+        view.update(cx, |view, cx| {
+            view.set_line_range_inputs_silently("4", "2", cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // 5. Toggling a search option while range is invalid fails to run search; fixing range back to the
+        //    previous bounds still activates the button because the search option changed.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::ToggleCaseSensitive, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.tabs[0].options.case_sensitive);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (
+                    ButtonTone::Disabled,
+                    Some("Start line (4) must be <= end line (2)".into())
+                )
+            );
+        });
+        view.update(cx, |view, cx| {
+            view.set_line_range_inputs_silently("2", "", cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        click_search_apply(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 6. Clicking clear-search-range re-runs full search and settles into inactive.
+        let clear_range_bounds = cx
+            .debug_bounds("clear-search-range")
+            .expect("clear range button bounds");
+        cx.simulate_click(clear_range_bounds.center(), Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].line_range, SearchLineRange::default());
+            assert_eq!(view.tabs[0].results.matches, vec![0, 1, 3, 4, 5]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 7. Shift+S / Shift+E re-search live and settle into inactive; in snippet mode (deferred search),
+        //    updating a line bound activates the button.
+        view.update_in(cx, |view, window, cx| {
+            view.focus_pane(Pane::Main, window, cx);
+            view.tabs[0].selected = 2; // line 3
+            view.tabs[0].main_selection.select_single(2);
+            cx.notify();
+        });
+        cx.simulate_keystrokes("shift-s");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].results.matches, vec![3, 4, 5]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+        view.update(cx, |view, cx| {
+            view.tabs[0].selected = 4; // line 5
+            view.tabs[0].main_selection.select_single(4);
+            cx.notify();
+        });
+        cx.simulate_keystrokes("shift-e");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].results.matches, vec![3, 4]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        view.update_in(cx, |view, window, cx| {
+            let snippet_idx = view.config.search.presets.len() - 1;
+            view.apply_preset(snippet_idx, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.snippet_session.is_some());
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.tabs[0].selected = 3; // line 4
+            view.tabs[0].main_selection.select_single(3);
+            view.command(Command::SetSearchStartLine, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.start_line_input.read(cx).as_str(), "4");
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        click_search_apply(cx);
+        view.read_with(cx, |view, cx| {
+            assert!(view.snippet_session.is_none());
+            assert_eq!(view.tabs[0].results.matches, vec![3, 4]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 8. Tab switching preserves uncommitted valid and invalid line-range drafts independently.
+        view.update(cx, |view, cx| {
+            view.set_line_range_inputs_silently("4", "6", cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        view.update(cx, |view, cx| {
+            view.switch(1, cx);
+            view.set_search_input_silently("ERROR", None, cx);
+            view.set_line_range_inputs_silently("2", "3", cx);
+            view.start_search(1, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[1].results.matches, vec![1, 2]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+        view.update(cx, |view, cx| view.switch(0, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.start_line_input.read(cx).as_str(), "4");
+            assert_eq!(view.end_line_input.read(cx).as_str(), "6");
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        view.update(cx, |view, cx| {
+            view.set_line_range_inputs_silently("9", "6", cx);
+            view.switch(1, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+        view.update(cx, |view, cx| view.switch(0, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (
+                    ButtonTone::Disabled,
+                    Some("Start line (9) must be <= end line (6)".into())
+                )
+            );
+        });
+
+        // 9. Restoring a closed tab and replacing the active tab with valid line limits settle into inactive.
+        view.update(cx, |view, cx| {
+            view.switch(1, cx);
+            view.close_tab_at(1, cx);
+            assert!(view.restore_closed_tab(cx));
+        });
+        wait_for_tab_loaded(&view, 1, cx);
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.start_line_input.read(cx).as_str(), "2");
+            assert_eq!(view.end_line_input.read(cx).as_str(), "3");
+            assert_eq!(view.tabs[1].results.matches, vec![1, 2]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        view.update(cx, |view, cx| {
+            view.replace_active_tab(log_a.clone(), cx);
+        });
+        wait_for_tab_loaded(&view, 1, cx);
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.start_line_input.read(cx).as_str(), "2");
+            assert_eq!(view.end_line_input.read(cx).as_str(), "3");
+            assert_eq!(view.tabs[1].results.matches, vec![1]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
         });
     }
 }
