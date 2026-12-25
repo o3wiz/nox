@@ -1,6 +1,7 @@
 //! Session state is separate from user configuration; writes replace it atomically.
 use crate::{
     config::{Config, FilesConfig, SearchConfig},
+    search::SearchLineRange,
     zoom::{MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT},
 };
 use anyhow::{Context, Result, ensure};
@@ -17,6 +18,12 @@ use std::{
 pub struct SavedTab {
     pub path: PathBuf,
     pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub start_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub end_line: Option<usize>,
     pub options: SearchConfig,
     pub bookmarks: BTreeSet<usize>,
     pub selected: usize,
@@ -77,6 +84,11 @@ impl Session {
             let mut config = config.clone();
             config.search = tab.options.clone();
             config.validate()?;
+            SearchLineRange {
+                start: tab.start_line,
+                end: tab.end_line,
+            }
+            .validate()?;
         }
         Ok(state)
     }

@@ -648,6 +648,8 @@ fn session_saves_atomically_restores_and_rejects_unknown_versions() {
         tabs: vec![SavedTab {
             path: "app.log".into(),
             query: "ERROR".into(),
+            start_line: Some(10),
+            end_line: Some(25),
             options: config.search.clone(),
             bookmarks: BTreeSet::from([1, 3]),
             selected: 3,
@@ -658,6 +660,8 @@ fn session_saves_atomically_restores_and_rejects_unknown_versions() {
     session.save(&path).unwrap();
     let restored = Session::load(&path, &config).unwrap();
     assert_eq!(restored.tabs[0].query, "ERROR");
+    assert_eq!(restored.tabs[0].start_line, Some(10));
+    assert_eq!(restored.tabs[0].end_line, Some(25));
     assert_eq!(restored.tabs[0].bookmarks, BTreeSet::from([1, 3]));
     assert_eq!(restored.search_history, vec!["ERROR", "WARN"]);
     assert_eq!(restored.results_height, Some(340.0));
@@ -666,6 +670,59 @@ fn session_saves_atomically_restores_and_rejects_unknown_versions() {
     invalid["version"] = 99.into();
     fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
     assert!(Session::load(&path, &config).is_err());
+
+    // Invalid persisted search line limits (0 or start > end) are rejected on load.
+    for (start_line, end_line) in [(Some(0), None), (None, Some(0)), (Some(20), Some(10))] {
+        let bad_session = Session {
+            version: 1,
+            active: 0,
+            recent: Vec::new(),
+            search_history: Vec::new(),
+            results_height: None,
+            zoom_percent: None,
+            tabs: vec![SavedTab {
+                path: "app.log".into(),
+                query: "ERROR".into(),
+                start_line,
+                end_line,
+                options: config.search.clone(),
+                bookmarks: BTreeSet::new(),
+                selected: 0,
+                follow: false,
+            }],
+        };
+        bad_session.save(&path).unwrap();
+        assert!(
+            Session::load(&path, &config).is_err(),
+            "session should reject invalid line range ({start_line:?}, {end_line:?})"
+        );
+    }
+
+    // Open-ended and equal line limits round-trip cleanly.
+    for (start_line, end_line) in [(Some(5), None), (None, Some(15)), (Some(7), Some(7))] {
+        let valid_session = Session {
+            version: 1,
+            active: 0,
+            recent: Vec::new(),
+            search_history: Vec::new(),
+            results_height: None,
+            zoom_percent: None,
+            tabs: vec![SavedTab {
+                path: "app.log".into(),
+                query: "ERROR".into(),
+                start_line,
+                end_line,
+                options: config.search.clone(),
+                bookmarks: BTreeSet::new(),
+                selected: 0,
+                follow: false,
+            }],
+        };
+        valid_session.save(&path).unwrap();
+        let loaded = Session::load(&path, &config).unwrap();
+        assert_eq!(loaded.tabs[0].start_line, start_line);
+        assert_eq!(loaded.tabs[0].end_line, end_line);
+    }
 }
 
 #[test]
@@ -684,6 +741,8 @@ fn legacy_session_without_highlight_matches_or_results_height_loads_and_rejects_
         tabs: vec![SavedTab {
             path: "app.log".into(),
             query: "ERROR".into(),
+            start_line: None,
+            end_line: None,
             options: config.search.clone(),
             bookmarks: BTreeSet::new(),
             selected: 0,
@@ -2656,4 +2715,98 @@ fn search_history_limit_defaults_validates_and_migrates_with_search_navigation_b
             "expected Search binding {keys} -> {action:?}"
         );
     }
+}
+
+#[test]
+fn search_line_limit_shortcuts_default_binding_and_migration() {
+    use nox::config::{Command, KeyContext};
+
+    let defaults = Config::load(None).unwrap();
+    let has_binding = |cfg: &Config, keys: &str, context: KeyContext, action: Command| {
+        cfg.keyboard
+            .bindings
+            .iter()
+            .any(|b| b.keys == keys && b.context == context && b.action == action)
+    };
+
+    assert!(has_binding(
+        &defaults,
+        "shift-s",
+        KeyContext::Log,
+        Command::SetSearchStartLine
+    ));
+    assert!(has_binding(
+        &defaults,
+        "shift-e",
+        KeyContext::Log,
+        Command::SetSearchEndLine
+    ));
+
+    // Migrating an older keyboard.json adds `shift-s` and `shift-e` in Log context.
+    let upgrade_dir = tempdir().unwrap();
+    fs::write(
+        upgrade_dir.path().join("keyboard.json"),
+        r#"{
+  "$schema": "schemas/keyboard.schema.json",
+  "bindings": [
+    { "keys": "m", "context": "Log", "action": "toggle_bookmark" }
+  ]
+}"#,
+    )
+    .unwrap();
+    let report = config::migrate_config(upgrade_dir.path()).unwrap();
+    assert!(report.added_bindings >= 2);
+    let upgraded = Config::load(Some(upgrade_dir.path())).unwrap();
+    assert!(has_binding(
+        &upgraded,
+        "shift-s",
+        KeyContext::Log,
+        Command::SetSearchStartLine
+    ));
+    assert!(has_binding(
+        &upgraded,
+        "shift-e",
+        KeyContext::Log,
+        Command::SetSearchEndLine
+    ));
+
+    // User-customized rebindings are preserved without re-adding defaults.
+    let custom_dir = tempdir().unwrap();
+    fs::write(
+        custom_dir.path().join("keyboard.json"),
+        r#"{
+  "$schema": "schemas/keyboard.schema.json",
+  "bindings": [
+    { "keys": "[", "context": "Log", "action": "set_search_start_line" },
+    { "keys": "]", "context": "Log", "action": "set_search_end_line" }
+  ]
+}"#,
+    )
+    .unwrap();
+    config::migrate_config(custom_dir.path()).unwrap();
+    let custom_migrated = Config::load(Some(custom_dir.path())).unwrap();
+    assert!(has_binding(
+        &custom_migrated,
+        "[",
+        KeyContext::Log,
+        Command::SetSearchStartLine
+    ));
+    assert!(has_binding(
+        &custom_migrated,
+        "]",
+        KeyContext::Log,
+        Command::SetSearchEndLine
+    ));
+    assert!(!has_binding(
+        &custom_migrated,
+        "shift-s",
+        KeyContext::Log,
+        Command::SetSearchStartLine
+    ));
+    assert!(!has_binding(
+        &custom_migrated,
+        "shift-e",
+        KeyContext::Log,
+        Command::SetSearchEndLine
+    ));
 }

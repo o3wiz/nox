@@ -462,6 +462,8 @@ pub enum Command {
     DeleteToLineStart,
     DeleteToLineEnd,
     OpenAbout,
+    SetSearchStartLine,
+    SetSearchEndLine,
 }
 impl Command {
     pub const ALL: &'static [Command] = &[
@@ -541,6 +543,8 @@ impl Command {
         Self::DeleteToLineStart,
         Self::DeleteToLineEnd,
         Self::OpenAbout,
+        Self::SetSearchStartLine,
+        Self::SetSearchEndLine,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -621,6 +625,8 @@ impl Command {
             Self::DeleteToLineStart => "delete_to_line_start",
             Self::DeleteToLineEnd => "delete_to_line_end",
             Self::OpenAbout => "open_about",
+            Self::SetSearchStartLine => "set_search_start_line",
+            Self::SetSearchEndLine => "set_search_end_line",
         }
     }
 }
