@@ -2,8 +2,8 @@ use super::{
     Execute, StatusTone, apply_settings_update, apply_text_input_command,
     components::{
         ButtonTone, CONTROL_HEIGHT, TOOLTIP_DELAY, Tooltip, WindowsWindowControls,
-        color_swatch_badge, icon_button, segmented_button, should_show_windows_window_controls,
-        toggle_switch,
+        color_swatch_badge, icon_button, number_input_spinner, segmented_button,
+        should_show_windows_window_controls, toggle_switch,
     },
     icons::Icon,
     keybindings, on_settings_window_closed, open_or_focus_about_window,
@@ -42,6 +42,7 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
 const HIGHLIGHT_COLOR_COL_WIDTH: Pixels = px(40.0);
 const ROW_ACTIONS_COL_WIDTH: Pixels = px(82.0);
 const COLOR_HEX_INPUT_WIDTH: Pixels = px(88.0);
+pub(super) const SETTING_FIELD_WIDTH: Pixels = px(220.0);
 pub(super) const PRESET_SELECT_TEXT_WIDTH: Pixels = px(176.0);
 pub(super) const PRESET_SELECT_TEXT_PLACEHOLDER: &str = "Select text";
 
@@ -1939,6 +1940,21 @@ impl SettingsModal {
             .restrict_scroll_to_axis()
     }
 
+    fn input_border_color(&self, key: FieldKey, window: &Window, cx: &Context<Self>) -> Hsla {
+        let t = &self.theme;
+        if self.field_errors.contains_key(&key) {
+            t.danger
+        } else if self
+            .fields
+            .get(&key)
+            .is_some_and(|s| s.state.read(cx).focus_handle(cx).is_focused(window))
+        {
+            t.accent_border
+        } else {
+            t.border
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_field_input(
         &self,
@@ -1953,15 +1969,7 @@ impl SettingsModal {
     ) -> Div {
         let t = &self.theme;
         let slot = self.fields.get(&key);
-        let invalid = self.field_errors.contains_key(&key);
-        let focused = slot.is_some_and(|s| s.state.read(cx).focus_handle(cx).is_focused(window));
-        let border = if invalid {
-            t.danger
-        } else if focused {
-            t.accent_border
-        } else {
-            t.border
-        };
+        let border = self.input_border_color(key, window, cx);
 
         let box_selector = format!("{selector}-box");
         let mut box_el = div()
@@ -2100,80 +2108,88 @@ impl SettingsModal {
         box_el
     }
 
-    fn render_stepper(
+    fn render_number_input(
         &self,
         id_prefix: &'static str,
         key: FieldKey,
-        width: Pixels,
         on_step: impl Fn(&mut Self, i8, &mut Context<Self>) + Clone + 'static,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
         let t = &self.theme;
+        let slot = self.fields.get(&key);
+        let border = self.input_border_color(key, window, cx);
         let err = self.field_errors.get(&key).cloned();
+        let on_inc = on_step.clone();
         let on_dec = on_step.clone();
-        let on_inc = on_step;
+        let on_key_inc = on_step.clone();
+        let on_key_dec = on_step;
+
+        let mut text_area = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .px_2()
+            .overflow_hidden()
+            .flex()
+            .items_center();
+
+        if let Some(slot) = slot {
+            let state = slot.state.clone();
+            text_area = text_area
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |_, _, window, cx| {
+                        state.read(cx).focus_handle(cx).focus(window, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(self.build_field_text_input(
+                    format!("{id_prefix}-input"),
+                    format!("settings-{id_prefix}-input"),
+                    &slot.state,
+                    "",
+                    t.muted,
+                    true,
+                ));
+        }
+
+        let box_el = div()
+            .debug_selector(move || format!("settings-{id_prefix}-box"))
+            .w(SETTING_FIELD_WIDTH)
+            .h(CONTROL_HEIGHT)
+            .flex_shrink_0()
+            .rounded_md()
+            .bg(t.background)
+            .border_1()
+            .border_color(border)
+            .overflow_hidden()
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .capture_action(cx.listener(move |this, _: &input_actions::NavUp, _, cx| {
+                cx.stop_propagation();
+                on_key_inc(this, 1, cx);
+            }))
+            .capture_action(cx.listener(move |this, _: &input_actions::NavDown, _, cx| {
+                cx.stop_propagation();
+                on_key_dec(this, -1, cx);
+            }))
+            .child(text_area)
+            .child(number_input_spinner(
+                id_prefix,
+                &format!("settings-{id_prefix}"),
+                t,
+                cx.listener(move |this, _, _, cx| on_inc(this, 1, cx)),
+                cx.listener(move |this, _, _, cx| on_dec(this, -1, cx)),
+            ));
+
         div()
             .flex()
             .flex_col()
             .items_end()
             .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .id(format!("{id_prefix}-dec"))
-                            .debug_selector(move || format!("settings-{id_prefix}-dec"))
-                            .size(px(26.0))
-                            .rounded_md()
-                            .border_1()
-                            .border_color(t.border)
-                            .bg(t.elevated)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover({
-                                let hover = t.hover;
-                                move |s| s.bg(hover)
-                            })
-                            .child(Icon::Minus.element(px(12.0), t.muted))
-                            .on_click(cx.listener(move |this, _, _, cx| on_dec(this, -1, cx))),
-                    )
-                    .child(self.render_field_input(
-                        format!("{id_prefix}-input"),
-                        format!("settings-{id_prefix}-input"),
-                        key,
-                        "",
-                        true,
-                        Some(width),
-                        window,
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .id(format!("{id_prefix}-inc"))
-                            .debug_selector(move || format!("settings-{id_prefix}-inc"))
-                            .size(px(26.0))
-                            .rounded_md()
-                            .border_1()
-                            .border_color(t.border)
-                            .bg(t.elevated)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover({
-                                let hover = t.hover;
-                                move |s| s.bg(hover)
-                            })
-                            .child(Icon::Plus.element(px(12.0), t.muted))
-                            .on_click(cx.listener(move |this, _, _, cx| on_inc(this, 1, cx))),
-                    ),
-            )
+            .child(box_el)
             .when_some(err, |el, message| {
                 el.child(
                     div()
@@ -3260,7 +3276,7 @@ impl SettingsModal {
                         FieldKey::UiFontFamily,
                         "SF Pro Text",
                         false,
-                        Some(px(210.0)),
+                        Some(SETTING_FIELD_WIDTH),
                         window,
                         cx,
                     )
@@ -3269,10 +3285,9 @@ impl SettingsModal {
                 self.render_setting_row(
                     "UI font size",
                     "Base interface font size in pixels (8–32)",
-                    self.render_stepper(
+                    self.render_number_input(
                         "ui-font-size",
                         FieldKey::UiFontSize,
-                        px(62.0),
                         |this, dir, cx| {
                             this.step_f32(
                                 FieldKey::UiFontSize,
@@ -3297,7 +3312,7 @@ impl SettingsModal {
                         FieldKey::FontFamily,
                         "JetBrains Mono",
                         true,
-                        Some(px(210.0)),
+                        Some(SETTING_FIELD_WIDTH),
                         window,
                         cx,
                     )
@@ -3306,10 +3321,9 @@ impl SettingsModal {
                 self.render_setting_row(
                     "Log font size",
                     "Base log row font size in pixels (8–32)",
-                    self.render_stepper(
+                    self.render_number_input(
                         "mono-font-size",
                         FieldKey::FontSize,
-                        px(62.0),
                         |this, dir, cx| {
                             this.step_f32(
                                 FieldKey::FontSize,
@@ -3328,10 +3342,9 @@ impl SettingsModal {
                 self.render_setting_row(
                     "Text selection opacity",
                     "Alpha opacity applied to inline text selection (0.00–1.00)",
-                    self.render_stepper(
+                    self.render_number_input(
                         "text-sel-opacity",
                         FieldKey::TextSelectionOpacity,
-                        px(68.0),
                         |this, dir, cx| {
                             this.step_f32(
                                 FieldKey::TextSelectionOpacity,
@@ -3477,10 +3490,9 @@ impl SettingsModal {
                 self.render_setting_row(
                     "Overview lane width",
                     "Width in pixels of the match overview lane (8–64)",
-                    self.render_stepper(
+                    self.render_number_input(
                         "viewer-overview-width",
                         FieldKey::OverviewWidth,
-                        px(64.0),
                         |this, dir, cx| {
                             this.step_f32(
                                 FieldKey::OverviewWidth,
@@ -3499,10 +3511,9 @@ impl SettingsModal {
                 self.render_setting_row(
                     "Line height",
                     "Base log row height in pixels at 100% zoom (16–64)",
-                    self.render_stepper(
+                    self.render_number_input(
                         "viewer-line-height",
                         FieldKey::LineHeight,
-                        px(64.0),
                         |this, dir, cx| {
                             this.step_f32(
                                 FieldKey::LineHeight,
@@ -3521,10 +3532,9 @@ impl SettingsModal {
                 self.render_setting_row(
                     "Tab width",
                     "Number of spaces used to expand tab characters (1–16)",
-                    self.render_stepper(
+                    self.render_number_input(
                         "viewer-tab-width",
                         FieldKey::TabWidth,
-                        px(64.0),
                         |this, dir, cx| {
                             this.step_usize(
                                 FieldKey::TabWidth,
@@ -3542,10 +3552,9 @@ impl SettingsModal {
                 self.render_setting_row(
                     "Max display characters",
                     "Per-line render truncation threshold (256–1,000,000)",
-                    self.render_stepper(
+                    self.render_number_input(
                         "viewer-max-chars",
                         FieldKey::MaxDisplayChars,
-                        px(88.0),
                         |this, dir, cx| {
                             this.step_usize(
                                 FieldKey::MaxDisplayChars,
@@ -3607,10 +3616,9 @@ impl SettingsModal {
                 self.render_setting_row(
                     "Cursor surrounding lines",
                     "Minimum lines kept visible above and below the active line (0–1000)",
-                    self.render_stepper(
+                    self.render_number_input(
                         "viewer-surrounding-lines",
                         FieldKey::CursorSurroundingLines,
-                        px(64.0),
                         |this, dir, cx| {
                             this.step_usize(
                                 FieldKey::CursorSurroundingLines,
@@ -3628,10 +3636,9 @@ impl SettingsModal {
                 self.render_setting_row(
                     "File poll interval (ms)",
                     "How frequently open log files check for appended bytes (100–60,000)",
-                    self.render_stepper(
+                    self.render_number_input(
                         "viewer-poll-interval",
                         FieldKey::PollIntervalMs,
-                        px(76.0),
                         |this, dir, cx| {
                             this.step_u64(
                                 FieldKey::PollIntervalMs,
@@ -3761,10 +3768,9 @@ impl SettingsModal {
                 self.render_setting_row(
                     "Context lines",
                     "Lines shown before and after each match in results (0–100)",
-                    self.render_stepper(
+                    self.render_number_input(
                         "search-context-lines",
                         FieldKey::ContextLines,
-                        px(64.0),
                         |this, dir, cx| {
                             this.step_usize(
                                 FieldKey::ContextLines,
@@ -3782,10 +3788,9 @@ impl SettingsModal {
                 self.render_setting_row(
                     "Max results",
                     "Maximum matching lines collected per search (1–10,000,000)",
-                    self.render_stepper(
+                    self.render_number_input(
                         "search-max-results",
                         FieldKey::MaxResults,
-                        px(96.0),
                         |this, dir, cx| {
                             this.step_usize(
                                 FieldKey::MaxResults,
@@ -3803,10 +3808,9 @@ impl SettingsModal {
                 self.render_setting_row(
                     "Search history limit",
                     "Maximum past search queries kept in interactive fuzzy history (0–1,000; 0 disables)",
-                    self.render_stepper(
+                    self.render_number_input(
                         "search-history-limit",
                         FieldKey::SearchHistoryLimit,
-                        px(64.0),
                         |this, dir, cx| {
                             this.step_usize(
                                 FieldKey::SearchHistoryLimit,
@@ -4196,7 +4200,7 @@ impl SettingsModal {
                         FieldKey::WindowTitle,
                         "Nox — Log Explorer",
                         false,
-                        Some(px(220.0)),
+                        Some(SETTING_FIELD_WIDTH),
                         window,
                         cx,
                     )
@@ -4229,10 +4233,9 @@ impl SettingsModal {
                 self.render_setting_row(
                     "Default width",
                     "Initial window width in pixels (640–7680)",
-                    self.render_stepper(
+                    self.render_number_input(
                         "window-width",
                         FieldKey::WindowWidth,
-                        px(76.0),
                         |this, dir, cx| {
                             this.step_f32(
                                 FieldKey::WindowWidth,
@@ -4251,10 +4254,9 @@ impl SettingsModal {
                 self.render_setting_row(
                     "Default height",
                     "Initial window height in pixels (480–4320)",
-                    self.render_stepper(
+                    self.render_number_input(
                         "window-height",
                         FieldKey::WindowHeight,
-                        px(76.0),
                         |this, dir, cx| {
                             this.step_f32(
                                 FieldKey::WindowHeight,
@@ -4273,10 +4275,9 @@ impl SettingsModal {
                 self.render_setting_row(
                     "Default results height",
                     "Height in pixels of the filtered results pane (100–1200)",
-                    self.render_stepper(
+                    self.render_number_input(
                         "window-results-height",
                         FieldKey::ResultsHeight,
-                        px(76.0),
                         |this, dir, cx| {
                             this.step_f32(
                                 FieldKey::ResultsHeight,
@@ -4295,10 +4296,9 @@ impl SettingsModal {
                 self.render_setting_row(
                     "Filter resize sensitivity",
                     "Keyboard resize step and hold-glide multiplier (0.1–10.0)",
-                    self.render_stepper(
+                    self.render_number_input(
                         "window-resize-sens",
                         FieldKey::FilterResizeSensitivity,
-                        px(68.0),
                         |this, dir, cx| {
                             this.step_f32(
                                 FieldKey::FilterResizeSensitivity,
@@ -4361,10 +4361,9 @@ impl SettingsModal {
                 self.render_setting_row(
                     "Recent files limit",
                     "Maximum number of recent files remembered (0–1000)",
-                    self.render_stepper(
+                    self.render_number_input(
                         "files-recent-limit",
                         FieldKey::RecentLimit,
-                        px(68.0),
                         |this, dir, cx| {
                             this.step_usize(
                                 FieldKey::RecentLimit,
@@ -4388,7 +4387,7 @@ impl SettingsModal {
                         FieldKey::StateFile,
                         "Platform default",
                         true,
-                        Some(px(230.0)),
+                        Some(SETTING_FIELD_WIDTH),
                         window,
                         cx,
                     )

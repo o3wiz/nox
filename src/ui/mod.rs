@@ -24360,6 +24360,357 @@ mod tests {
     }
 
     #[gpui::test]
+    fn settings_fields_use_constant_width_and_embedded_number_spinners(cx: &mut TestAppContext) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        let initial_ui_font_size = config.appearance.ui_font_size;
+        let initial_max_chars = config.viewer.max_display_chars;
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_dir = dir.path().join("cfg");
+
+        let ws_handle = cx.add_window(|window, cx| {
+            Workspace::new_with_config_dir(config, Some(cfg_dir.clone()), Vec::new(), window, cx)
+        });
+        ws_handle
+            .update(cx, |view, window, cx| {
+                view.command(Command::OpenSettings, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let settings_handle = cx
+            .windows()
+            .into_iter()
+            .find_map(|w| w.downcast::<SettingsModal>())
+            .expect("SettingsModal window");
+
+        {
+            let mut scx = VisualTestContext::from_window(settings_handle.into(), cx);
+            scx.run_until_parked();
+
+            macro_rules! number_ids {
+                ($prefix:literal) => {
+                    (
+                        $prefix,
+                        concat!("settings-", $prefix, "-box"),
+                        concat!("settings-", $prefix, "-input"),
+                        concat!("settings-", $prefix, "-spinner"),
+                        concat!("settings-", $prefix, "-inc"),
+                        concat!("settings-", $prefix, "-dec"),
+                    )
+                };
+            }
+
+            let scroll_into_view =
+                |scx: &mut VisualTestContext, id: &'static str| -> Bounds<Pixels> {
+                    let mut bounds = scx
+                        .debug_bounds(id)
+                        .unwrap_or_else(|| panic!("expected element {id}"));
+                    if let Some(content) = scx.debug_bounds("settings-content")
+                        && bounds.origin.x >= content.origin.x
+                    {
+                        if bounds.bottom() > content.bottom() {
+                            let delta = f32::from(bounds.bottom() - content.bottom()) + 40.0;
+                            scx.simulate_event(ScrollWheelEvent {
+                                position: content.center(),
+                                delta: ScrollDelta::Pixels(point(px(0.0), px(-delta))),
+                                modifiers: Modifiers::none(),
+                                touch_phase: TouchPhase::Moved,
+                            });
+                            scx.run_until_parked();
+                            bounds = scx
+                                .debug_bounds(id)
+                                .unwrap_or_else(|| panic!("expected scrolled element {id}"));
+                        } else if bounds.origin.y < content.origin.y {
+                            let delta = f32::from(content.origin.y - bounds.origin.y) + 40.0;
+                            scx.simulate_event(ScrollWheelEvent {
+                                position: content.center(),
+                                delta: ScrollDelta::Pixels(point(px(0.0), px(delta))),
+                                modifiers: Modifiers::none(),
+                                touch_phase: TouchPhase::Moved,
+                            });
+                            scx.run_until_parked();
+                            bounds = scx
+                                .debug_bounds(id)
+                                .unwrap_or_else(|| panic!("expected scrolled element {id}"));
+                        }
+                    }
+                    bounds
+                };
+
+            let click_id = |scx: &mut VisualTestContext, id: &'static str| {
+                let bounds = scroll_into_view(scx, id);
+                scx.simulate_click(bounds.center(), Modifiers::none());
+                scx.run_until_parked();
+            };
+
+            let assert_section_fields = |scx: &mut VisualTestContext,
+                                         nav_id: &'static str,
+                                         text_boxes: &[&'static str],
+                                         number_fields: &[(
+                &'static str,
+                &'static str,
+                &'static str,
+                &'static str,
+                &'static str,
+                &'static str,
+            )]| {
+                click_id(scx, nav_id);
+                let mut expected_left: Option<Pixels> = None;
+
+                let mut check_box_alignment = |label: &str, box_bounds: Bounds<Pixels>| {
+                    assert_eq!(
+                        box_bounds.size.width,
+                        settings::SETTING_FIELD_WIDTH,
+                        "{label}: expected constant width {:?}",
+                        settings::SETTING_FIELD_WIDTH
+                    );
+                    assert_eq!(
+                        box_bounds.size.height,
+                        components::CONTROL_HEIGHT,
+                        "{label}: expected constant height {:?}",
+                        components::CONTROL_HEIGHT
+                    );
+                    if let Some(left) = expected_left {
+                        assert!(
+                            (f32::from(box_bounds.origin.x) - f32::from(left)).abs() <= 0.5,
+                            "{label}: expected aligned left edge {left:?}, got {:?}",
+                            box_bounds.origin.x
+                        );
+                    } else {
+                        expected_left = Some(box_bounds.origin.x);
+                    }
+                };
+
+                for &box_id in text_boxes {
+                    let bounds = scroll_into_view(scx, box_id);
+                    check_box_alignment(box_id, bounds);
+                }
+
+                for &(prefix, box_id, input_id, spinner_id, inc_id, dec_id) in number_fields {
+                    let box_bounds = scroll_into_view(scx, box_id);
+                    check_box_alignment(box_id, box_bounds);
+
+                    let input_bounds = scx
+                        .debug_bounds(input_id)
+                        .unwrap_or_else(|| panic!("missing {input_id}"));
+                    let spinner_bounds = scx
+                        .debug_bounds(spinner_id)
+                        .unwrap_or_else(|| panic!("missing {spinner_id}"));
+                    let inc_bounds = scx
+                        .debug_bounds(inc_id)
+                        .unwrap_or_else(|| panic!("missing {inc_id}"));
+                    let dec_bounds = scx
+                        .debug_bounds(dec_id)
+                        .unwrap_or_else(|| panic!("missing {dec_id}"));
+
+                    // Spinner sits flush inside the right edge of the input box.
+                    assert_eq!(spinner_bounds.size.width, components::NUMBER_SPINNER_WIDTH);
+                    assert!(
+                        input_bounds.right() <= spinner_bounds.origin.x + px(0.5),
+                        "{prefix}: input ({input_bounds:?}) must sit to the left of spinner ({spinner_bounds:?})"
+                    );
+                    assert!(
+                        spinner_bounds.origin.x >= box_bounds.origin.x
+                            && spinner_bounds.right() <= box_bounds.right() + px(0.5)
+                            && (f32::from(box_bounds.right() - spinner_bounds.right()) - 1.0).abs()
+                                <= 1.0,
+                        "{prefix}: spinner ({spinner_bounds:?}) must sit flush inside right edge of box ({box_bounds:?})"
+                    );
+                    assert!(
+                        spinner_bounds.origin.y >= box_bounds.origin.y
+                            && spinner_bounds.bottom() <= box_bounds.bottom() + px(0.5),
+                        "{prefix}: spinner ({spinner_bounds:?}) must stay vertically inside box ({box_bounds:?})"
+                    );
+
+                    // Up button sits directly above down button inside the right-side spinner.
+                    assert!(
+                        inc_bounds.origin.x >= spinner_bounds.origin.x
+                            && inc_bounds.right() <= spinner_bounds.right() + px(0.5)
+                            && dec_bounds.origin.x >= spinner_bounds.origin.x
+                            && dec_bounds.right() <= spinner_bounds.right() + px(0.5),
+                        "{prefix}: inc ({inc_bounds:?}) and dec ({dec_bounds:?}) must stay inside spinner ({spinner_bounds:?})"
+                    );
+                    assert!(
+                        inc_bounds.bottom() <= dec_bounds.origin.y + px(0.5),
+                        "{prefix}: up arrow ({inc_bounds:?}) must sit above down arrow ({dec_bounds:?})"
+                    );
+                    assert!(
+                        (f32::from(inc_bounds.origin.x) - f32::from(dec_bounds.origin.x)).abs()
+                            <= 0.5
+                            && (f32::from(inc_bounds.size.width)
+                                - f32::from(dec_bounds.size.width))
+                            .abs()
+                                <= 0.5,
+                        "{prefix}: up ({inc_bounds:?}) and down ({dec_bounds:?}) buttons must align horizontally"
+                    );
+                    assert!(
+                        (f32::from(inc_bounds.size.height) - f32::from(dec_bounds.size.height))
+                            .abs()
+                            <= 1.0,
+                        "{prefix}: up ({inc_bounds:?}) and down ({dec_bounds:?}) buttons must have equal height"
+                    );
+                }
+            };
+
+            assert_section_fields(
+                &mut scx,
+                "settings-nav-appearance",
+                &[
+                    "settings-ui-font-family-box",
+                    "settings-mono-font-family-box",
+                ],
+                &[
+                    number_ids!("ui-font-size"),
+                    number_ids!("mono-font-size"),
+                    number_ids!("text-sel-opacity"),
+                ],
+            );
+
+            // Interactive spinner arrows and keyboard Up/Down stepping on UI font size.
+            click_id(&mut scx, "settings-ui-font-size-inc");
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(
+                        view.config.appearance.ui_font_size,
+                        initial_ui_font_size + 1.0
+                    );
+                })
+                .unwrap();
+            assert_eq!(
+                Config::load(Some(&cfg_dir))
+                    .unwrap()
+                    .appearance
+                    .ui_font_size,
+                initial_ui_font_size + 1.0
+            );
+
+            click_id(&mut scx, "settings-ui-font-size-dec");
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(view.config.appearance.ui_font_size, initial_ui_font_size);
+                })
+                .unwrap();
+
+            // Focus the input and step with ArrowUp / ArrowDown, then click arrow while focused.
+            click_id(&mut scx, "settings-ui-font-size-input");
+            scx.simulate_keystrokes("up");
+            scx.run_until_parked();
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(
+                        view.config.appearance.ui_font_size,
+                        initial_ui_font_size + 1.0
+                    );
+                })
+                .unwrap();
+            settings_handle
+                .update(&mut scx, |modal, window, cx| {
+                    assert!(
+                        modal.focused_text_input(window, cx).is_some(),
+                        "ArrowUp stepping should keep focus inside the number input"
+                    );
+                })
+                .unwrap();
+
+            click_id(&mut scx, "settings-ui-font-size-inc");
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(
+                        view.config.appearance.ui_font_size,
+                        initial_ui_font_size + 2.0
+                    );
+                })
+                .unwrap();
+            settings_handle
+                .update(&mut scx, |modal, window, cx| {
+                    assert!(
+                        modal.focused_text_input(window, cx).is_some(),
+                        "Clicking spinner button should not blur a focused number input"
+                    );
+                })
+                .unwrap();
+
+            scx.simulate_keystrokes("down");
+            scx.run_until_parked();
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(
+                        view.config.appearance.ui_font_size,
+                        initial_ui_font_size + 1.0
+                    );
+                })
+                .unwrap();
+
+            // Verify uniform field widths & embedded spinners across Viewer, Search, Window, and Files.
+            assert_section_fields(
+                &mut scx,
+                "settings-nav-viewer",
+                &[],
+                &[
+                    number_ids!("viewer-overview-width"),
+                    number_ids!("viewer-line-height"),
+                    number_ids!("viewer-tab-width"),
+                    number_ids!("viewer-max-chars"),
+                    number_ids!("viewer-surrounding-lines"),
+                    number_ids!("viewer-poll-interval"),
+                ],
+            );
+            click_id(&mut scx, "settings-viewer-max-chars-inc");
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(
+                        view.config.viewer.max_display_chars,
+                        initial_max_chars + 1000
+                    );
+                })
+                .unwrap();
+            click_id(&mut scx, "settings-viewer-max-chars-dec");
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(view.config.viewer.max_display_chars, initial_max_chars);
+                })
+                .unwrap();
+
+            assert_section_fields(
+                &mut scx,
+                "settings-nav-search",
+                &[],
+                &[
+                    number_ids!("search-context-lines"),
+                    number_ids!("search-max-results"),
+                    number_ids!("search-history-limit"),
+                ],
+            );
+
+            assert_section_fields(
+                &mut scx,
+                "settings-nav-window",
+                &["settings-window-title-box"],
+                &[
+                    number_ids!("window-width"),
+                    number_ids!("window-height"),
+                    number_ids!("window-results-height"),
+                    number_ids!("window-resize-sens"),
+                ],
+            );
+
+            assert_section_fields(
+                &mut scx,
+                "settings-nav-files",
+                &["settings-files-state-file-box"],
+                &[number_ids!("files-recent-limit")],
+            );
+        }
+    }
+
+    #[gpui::test]
     fn interactive_fuzzy_search_history_triggers_on_typing_and_down_without_preselection(
         cx: &mut TestAppContext,
     ) {

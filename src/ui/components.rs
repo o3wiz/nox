@@ -10,6 +10,9 @@ pub const TOOLTIP_DELAY: Duration = Duration::from_millis(220);
 /// Standard height for single-line settings inputs, badges, and swatch buttons.
 pub const CONTROL_HEIGHT: Pixels = px(28.0);
 
+/// Width of the embedded up/down spinbutton column inside a numeric input field.
+pub const NUMBER_SPINNER_WIDTH: Pixels = px(22.0);
+
 /// Floating tooltip pairing a concise action label with an optional keyboard shortcut keycap.
 pub struct Tooltip {
     label: SharedString,
@@ -575,6 +578,80 @@ pub fn color_swatch_badge(
         .bg(parsed)
         .cursor_pointer()
         .hover(move |s| s.border_color(hover_border))
+}
+
+fn number_spinner_button(
+    id: SharedString,
+    selector: String,
+    icon: Icon,
+    theme: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let hover_bg = theme.hover;
+    let active_bg = theme.selection;
+    let hover_fg = theme.foreground;
+
+    div()
+        .id(id.clone())
+        .group(id.clone())
+        .debug_selector(move || selector.clone())
+        .flex_1()
+        .w_full()
+        .min_h_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(active_bg))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(on_click)
+        .child(
+            icon.element(px(11.0), theme.muted)
+                .group_hover(id, move |s| s.text_color(hover_fg)),
+        )
+}
+
+/// Embedded HTML-style vertical up/down spinbutton column for numeric input fields.
+pub fn number_input_spinner(
+    id_prefix: &str,
+    selector_prefix: &str,
+    theme: &Theme,
+    on_inc: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_dec: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let spinner_selector = format!("{selector_prefix}-spinner");
+    let inc_id = SharedString::from(format!("{id_prefix}-inc"));
+    let dec_id = SharedString::from(format!("{id_prefix}-dec"));
+    let inc_selector = format!("{selector_prefix}-inc");
+    let dec_selector = format!("{selector_prefix}-dec");
+
+    div()
+        .debug_selector(move || spinner_selector.clone())
+        .w(NUMBER_SPINNER_WIDTH)
+        .h_full()
+        .flex_shrink_0()
+        .border_l_1()
+        .border_color(theme.border)
+        .bg(theme.elevated)
+        .flex()
+        .flex_col()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(number_spinner_button(
+            inc_id,
+            inc_selector,
+            Icon::ChevronUp,
+            theme,
+            on_inc,
+        ))
+        .child(div().h(px(1.0)).w_full().flex_shrink_0().bg(theme.border))
+        .child(number_spinner_button(
+            dec_id,
+            dec_selector,
+            Icon::ChevronDown,
+            theme,
+            on_dec,
+        ))
 }
 
 /// Human-friendly byte count (`4.2 KB`, `12.8 MB`, `512 B`).

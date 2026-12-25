@@ -47,7 +47,6 @@ pub enum Icon {
     Keyboard,
     Trash,
     RotateCcw,
-    Minus,
     Info,
     WindowMinimize,
     WindowMaximize,
@@ -100,7 +99,6 @@ impl Icon {
         Icon::Keyboard,
         Icon::Trash,
         Icon::RotateCcw,
-        Icon::Minus,
         Icon::Info,
         Icon::WindowMinimize,
         Icon::WindowMaximize,
@@ -193,8 +191,6 @@ impl Icon {
             Icon::Trash => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 7 20 7"/><path d="M9 7V5a1.5 1.5 0 0 1 1.5-1.5h3A1.5 1.5 0 0 1 15 5v2"/><path d="M6.5 7 7.5 19a2 2 0 0 0 2 1.8h5a2 2 0 0 0 2-1.8L17.5 7"/><line x1="10" y1="11" x2="10" y2="16.5"/><line x1="14" y1="11" x2="14" y2="16.5"/></svg>"##,
 
             Icon::RotateCcw => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>"##,
-
-            Icon::Minus => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="5.5" y1="12" x2="18.5" y2="12"/></svg>"##,
 
             Icon::Info => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><line x1="12" y1="11.2" x2="12" y2="16"/><circle cx="12" cy="8.2" r="1" fill="#ffffff" stroke="none"/></svg>"##,
 
