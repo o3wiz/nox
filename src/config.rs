@@ -464,6 +464,8 @@ pub enum Command {
     OpenAbout,
     SetSearchStartLine,
     SetSearchEndLine,
+    FocusSearchStartLine,
+    FocusSearchEndLine,
 }
 impl Command {
     pub const ALL: &'static [Command] = &[
@@ -545,6 +547,8 @@ impl Command {
         Self::OpenAbout,
         Self::SetSearchStartLine,
         Self::SetSearchEndLine,
+        Self::FocusSearchStartLine,
+        Self::FocusSearchEndLine,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -627,6 +631,8 @@ impl Command {
             Self::OpenAbout => "open_about",
             Self::SetSearchStartLine => "set_search_start_line",
             Self::SetSearchEndLine => "set_search_end_line",
+            Self::FocusSearchStartLine => "focus_search_start_line",
+            Self::FocusSearchEndLine => "focus_search_end_line",
         }
     }
 }

@@ -2810,3 +2810,97 @@ fn search_line_limit_shortcuts_default_binding_and_migration() {
         Command::SetSearchEndLine
     ));
 }
+
+#[test]
+fn search_line_focus_shortcuts_default_binding_and_migration() {
+    use nox::config::{Command, KeyContext};
+
+    let defaults = Config::load(None).unwrap();
+    let has_binding = |cfg: &Config, keys: &str, context: KeyContext, action: Command| {
+        cfg.keyboard
+            .bindings
+            .iter()
+            .any(|b| b.keys == keys && b.context == context && b.action == action)
+    };
+
+    assert!(has_binding(
+        &defaults,
+        "secondary-alt-s",
+        KeyContext::Workspace,
+        Command::FocusSearchStartLine
+    ));
+    assert!(has_binding(
+        &defaults,
+        "secondary-alt-e",
+        KeyContext::Workspace,
+        Command::FocusSearchEndLine
+    ));
+
+    // Migrating an older keyboard.json adds `secondary-alt-s` and `secondary-alt-e` in Workspace context.
+    let upgrade_dir = tempdir().unwrap();
+    fs::write(
+        upgrade_dir.path().join("keyboard.json"),
+        r#"{
+  "$schema": "schemas/keyboard.schema.json",
+  "bindings": [
+    { "keys": "secondary-f", "context": "Workspace", "action": "focus_search" }
+  ]
+}"#,
+    )
+    .unwrap();
+    let report = config::migrate_config(upgrade_dir.path()).unwrap();
+    assert!(report.added_bindings >= 2);
+    let upgraded = Config::load(Some(upgrade_dir.path())).unwrap();
+    assert!(has_binding(
+        &upgraded,
+        "secondary-alt-s",
+        KeyContext::Workspace,
+        Command::FocusSearchStartLine
+    ));
+    assert!(has_binding(
+        &upgraded,
+        "secondary-alt-e",
+        KeyContext::Workspace,
+        Command::FocusSearchEndLine
+    ));
+
+    // User-customized rebindings are preserved without re-adding defaults.
+    let custom_dir = tempdir().unwrap();
+    fs::write(
+        custom_dir.path().join("keyboard.json"),
+        r#"{
+  "$schema": "schemas/keyboard.schema.json",
+  "bindings": [
+    { "keys": "secondary-shift-s", "context": "Workspace", "action": "focus_search_start_line" },
+    { "keys": "secondary-shift-e", "context": "Workspace", "action": "focus_search_end_line" }
+  ]
+}"#,
+    )
+    .unwrap();
+    config::migrate_config(custom_dir.path()).unwrap();
+    let custom_migrated = Config::load(Some(custom_dir.path())).unwrap();
+    assert!(has_binding(
+        &custom_migrated,
+        "secondary-shift-s",
+        KeyContext::Workspace,
+        Command::FocusSearchStartLine
+    ));
+    assert!(has_binding(
+        &custom_migrated,
+        "secondary-shift-e",
+        KeyContext::Workspace,
+        Command::FocusSearchEndLine
+    ));
+    assert!(!has_binding(
+        &custom_migrated,
+        "secondary-alt-s",
+        KeyContext::Workspace,
+        Command::FocusSearchStartLine
+    ));
+    assert!(!has_binding(
+        &custom_migrated,
+        "secondary-alt-e",
+        KeyContext::Workspace,
+        Command::FocusSearchEndLine
+    ));
+}

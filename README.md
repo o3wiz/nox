@@ -70,7 +70,7 @@ Hover any toolbar icon to see its label and shortcut.
 
 ### Searching & saved patterns
 - **Search**: Type a query and press `Enter`. Toggle **Regex**, **Match case**, **Whole words**, **Exclude matches**, and **Match highlighting** from the icons inside the search bar.
-  - **Line range limits**: Optionally fill in the **Start** and/or **End** 1-based line numbers next to the search box to restrict matching to an inclusive line window (leave either field blank for an open-ended range; when both are set, start must be less than or equal to end). Press `Shift+S` or `Shift+E` in a log pane to set the start or end limit to the current line.
+  - **Line range limits**: Optionally fill in the **Start** and/or **End** 1-based line numbers next to the search box (`Cmd/Ctrl+Alt+S` / `Cmd/Ctrl+Alt+E`) to restrict matching to an inclusive line window (leave either field blank for an open-ended range; when both are set, start must be less than or equal to end). Press `Shift+S` or `Shift+E` in a log pane to set the start or end limit to the current line.
   - In regex mode, match highlighting emphasizes capturing groups when present (or the whole match otherwise).
   - **Search history**: Past queries are remembered (up to 10 by default, configurable via `search.history_limit` or **Settings → Search**). Start typing or press `↓` in the search bar to open interactive fuzzy search history without pre-selecting a result—press `Enter` to search what you typed, or use `↑`/`↓` (or click) to pick a past query.
 - **Saved patterns**: Press `Cmd/Ctrl+P` (or open **Patterns**) and type to fuzzy-filter your presets.
@@ -101,6 +101,7 @@ Hover any toolbar icon to see its label and shortcut.
 | `Cmd/Ctrl+,` | Open settings |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
 | `Cmd/Ctrl+F` / `Cmd/Ctrl+L` | Focus search / go to line |
+| `Cmd/Ctrl+Alt+S` / `Cmd/Ctrl+Alt+E` | Focus search start / end line input |
 | `Cmd/Ctrl+P` | Saved patterns picker |
 | `Cmd/Ctrl+Alt+H` | Toggle match highlighting |
 | `F3` / `Shift+F3` | Next / previous match |

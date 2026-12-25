@@ -56,7 +56,9 @@ use nox::{
 use regex::Regex;
 use resize::{
     FILE_PATH_BAR_HEIGHT, RESIZE_SASH_HEIGHT, ResizeDirection, ResizeMotion, ResultsResizeDrag,
-    height_for_drag, is_main_hidden, is_results_hidden, results_height_bounds,
+    SEARCH_BAR_BOTTOM_PADDING, SEARCH_BAR_CONTROL_HEIGHT, SEARCH_BAR_HEIGHT,
+    SEARCH_BAR_TOP_PADDING, height_for_drag, is_main_hidden, is_results_hidden,
+    results_height_bounds,
 };
 use scrollbar::{
     DEFAULT_SCROLLBAR_WIDTH, HORIZONTAL_BAR_HEIGHT, RevealOutcome, RevealStrategy, ScrollAxis,
@@ -4473,6 +4475,14 @@ impl Workspace {
                 self.set_search_line_bound_from_log(false, window, cx);
                 return;
             }
+            Command::FocusSearchStartLine => {
+                self.focus_start_line_input(window, cx);
+                return;
+            }
+            Command::FocusSearchEndLine => {
+                self.focus_end_line_input(window, cx);
+                return;
+            }
             Command::MoveToLineStart
             | Command::MoveToLineEnd
             | Command::SelectToLineStart
@@ -5195,26 +5205,34 @@ impl Workspace {
         cx.notify();
     }
 
-    fn focus_start_line_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_line_input.update(cx, |input, cx| {
+    fn focus_line_range_input(
+        &mut self,
+        is_start: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        self.on_line_range_input_focus(cx);
+        let target = if is_start {
+            &self.start_line_input
+        } else {
+            &self.end_line_input
+        };
+        target.update(cx, |input, cx| {
             input.select_document(cx);
         });
-        self.start_line_input
-            .read(cx)
-            .focus_handle(cx)
-            .focus(window, cx);
+        target.read(cx).focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 
+    fn focus_start_line_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_line_range_input(true, window, cx);
+    }
+
     fn focus_end_line_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.end_line_input.update(cx, |input, cx| {
-            input.select_document(cx);
-        });
-        self.end_line_input
-            .read(cx)
-            .focus_handle(cx)
-            .focus(window, cx);
-        cx.notify();
+        self.focus_line_range_input(false, window, cx);
     }
 
     fn set_search_line_bound_from_log(
@@ -8942,10 +8960,11 @@ impl Workspace {
         .inset_0();
 
         let search_box = div()
+            .debug_selector(|| "search-box".into())
             .relative()
             .flex_1()
             .min_w(px(160.))
-            .h(px(34.))
+            .h(px(SEARCH_BAR_CONTROL_HEIGHT))
             .pl_2p5()
             .pr_1()
             .rounded_md()
@@ -9286,10 +9305,10 @@ impl Workspace {
         let start_tip_label: SharedString = start_tip_text.into();
         let end_tip_label: SharedString = end_tip_text.into();
         let start_tip_shortcut = (!start_invalid)
-            .then(|| t.shortcut(Command::SetSearchStartLine))
+            .then(|| t.shortcut(Command::FocusSearchStartLine))
             .flatten();
         let end_tip_shortcut = (!end_invalid)
-            .then(|| t.shortcut(Command::SetSearchEndLine))
+            .then(|| t.shortcut(Command::FocusSearchEndLine))
             .flatten();
         let start_tip_theme = t.clone();
         let end_tip_theme = t.clone();
@@ -9327,7 +9346,7 @@ impl Workspace {
                 this.submit_search(window, cx);
             }))
             .flex_shrink_0()
-            .h(px(34.))
+            .h(px(SEARCH_BAR_CONTROL_HEIGHT))
             .pl_2()
             .pr_1()
             .rounded_md()
@@ -9483,7 +9502,10 @@ impl Workspace {
             .child(clear_range_slot);
 
         let mut bar = div()
-            .h(px(44.))
+            .debug_selector(|| "search-bar".into())
+            .h(px(SEARCH_BAR_HEIGHT))
+            .pt(px(SEARCH_BAR_TOP_PADDING))
+            .pb(px(SEARCH_BAR_BOTTOM_PADDING))
             .flex_shrink_0()
             .bg(t.panel)
             .px_3()
@@ -9935,6 +9957,7 @@ impl Render for Workspace {
 
             let results_header =
                 div()
+                    .debug_selector(|| "results-header".into())
                     .h(px(30.))
                     .px_3()
                     .flex_shrink_0()
@@ -13657,6 +13680,65 @@ mod tests {
                 "clicking file path bar chrome while main is hidden should keep filter pane focused"
             );
         });
+    }
+
+    #[gpui::test]
+    fn search_bar_bottom_padding_balances_resize_sash_above(cx: &mut TestAppContext) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("sample.log");
+        std::fs::write(&file, "INFO hello\nERROR world\n").unwrap();
+
+        let (view, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(config, vec![file], window, cx));
+        wait_for_tab_loaded(&view, 0, cx);
+
+        let sash = cx
+            .debug_bounds("results-resize-sash")
+            .expect("resize sash should render");
+        let search_bar = cx
+            .debug_bounds("search-bar")
+            .expect("search bar should render");
+        let search_box = cx
+            .debug_bounds("search-box")
+            .expect("search box should render");
+        let line_range = cx
+            .debug_bounds("search-line-range")
+            .expect("line range box should render");
+        let results_header = cx
+            .debug_bounds("results-header")
+            .expect("results header should render");
+
+        assert_eq!(search_bar.size.height, px(SEARCH_BAR_HEIGHT));
+        assert_eq!(search_box.size.height, px(SEARCH_BAR_CONTROL_HEIGHT));
+        assert_eq!(line_range.size.height, px(SEARCH_BAR_CONTROL_HEIGHT));
+
+        // The resize sash owns a 1px top border plus 7px of panel background seamlessly above
+        // the search bar; the search bar's bottom padding must match the full panel band above
+        // the search controls before the results header's 1px top border.
+        let inner_top_pad = search_box.origin.y - search_bar.origin.y;
+        let visible_above = search_box.origin.y - (sash.origin.y + px(1.0));
+        let visible_below = results_header.origin.y - search_box.bottom();
+
+        assert!(
+            visible_below > inner_top_pad,
+            "search bar bottom padding ({visible_below:?}) should exceed inner top padding ({inner_top_pad:?}) to offset the resize sash"
+        );
+        assert!(
+            (visible_above - visible_below).abs() <= px(0.5),
+            "visible panel space above ({visible_above:?}) and below ({visible_below:?}) search box should match"
+        );
+        assert!(
+            (search_box.origin.y - line_range.origin.y).abs() <= px(0.5),
+            "search controls should stay vertically aligned"
+        );
     }
 
     #[gpui::test]
@@ -24278,6 +24360,357 @@ mod tests {
     }
 
     #[gpui::test]
+    fn settings_fields_use_constant_width_and_embedded_number_spinners(cx: &mut TestAppContext) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        let initial_ui_font_size = config.appearance.ui_font_size;
+        let initial_max_chars = config.viewer.max_display_chars;
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_dir = dir.path().join("cfg");
+
+        let ws_handle = cx.add_window(|window, cx| {
+            Workspace::new_with_config_dir(config, Some(cfg_dir.clone()), Vec::new(), window, cx)
+        });
+        ws_handle
+            .update(cx, |view, window, cx| {
+                view.command(Command::OpenSettings, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let settings_handle = cx
+            .windows()
+            .into_iter()
+            .find_map(|w| w.downcast::<SettingsModal>())
+            .expect("SettingsModal window");
+
+        {
+            let mut scx = VisualTestContext::from_window(settings_handle.into(), cx);
+            scx.run_until_parked();
+
+            macro_rules! number_ids {
+                ($prefix:literal) => {
+                    (
+                        $prefix,
+                        concat!("settings-", $prefix, "-box"),
+                        concat!("settings-", $prefix, "-input"),
+                        concat!("settings-", $prefix, "-spinner"),
+                        concat!("settings-", $prefix, "-inc"),
+                        concat!("settings-", $prefix, "-dec"),
+                    )
+                };
+            }
+
+            let scroll_into_view =
+                |scx: &mut VisualTestContext, id: &'static str| -> Bounds<Pixels> {
+                    let mut bounds = scx
+                        .debug_bounds(id)
+                        .unwrap_or_else(|| panic!("expected element {id}"));
+                    if let Some(content) = scx.debug_bounds("settings-content")
+                        && bounds.origin.x >= content.origin.x
+                    {
+                        if bounds.bottom() > content.bottom() {
+                            let delta = f32::from(bounds.bottom() - content.bottom()) + 40.0;
+                            scx.simulate_event(ScrollWheelEvent {
+                                position: content.center(),
+                                delta: ScrollDelta::Pixels(point(px(0.0), px(-delta))),
+                                modifiers: Modifiers::none(),
+                                touch_phase: TouchPhase::Moved,
+                            });
+                            scx.run_until_parked();
+                            bounds = scx
+                                .debug_bounds(id)
+                                .unwrap_or_else(|| panic!("expected scrolled element {id}"));
+                        } else if bounds.origin.y < content.origin.y {
+                            let delta = f32::from(content.origin.y - bounds.origin.y) + 40.0;
+                            scx.simulate_event(ScrollWheelEvent {
+                                position: content.center(),
+                                delta: ScrollDelta::Pixels(point(px(0.0), px(delta))),
+                                modifiers: Modifiers::none(),
+                                touch_phase: TouchPhase::Moved,
+                            });
+                            scx.run_until_parked();
+                            bounds = scx
+                                .debug_bounds(id)
+                                .unwrap_or_else(|| panic!("expected scrolled element {id}"));
+                        }
+                    }
+                    bounds
+                };
+
+            let click_id = |scx: &mut VisualTestContext, id: &'static str| {
+                let bounds = scroll_into_view(scx, id);
+                scx.simulate_click(bounds.center(), Modifiers::none());
+                scx.run_until_parked();
+            };
+
+            let assert_section_fields = |scx: &mut VisualTestContext,
+                                         nav_id: &'static str,
+                                         text_boxes: &[&'static str],
+                                         number_fields: &[(
+                &'static str,
+                &'static str,
+                &'static str,
+                &'static str,
+                &'static str,
+                &'static str,
+            )]| {
+                click_id(scx, nav_id);
+                let mut expected_left: Option<Pixels> = None;
+
+                let mut check_box_alignment = |label: &str, box_bounds: Bounds<Pixels>| {
+                    assert_eq!(
+                        box_bounds.size.width,
+                        settings::SETTING_FIELD_WIDTH,
+                        "{label}: expected constant width {:?}",
+                        settings::SETTING_FIELD_WIDTH
+                    );
+                    assert_eq!(
+                        box_bounds.size.height,
+                        components::CONTROL_HEIGHT,
+                        "{label}: expected constant height {:?}",
+                        components::CONTROL_HEIGHT
+                    );
+                    if let Some(left) = expected_left {
+                        assert!(
+                            (f32::from(box_bounds.origin.x) - f32::from(left)).abs() <= 0.5,
+                            "{label}: expected aligned left edge {left:?}, got {:?}",
+                            box_bounds.origin.x
+                        );
+                    } else {
+                        expected_left = Some(box_bounds.origin.x);
+                    }
+                };
+
+                for &box_id in text_boxes {
+                    let bounds = scroll_into_view(scx, box_id);
+                    check_box_alignment(box_id, bounds);
+                }
+
+                for &(prefix, box_id, input_id, spinner_id, inc_id, dec_id) in number_fields {
+                    let box_bounds = scroll_into_view(scx, box_id);
+                    check_box_alignment(box_id, box_bounds);
+
+                    let input_bounds = scx
+                        .debug_bounds(input_id)
+                        .unwrap_or_else(|| panic!("missing {input_id}"));
+                    let spinner_bounds = scx
+                        .debug_bounds(spinner_id)
+                        .unwrap_or_else(|| panic!("missing {spinner_id}"));
+                    let inc_bounds = scx
+                        .debug_bounds(inc_id)
+                        .unwrap_or_else(|| panic!("missing {inc_id}"));
+                    let dec_bounds = scx
+                        .debug_bounds(dec_id)
+                        .unwrap_or_else(|| panic!("missing {dec_id}"));
+
+                    // Spinner sits flush inside the right edge of the input box.
+                    assert_eq!(spinner_bounds.size.width, components::NUMBER_SPINNER_WIDTH);
+                    assert!(
+                        input_bounds.right() <= spinner_bounds.origin.x + px(0.5),
+                        "{prefix}: input ({input_bounds:?}) must sit to the left of spinner ({spinner_bounds:?})"
+                    );
+                    assert!(
+                        spinner_bounds.origin.x >= box_bounds.origin.x
+                            && spinner_bounds.right() <= box_bounds.right() + px(0.5)
+                            && (f32::from(box_bounds.right() - spinner_bounds.right()) - 1.0).abs()
+                                <= 1.0,
+                        "{prefix}: spinner ({spinner_bounds:?}) must sit flush inside right edge of box ({box_bounds:?})"
+                    );
+                    assert!(
+                        spinner_bounds.origin.y >= box_bounds.origin.y
+                            && spinner_bounds.bottom() <= box_bounds.bottom() + px(0.5),
+                        "{prefix}: spinner ({spinner_bounds:?}) must stay vertically inside box ({box_bounds:?})"
+                    );
+
+                    // Up button sits directly above down button inside the right-side spinner.
+                    assert!(
+                        inc_bounds.origin.x >= spinner_bounds.origin.x
+                            && inc_bounds.right() <= spinner_bounds.right() + px(0.5)
+                            && dec_bounds.origin.x >= spinner_bounds.origin.x
+                            && dec_bounds.right() <= spinner_bounds.right() + px(0.5),
+                        "{prefix}: inc ({inc_bounds:?}) and dec ({dec_bounds:?}) must stay inside spinner ({spinner_bounds:?})"
+                    );
+                    assert!(
+                        inc_bounds.bottom() <= dec_bounds.origin.y + px(0.5),
+                        "{prefix}: up arrow ({inc_bounds:?}) must sit above down arrow ({dec_bounds:?})"
+                    );
+                    assert!(
+                        (f32::from(inc_bounds.origin.x) - f32::from(dec_bounds.origin.x)).abs()
+                            <= 0.5
+                            && (f32::from(inc_bounds.size.width)
+                                - f32::from(dec_bounds.size.width))
+                            .abs()
+                                <= 0.5,
+                        "{prefix}: up ({inc_bounds:?}) and down ({dec_bounds:?}) buttons must align horizontally"
+                    );
+                    assert!(
+                        (f32::from(inc_bounds.size.height) - f32::from(dec_bounds.size.height))
+                            .abs()
+                            <= 1.0,
+                        "{prefix}: up ({inc_bounds:?}) and down ({dec_bounds:?}) buttons must have equal height"
+                    );
+                }
+            };
+
+            assert_section_fields(
+                &mut scx,
+                "settings-nav-appearance",
+                &[
+                    "settings-ui-font-family-box",
+                    "settings-mono-font-family-box",
+                ],
+                &[
+                    number_ids!("ui-font-size"),
+                    number_ids!("mono-font-size"),
+                    number_ids!("text-sel-opacity"),
+                ],
+            );
+
+            // Interactive spinner arrows and keyboard Up/Down stepping on UI font size.
+            click_id(&mut scx, "settings-ui-font-size-inc");
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(
+                        view.config.appearance.ui_font_size,
+                        initial_ui_font_size + 1.0
+                    );
+                })
+                .unwrap();
+            assert_eq!(
+                Config::load(Some(&cfg_dir))
+                    .unwrap()
+                    .appearance
+                    .ui_font_size,
+                initial_ui_font_size + 1.0
+            );
+
+            click_id(&mut scx, "settings-ui-font-size-dec");
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(view.config.appearance.ui_font_size, initial_ui_font_size);
+                })
+                .unwrap();
+
+            // Focus the input and step with ArrowUp / ArrowDown, then click arrow while focused.
+            click_id(&mut scx, "settings-ui-font-size-input");
+            scx.simulate_keystrokes("up");
+            scx.run_until_parked();
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(
+                        view.config.appearance.ui_font_size,
+                        initial_ui_font_size + 1.0
+                    );
+                })
+                .unwrap();
+            settings_handle
+                .update(&mut scx, |modal, window, cx| {
+                    assert!(
+                        modal.focused_text_input(window, cx).is_some(),
+                        "ArrowUp stepping should keep focus inside the number input"
+                    );
+                })
+                .unwrap();
+
+            click_id(&mut scx, "settings-ui-font-size-inc");
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(
+                        view.config.appearance.ui_font_size,
+                        initial_ui_font_size + 2.0
+                    );
+                })
+                .unwrap();
+            settings_handle
+                .update(&mut scx, |modal, window, cx| {
+                    assert!(
+                        modal.focused_text_input(window, cx).is_some(),
+                        "Clicking spinner button should not blur a focused number input"
+                    );
+                })
+                .unwrap();
+
+            scx.simulate_keystrokes("down");
+            scx.run_until_parked();
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(
+                        view.config.appearance.ui_font_size,
+                        initial_ui_font_size + 1.0
+                    );
+                })
+                .unwrap();
+
+            // Verify uniform field widths & embedded spinners across Viewer, Search, Window, and Files.
+            assert_section_fields(
+                &mut scx,
+                "settings-nav-viewer",
+                &[],
+                &[
+                    number_ids!("viewer-overview-width"),
+                    number_ids!("viewer-line-height"),
+                    number_ids!("viewer-tab-width"),
+                    number_ids!("viewer-max-chars"),
+                    number_ids!("viewer-surrounding-lines"),
+                    number_ids!("viewer-poll-interval"),
+                ],
+            );
+            click_id(&mut scx, "settings-viewer-max-chars-inc");
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(
+                        view.config.viewer.max_display_chars,
+                        initial_max_chars + 1000
+                    );
+                })
+                .unwrap();
+            click_id(&mut scx, "settings-viewer-max-chars-dec");
+            ws_handle
+                .read_with(&scx, |view, _| {
+                    assert_eq!(view.config.viewer.max_display_chars, initial_max_chars);
+                })
+                .unwrap();
+
+            assert_section_fields(
+                &mut scx,
+                "settings-nav-search",
+                &[],
+                &[
+                    number_ids!("search-context-lines"),
+                    number_ids!("search-max-results"),
+                    number_ids!("search-history-limit"),
+                ],
+            );
+
+            assert_section_fields(
+                &mut scx,
+                "settings-nav-window",
+                &["settings-window-title-box"],
+                &[
+                    number_ids!("window-width"),
+                    number_ids!("window-height"),
+                    number_ids!("window-results-height"),
+                    number_ids!("window-resize-sens"),
+                ],
+            );
+
+            assert_section_fields(
+                &mut scx,
+                "settings-nav-files",
+                &["settings-files-state-file-box"],
+                &[number_ids!("files-recent-limit")],
+            );
+        }
+    }
+
+    #[gpui::test]
     fn interactive_fuzzy_search_history_triggers_on_typing_and_down_without_preselection(
         cx: &mut TestAppContext,
     ) {
@@ -27833,6 +28266,201 @@ mod tests {
                 view.search_apply_button_state(cx),
                 (ButtonTone::Disabled, None)
             );
+        });
+    }
+
+    #[gpui::test]
+    fn workspace_shortcuts_focus_search_start_and_end_line_inputs(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let log_path = directory.path().join("app.log");
+        std::fs::write(
+            &log_path,
+            concat!(
+                "ERROR line 1\n",
+                "INFO line 2\n",
+                "ERROR line 3\n",
+                "ERROR line 4\n",
+                "INFO line 5\n",
+                "ERROR line 6\n",
+            ),
+        )
+        .unwrap();
+
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        config.search.mode = SearchMode::Literal;
+
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let focus_start_key = if cfg!(target_os = "macos") {
+            "cmd-alt-s"
+        } else {
+            "ctrl-alt-s"
+        };
+        let focus_end_key = if cfg!(target_os = "macos") {
+            "cmd-alt-e"
+        } else {
+            "ctrl-alt-e"
+        };
+        let expected_start_shortcut = if cfg!(target_os = "macos") {
+            "⌘⌥S"
+        } else {
+            "Ctrl+Alt+S"
+        };
+        let expected_end_shortcut = if cfg!(target_os = "macos") {
+            "⌘⌥E"
+        } else {
+            "Ctrl+Alt+E"
+        };
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new(config.clone(), vec![log_path.clone()], window, cx)
+        });
+        wait_for_tab_loaded(&view, 0, cx);
+
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.theme
+                    .shortcut(Command::FocusSearchStartLine)
+                    .as_deref(),
+                Some(expected_start_shortcut)
+            );
+            assert_eq!(
+                view.theme.shortcut(Command::FocusSearchEndLine).as_deref(),
+                Some(expected_end_shortcut)
+            );
+        });
+
+        // Start with an active query and focus in the main log pane.
+        view.update_in(cx, |view, window, cx| {
+            view.set_search_input_silently("ERROR", None, cx);
+            view.command(Command::Search, window, cx);
+            view.focus_pane(Pane::Main, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs[0].results.matches, vec![0, 2, 3, 5]);
+        });
+
+        // Pressing secondary-alt-s from the log pane focuses Start; typing and pressing Enter filters.
+        cx.simulate_keystrokes(focus_start_key);
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.start_line_input_focused(window, cx));
+            assert!(!view.end_line_input_focused(window, cx));
+        });
+        cx.simulate_input("3");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.tabs[0].line_range,
+                SearchLineRange {
+                    start: Some(3),
+                    end: None,
+                }
+            );
+            assert_eq!(view.tabs[0].results.matches, vec![2, 3, 5]);
+        });
+
+        // From Search with search history open, secondary-alt-e dismisses history and focuses End.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+            view.open_search_history(true, cx);
+            assert!(view.show_search_history);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(focus_end_key);
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.end_line_input_focused(window, cx));
+            assert!(!view.show_search_history);
+        });
+        cx.simulate_input("4");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.tabs[0].line_range,
+                SearchLineRange {
+                    start: Some(3),
+                    end: Some(4),
+                }
+            );
+            assert_eq!(view.tabs[0].results.matches, vec![2, 3]);
+        });
+
+        // Re-focusing Start selects its existing value so typing replaces it cleanly.
+        cx.simulate_keystrokes(focus_start_key);
+        cx.run_until_parked();
+        cx.simulate_input("2");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.start_line_input.read(cx).as_str(), "2");
+        });
+
+        // Triggering from GoTo, Presets, and FilePath overlays dismisses them and focuses the field.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::GoToLine, window, cx);
+            assert!(view.show_goto);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(focus_end_key);
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(!view.show_goto);
+            assert!(view.end_line_input_focused(window, cx));
+        });
+
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::TogglePresets, window, cx);
+            assert!(view.show_presets);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(focus_start_key);
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(!view.show_presets);
+            assert!(view.start_line_input_focused(window, cx));
+        });
+
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusFilePath, window, cx);
+            assert!(view.path_input_focused(window, cx));
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(focus_end_key);
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(!view.path_input_focused(window, cx));
+            assert!(view.end_line_input_focused(window, cx));
+        });
+
+        // Pressing Escape returns focus to the log pane.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(!view.end_line_input_focused(window, cx));
+            assert!(!view.start_line_input_focused(window, cx));
+        });
+
+        // On the empty welcome screen (no open tabs), both shortcuts are safe no-ops.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::CloseTab, window, cx);
+            assert!(view.tabs.is_empty());
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(focus_start_key);
+        cx.simulate_keystrokes(focus_end_key);
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(!view.start_line_input_focused(window, cx));
+            assert!(!view.end_line_input_focused(window, cx));
+            assert!(view.focus.is_focused(window));
         });
     }
 }

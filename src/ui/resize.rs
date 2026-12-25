@@ -7,8 +7,27 @@ use std::time::{Duration, Instant};
 /// Height of the editable file path strip pinned above the source log pane.
 pub const FILE_PATH_BAR_HEIGHT: f32 = 28.0;
 
-/// Height of the horizontal split sash between the source log and search/filter dock.
+/// Height of the horizontal split sash between the source log and search/filter dock
+/// (1px top border + 7px panel band containing the centered resize grip).
 pub const RESIZE_SASH_HEIGHT: f32 = 8.0;
+
+/// Width of the top hairline border painted along the split sash.
+const RESIZE_SASH_TOP_BORDER: f32 = 1.0;
+
+/// Height of the primary input controls inside the search bar.
+pub const SEARCH_BAR_CONTROL_HEIGHT: f32 = 34.0;
+
+/// Top padding inside the search bar directly beneath the split sash.
+pub const SEARCH_BAR_TOP_PADDING: f32 = 5.0;
+
+/// Bottom padding inside the search bar, balanced to match the visible panel space
+/// above the search controls (the split sash interior plus `SEARCH_BAR_TOP_PADDING`).
+pub const SEARCH_BAR_BOTTOM_PADDING: f32 =
+    (RESIZE_SASH_HEIGHT - RESIZE_SASH_TOP_BORDER) + SEARCH_BAR_TOP_PADDING;
+
+/// Total height of the search bar row beneath the split sash.
+pub const SEARCH_BAR_HEIGHT: f32 =
+    SEARCH_BAR_TOP_PADDING + SEARCH_BAR_CONTROL_HEIGHT + SEARCH_BAR_BOTTOM_PADDING;
 
 /// Base step (in logical pixels) applied on a single tap or button click.
 pub const BASE_RESIZE_STEP: f32 = 16.0;
@@ -42,7 +61,6 @@ pub const REPEAT_HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(300);
 const MAX_FRAME_DT_SECS: f32 = 0.05;
 
 const HEADER_HEIGHT: f32 = 46.0;
-const SEARCH_BAR_HEIGHT: f32 = 44.0;
 const RESULTS_HEADER_HEIGHT: f32 = 30.0;
 const STATUS_BAR_HEIGHT: f32 = 26.0;
 const ERROR_BANNER_HEIGHT: f32 = 40.0;
@@ -340,21 +358,21 @@ mod tests {
     #[test]
     fn results_height_bounds_allow_full_collapse_to_bottom_and_stop_at_file_path_bar() {
         // Default 850px window with status bar and no error banner:
-        // fixed chrome = 46 + 28 + 8 + 44 + 30 + 26 = 182; max = 668.
-        assert_eq!(results_height_bounds(850.0, true, false), (0.0, 668.0));
+        // fixed chrome = 46 + 28 + 8 + 51 + 30 + 26 = 189; max = 661.
+        assert_eq!(results_height_bounds(850.0, true, false), (0.0, 661.0));
         // Without status bar (+26px room).
-        assert_eq!(results_height_bounds(850.0, false, false), (0.0, 694.0));
+        assert_eq!(results_height_bounds(850.0, false, false), (0.0, 687.0));
         // With error banner (-40px room).
-        assert_eq!(results_height_bounds(850.0, true, true), (0.0, 628.0));
-        // Minimum supported window height (480px): 480 - 182 = 298.
-        assert_eq!(results_height_bounds(480.0, true, false), (0.0, 298.0));
+        assert_eq!(results_height_bounds(850.0, true, true), (0.0, 621.0));
+        // Minimum supported window height (480px): 480 - 189 = 291.
+        assert_eq!(results_height_bounds(480.0, true, false), (0.0, 291.0));
         // Cramped viewport never goes negative.
         assert_eq!(results_height_bounds(100.0, true, false), (0.0, 0.0));
 
         assert!(is_results_hidden(0.0));
         assert!(!is_results_hidden(16.0));
-        assert!(is_main_hidden(668.0, 668.0));
-        assert!(!is_main_hidden(652.0, 668.0));
+        assert!(is_main_hidden(661.0, 661.0));
+        assert!(!is_main_hidden(645.0, 661.0));
         assert!(!is_main_hidden(0.0, 0.0));
     }
 
@@ -364,13 +382,13 @@ mod tests {
             start_y: 500.0,
             start_height: 250.0,
         };
-        let bounds = (0.0, 668.0);
+        let bounds = (0.0, 661.0);
         // Dragging up by 120px grows height from 250 -> 370.
         assert_eq!(height_for_drag(drag, 380.0, bounds), 370.0);
         // Dragging down by 100px shrinks height from 250 -> 150.
         assert_eq!(height_for_drag(drag, 600.0, bounds), 150.0);
-        // Dragging to top hides main pane below file path bar (668), dragging to bottom hides filter pane (0).
-        assert_eq!(height_for_drag(drag, -200.0, bounds), 668.0);
+        // Dragging to top hides main pane below file path bar (661), dragging to bottom hides filter pane (0).
+        assert_eq!(height_for_drag(drag, -200.0, bounds), 661.0);
         assert_eq!(height_for_drag(drag, 950.0, bounds), 0.0);
     }
 
