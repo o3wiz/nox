@@ -166,12 +166,25 @@ impl LogFile {
         Ok(text)
     }
     pub fn lines(&self) -> impl BufRead {
+        self.lines_in_range(0..self.len())
+    }
+    pub fn lines_in_range(&self, range: std::ops::Range<usize>) -> impl BufRead {
+        let len = self.offsets.len();
+        let start = range.start.min(len);
+        let end = range.end.min(len);
+        let (position, end_byte) = if start >= end {
+            (0, 0)
+        } else {
+            let start_byte = self.offsets[start];
+            let end_byte = self.offsets.get(end).copied().unwrap_or(self.stamp.len);
+            (start_byte, end_byte)
+        };
         BufReader::with_capacity(
             256 * 1024,
             PositionedReader {
                 file: self.file.clone(),
-                position: 0,
-                end: self.stamp.len,
+                position,
+                end: end_byte,
             },
         )
     }

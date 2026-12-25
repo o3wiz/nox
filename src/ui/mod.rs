@@ -38,7 +38,8 @@ use nox::{
         resolve_input_path,
     },
     search::{
-        self, MatchCopyResult, SearchResults, append_preset_to_regex, append_regex_alternative,
+        self, LineRangeError, MatchCopyResult, SearchLineRange, SearchResults,
+        append_preset_to_regex, append_regex_alternative,
     },
     selection::{LineSelection, TextPosition, TextSelection, word_range_at},
     session::{self, SavedTab, Session},
@@ -180,6 +181,28 @@ fn sanitize_single_line_search_text(text: &str) -> String {
     text.replace(['\r', '\n'], "")
 }
 
+fn line_range_field_tooltip(is_start: bool, start_raw: &str, end_raw: &str) -> (String, bool) {
+    let field_result = if is_start {
+        SearchLineRange::parse(start_raw, "")
+    } else {
+        SearchLineRange::parse("", end_raw)
+    };
+    if let Err(err) = field_result {
+        return (err.to_string(), true);
+    }
+    if let Err(err @ LineRangeError::StartAfterEnd { .. }) =
+        SearchLineRange::parse(start_raw, end_raw)
+    {
+        return (err.to_string(), true);
+    }
+    let label = if is_start {
+        "Search start line"
+    } else {
+        "Search end line"
+    };
+    (label.to_owned(), false)
+}
+
 fn utf16_range_for_utf8(text: &str, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
     let start = text[..range.start].encode_utf16().count();
     let end = start + text[range.start..range.end].encode_utf16().count();
@@ -266,6 +289,38 @@ enum WindowLaunch {
     },
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct ExecutedSearch {
+    query: String,
+    mode: SearchMode,
+    case_sensitive: bool,
+    whole_word: bool,
+    invert: bool,
+    line_range: SearchLineRange,
+}
+
+impl ExecutedSearch {
+    fn new(query: String, options: &SearchConfig, line_range: SearchLineRange) -> Self {
+        Self {
+            query,
+            mode: options.mode,
+            case_sensitive: options.case_sensitive,
+            whole_word: options.whole_word,
+            invert: options.invert,
+            line_range,
+        }
+    }
+
+    fn matches(&self, query: &str, options: &SearchConfig, line_range: SearchLineRange) -> bool {
+        self.query == query
+            && self.mode == options.mode
+            && self.case_sensitive == options.case_sensitive
+            && self.whole_word == options.whole_word
+            && self.invert == options.invert
+            && self.line_range == line_range
+    }
+}
+
 struct Tab {
     id: usize,
     path: PathBuf,
@@ -281,6 +336,10 @@ struct Tab {
     search_cancel: Arc<AtomicBool>,
     revision: usize,
     query: String,
+    line_range: SearchLineRange,
+    start_line_draft: String,
+    end_line_draft: String,
+    last_searched: Option<ExecutedSearch>,
     options: SearchConfig,
     highlight_regex: Option<Regex>,
     ephemeral_highlights: Vec<(Regex, u32)>,
@@ -316,6 +375,10 @@ impl Tab {
             search_cancel: Arc::new(AtomicBool::new(false)),
             revision: 0,
             query: String::new(),
+            line_range: SearchLineRange::default(),
+            start_line_draft: String::new(),
+            end_line_draft: String::new(),
+            last_searched: None,
             options,
             highlight_regex: None,
             ephemeral_highlights: Vec::new(),
@@ -335,10 +398,12 @@ impl Tab {
         }
     }
 
-    fn to_saved(&self, query: String) -> SavedTab {
+    fn to_saved(&self, query: String, line_range: SearchLineRange) -> SavedTab {
         SavedTab {
             path: self.path.clone(),
             query,
+            start_line: line_range.start,
+            end_line: line_range.end,
             options: self.options.clone(),
             bookmarks: self.bookmarks.clone(),
             selected: self.selected,
@@ -348,6 +413,13 @@ impl Tab {
 
     fn apply_saved(&mut self, saved: SavedTab) {
         self.query = saved.query;
+        self.line_range = SearchLineRange {
+            start: saved.start_line,
+            end: saved.end_line,
+        };
+        self.start_line_draft = self.line_range.start_text();
+        self.end_line_draft = self.line_range.end_text();
+        self.last_searched = None;
         self.options = saved.options;
         self.sync_highlight_regex();
         self.bookmarks = saved.bookmarks;
@@ -415,6 +487,12 @@ impl Tab {
 
     fn show_searching_indicator(&self) -> bool {
         self.searching_visible && !self.query.is_empty()
+    }
+
+    fn matches_last_search(&self, query: &str, line_range: SearchLineRange) -> bool {
+        self.last_searched
+            .as_ref()
+            .is_some_and(|last| last.matches(query, &self.options, line_range))
     }
 
     fn sync_highlight_regex(&mut self) {
@@ -698,6 +776,11 @@ pub struct Workspace {
     next_id: usize,
     input: Entity<EditableTextState>,
     last_handled_input_version: u16,
+    start_line_input: Entity<EditableTextState>,
+    last_handled_start_line_version: u16,
+    end_line_input: Entity<EditableTextState>,
+    last_handled_end_line_version: u16,
+    line_range_status: Option<StatusMessage>,
     snippet_session: Option<SnippetSession>,
     suppress_snippet_selection_check: bool,
     search_history: Vec<String>,
@@ -955,6 +1038,12 @@ impl Workspace {
         let input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
         let input_focus = input.read(cx).focus_handle(cx);
         let last_handled_input_version = input.read(cx).version();
+        let start_line_input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
+        let start_line_focus = start_line_input.read(cx).focus_handle(cx);
+        let last_handled_start_line_version = start_line_input.read(cx).version();
+        let end_line_input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
+        let end_line_focus = end_line_input.read(cx).focus_handle(cx);
+        let last_handled_end_line_version = end_line_input.read(cx).version();
         let recent = seed_recent.unwrap_or(saved.recent);
         let search_history = search::normalize_search_history(
             seed_search_history.unwrap_or(saved.search_history),
@@ -980,6 +1069,32 @@ impl Workspace {
             }),
             cx.on_blur(&input_focus, window, |this, window, cx| {
                 this.on_search_input_blur(window, cx);
+            }),
+            cx.subscribe_in(
+                &start_line_input,
+                window,
+                |this, _, _: &TextChanged, _window, cx| {
+                    this.on_line_range_input_changed(true, cx);
+                },
+            ),
+            cx.subscribe_in(
+                &end_line_input,
+                window,
+                |this, _, _: &TextChanged, _window, cx| {
+                    this.on_line_range_input_changed(false, cx);
+                },
+            ),
+            cx.on_focus(&start_line_focus, window, |this, _window, cx| {
+                this.on_line_range_input_focus(cx);
+            }),
+            cx.on_blur(&start_line_focus, window, |_this, _window, cx| {
+                cx.notify();
+            }),
+            cx.on_focus(&end_line_focus, window, |this, _window, cx| {
+                this.on_line_range_input_focus(cx);
+            }),
+            cx.on_blur(&end_line_focus, window, |_this, _window, cx| {
+                cx.notify();
             }),
             cx.subscribe_in(
                 &path_input,
@@ -1042,6 +1157,11 @@ impl Workspace {
             next_id: 0,
             input,
             last_handled_input_version,
+            start_line_input,
+            last_handled_start_line_version,
+            end_line_input,
+            last_handled_end_line_version,
+            line_range_status: None,
             snippet_session: None,
             suppress_snippet_selection_check: false,
             search_history,
@@ -1121,12 +1241,19 @@ impl Workspace {
                 tab.apply_saved(saved);
             }
             this.active = saved.active.min(this.tabs.len().saturating_sub(1));
-            let query = this
+            let (query, start_draft, end_draft) = this
                 .tabs
                 .get(this.active)
-                .map(|tab| tab.query.clone())
+                .map(|tab| {
+                    (
+                        tab.query.clone(),
+                        tab.start_line_draft.clone(),
+                        tab.end_line_draft.clone(),
+                    )
+                })
                 .unwrap_or_default();
             this.set_search_input_silently(&query, None, cx);
+            this.set_line_range_inputs_silently(&start_draft, &end_draft, cx);
         }
         if !explicit_launch {
             this.launched_without_explicit_inputs = Some(Instant::now());
@@ -1170,12 +1297,18 @@ impl Workspace {
             if index == self.active {
                 persisted_active = persisted_tabs.len();
             }
-            let query = if index == self.active {
-                self.input.read(cx).as_str().to_owned()
+            let (query, line_range) = if index == self.active {
+                let query = self.input.read(cx).as_str().to_owned();
+                let start_raw = self.start_line_input.read(cx).as_str();
+                let end_raw = self.end_line_input.read(cx).as_str();
+                let range = SearchLineRange::parse(start_raw, end_raw).unwrap_or(tab.line_range);
+                (query, range)
             } else {
-                tab.query.clone()
+                let range = SearchLineRange::parse(&tab.start_line_draft, &tab.end_line_draft)
+                    .unwrap_or(tab.line_range);
+                (tab.query.clone(), range)
             };
-            persisted_tabs.push(tab.to_saved(query));
+            persisted_tabs.push(tab.to_saved(query, line_range));
         }
         if !self.tabs.is_empty() && persisted_tabs.is_empty() {
             return;
@@ -1269,7 +1402,9 @@ impl Workspace {
             self.dismiss_presets(cx);
             self.close_path_completions();
             self.exit_snippet_mode();
-            self.input.update(cx, |input, cx| input.emplace("", cx));
+            self.set_search_input_silently("", None, cx);
+            self.set_line_range_inputs_silently("", "", cx);
+            self.clear_line_range_status();
         }
         for path in paths {
             self.open(path, cx);
@@ -1309,6 +1444,8 @@ impl Workspace {
         self.launched_without_explicit_inputs = None;
         if save_current_query && let Some(tab) = self.tabs.get_mut(self.active) {
             tab.query = self.input.read(cx).as_str().to_string();
+            tab.start_line_draft = self.start_line_input.read(cx).as_str().to_string();
+            tab.end_line_draft = self.end_line_input.read(cx).as_str().to_string();
         }
         self.active = index;
         self.header_click_armed = false;
@@ -1324,12 +1461,20 @@ impl Workspace {
         self.close_search_history();
         self.close_path_completions();
         self.exit_snippet_mode();
-        let query = self
+        self.clear_line_range_status();
+        let (query, start_draft, end_draft) = self
             .tabs
             .get(index)
-            .map(|tab| tab.query.clone())
+            .map(|tab| {
+                (
+                    tab.query.clone(),
+                    tab.start_line_draft.clone(),
+                    tab.end_line_draft.clone(),
+                )
+            })
             .unwrap_or_default();
         self.set_search_input_silently(&query, None, cx);
+        self.set_line_range_inputs_silently(&start_draft, &end_draft, cx);
         self.sync_path_input(cx);
         cx.notify();
     }
@@ -1343,9 +1488,11 @@ impl Workspace {
         if self.closed_tabs.len() >= MAX_CLOSED_TABS {
             self.closed_tabs.pop_front();
         }
+        let line_range = SearchLineRange::parse(&tab.start_line_draft, &tab.end_line_draft)
+            .unwrap_or(tab.line_range);
         self.closed_tabs.push_back(ClosedTab {
             index,
-            saved: tab.to_saved(tab.query.clone()),
+            saved: tab.to_saved(tab.query.clone(), line_range),
         });
     }
 
@@ -1364,6 +1511,8 @@ impl Workspace {
         };
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.query = self.input.read(cx).as_str().to_string();
+            tab.start_line_draft = self.start_line_input.read(cx).as_str().to_string();
+            tab.end_line_draft = self.end_line_input.read(cx).as_str().to_string();
         }
         let path = closed.saved.path.clone();
         self.ephemeral_only = false;
@@ -1394,6 +1543,8 @@ impl Workspace {
         }
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.query = self.input.read(cx).as_str().to_string();
+            tab.start_line_draft = self.start_line_input.read(cx).as_str().to_string();
+            tab.end_line_draft = self.end_line_input.read(cx).as_str().to_string();
         }
         self.header_click_armed = false;
         self.drag_selecting = None;
@@ -1408,6 +1559,7 @@ impl Workspace {
         self.close_search_history();
         self.close_path_completions();
         self.exit_snippet_mode();
+        self.clear_line_range_status();
         let removed = self.tabs.remove(index);
         self.record_closed_tab(index, &removed);
         if self.tabs.is_empty() {
@@ -1415,18 +1567,26 @@ impl Workspace {
             self.active_pane = Pane::Main;
             self.show_goto = false;
             self.set_search_input_silently("", None, cx);
+            self.set_line_range_inputs_silently("", "", cx);
         } else {
             if index < self.active {
                 self.active -= 1;
             } else if self.active >= self.tabs.len() {
                 self.active = self.tabs.len() - 1;
             }
-            let query = self
+            let (query, start_draft, end_draft) = self
                 .tabs
                 .get(self.active)
-                .map(|tab| tab.query.clone())
+                .map(|tab| {
+                    (
+                        tab.query.clone(),
+                        tab.start_line_draft.clone(),
+                        tab.end_line_draft.clone(),
+                    )
+                })
                 .unwrap_or_default();
             self.set_search_input_silently(&query, None, cx);
+            self.set_line_range_inputs_silently(&start_draft, &end_draft, cx);
         }
         self.sync_path_input(cx);
         cx.notify();
@@ -1458,6 +1618,9 @@ impl Workspace {
         }
 
         let current_query = self.input.read(cx).as_str().to_string();
+        let current_start_draft = self.start_line_input.read(cx).as_str().to_string();
+        let current_end_draft = self.end_line_input.read(cx).as_str().to_string();
+        let current_range = SearchLineRange::parse(&current_start_draft, &current_end_draft).ok();
         self.next_id += 1;
         let new_id = self.next_id;
 
@@ -1484,6 +1647,12 @@ impl Workspace {
         tab.search_cancel = Arc::new(AtomicBool::new(false));
         tab.revision += 1;
         tab.query = current_query;
+        tab.start_line_draft = current_start_draft;
+        tab.end_line_draft = current_end_draft;
+        if let Some(range) = current_range {
+            tab.line_range = range;
+        }
+        tab.last_searched = None;
         tab.sync_highlight_regex();
         tab.results = SearchResults::default();
         tab.bookmarks.clear();
@@ -1530,6 +1699,9 @@ impl Workspace {
     fn start_search(&mut self, index: usize, cx: &mut Context<Self>) {
         if index == self.active {
             self.close_search_history();
+            if self.commit_active_line_range(cx).is_err() {
+                return;
+            }
             let query = self.input.read(cx).as_str().to_owned();
             let can_record = !query.is_empty()
                 && self
@@ -1581,6 +1753,7 @@ impl Workspace {
             BTreeSet::new()
         };
         if tab.query.is_empty() {
+            tab.last_searched = None;
             tab.clear_searching();
             let (visible, widest_row) =
                 search::visible_rows(&log, &[], tab.options.context_lines, &marks);
@@ -1609,23 +1782,29 @@ impl Workspace {
             cx.notify();
             return;
         }
+        tab.last_searched = Some(ExecutedSearch::new(
+            tab.query.clone(),
+            &tab.options,
+            tab.line_range,
+        ));
         tab.searching = true;
         tab.searching_since = Some(Instant::now());
         tab.searching_visible = false;
         tab.refreshing_search =
             preserve_selection && previous_query == tab.query && previous_error.is_none();
-        let (id, revision, query, options, cancel) = (
+        let (id, revision, query, options, line_range, cancel) = (
             tab.id,
             tab.revision,
             tab.query.clone(),
             tab.options.clone(),
+            tab.line_range,
             tab.search_cancel.clone(),
         );
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    search::search(&log, &query, &options, &marks, &cancel)
+                    search::search_in_range(&log, &query, &options, line_range, &marks, &cancel)
                         .map_err(|error| error.to_string())
                 })
                 .await;
@@ -1732,7 +1911,26 @@ impl Workspace {
         self.close_search_history();
         self.exit_snippet_mode();
         self.set_search_input_silently("", None, cx);
-        self.start_search(self.active, cx);
+        self.start_search_preserving(self.active, false, cx);
+    }
+
+    fn clear_search_line_range(&mut self, cx: &mut Context<Self>) {
+        self.set_line_range_inputs_silently("", "", cx);
+        self.clear_line_range_status();
+        let has_query = !self.input.read(cx).as_str().is_empty()
+            || self
+                .tabs
+                .get(self.active)
+                .is_some_and(|tab| !tab.query.is_empty());
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.line_range = SearchLineRange::default();
+            tab.start_line_draft.clear();
+            tab.end_line_draft.clear();
+        }
+        if has_query {
+            self.start_search(self.active, cx);
+        }
+        cx.notify();
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
@@ -2343,10 +2541,16 @@ impl Workspace {
             TabAction::Clear => {
                 if idx == self.active {
                     self.set_search_input_silently("", None, cx);
+                    self.set_line_range_inputs_silently("", "", cx);
+                    self.clear_line_range_status();
                 }
                 {
                     let tab = &mut self.tabs[idx];
                     tab.query.clear();
+                    tab.line_range = SearchLineRange::default();
+                    tab.start_line_draft.clear();
+                    tab.end_line_draft.clear();
+                    tab.last_searched = None;
                     tab.bookmarks.clear();
                     tab.ephemeral_highlights.clear();
                     tab.sync_highlight_regex();
@@ -3032,8 +3236,9 @@ impl Workspace {
             return;
         };
         if event.pressed_button != Some(MouseButton::Left) {
-            self.text_drag = None;
-            cx.notify();
+            if self.finish_text_drag(cx) {
+                cx.notify();
+            }
             return;
         }
         let Some(target) = self.row_layouts(drag.pane).row_at_y(event.position.y) else {
@@ -3076,6 +3281,30 @@ impl Workspace {
                 *slot = next;
                 cx.notify();
             }
+        }
+    }
+
+    fn finish_text_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(drag) = self.text_drag.take() else {
+            return false;
+        };
+        if self.config.viewer.copy_on_select {
+            self.copy_selected_text(drag.pane, cx);
+        }
+        true
+    }
+
+    fn handle_left_mouse_up(&mut self, cx: &mut Context<Self>) {
+        self.drag_selecting = None;
+        let mut changed = self.finish_text_drag(cx);
+        if self.scrollbar_drag.take().is_some() {
+            changed = true;
+        }
+        if self.results_resize_drag.take().is_some() {
+            changed = true;
+        }
+        if changed {
+            cx.notify();
         }
     }
 
@@ -3131,6 +3360,9 @@ impl Workspace {
                 return;
             }
         };
+        if copied.is_empty() {
+            return;
+        }
         let char_count = copied.chars().count();
         cx.write_to_clipboard(ClipboardItem::new_string(copied));
         self.status = Some(StatusMessage::success(if line_count > 1 {
@@ -3612,6 +3844,17 @@ impl Workspace {
                     if self.snippet_session.is_none() {
                         self.navigate_search_history(command, cx);
                     }
+                    return;
+                }
+                if self.search_range_input_focused(window, cx)
+                    && matches!(
+                        command,
+                        Command::NextLine
+                            | Command::PreviousLine
+                            | Command::FirstLine
+                            | Command::LastLine
+                    )
+                {
                     return;
                 }
                 if self.path_input_focused(window, cx)
@@ -4222,6 +4465,14 @@ impl Workspace {
                 self.set_zoom_percent(DEFAULT_ZOOM_PERCENT, cx);
                 return;
             }
+            Command::SetSearchStartLine => {
+                self.set_search_line_bound_from_log(true, window, cx);
+                return;
+            }
+            Command::SetSearchEndLine => {
+                self.set_search_line_bound_from_log(false, window, cx);
+                return;
+            }
             Command::MoveToLineStart
             | Command::MoveToLineEnd
             | Command::SelectToLineStart
@@ -4309,6 +4560,8 @@ impl Workspace {
     fn focused_text_input(&self, window: &Window, cx: &App) -> Option<Entity<EditableTextState>> {
         [
             &self.input,
+            &self.start_line_input,
+            &self.end_line_input,
             &self.path_input,
             &self.goto,
             &self.presets_search,
@@ -4798,6 +5051,284 @@ impl Workspace {
         self.input.read(cx).focus_handle(cx).is_focused(window)
     }
 
+    fn start_line_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.start_line_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+    }
+
+    fn end_line_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.end_line_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+    }
+
+    fn search_range_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.start_line_input_focused(window, cx) || self.end_line_input_focused(window, cx)
+    }
+
+    fn set_line_range_inputs_silently(&mut self, start: &str, end: &str, cx: &mut Context<Self>) {
+        let start_version = self.start_line_input.update(cx, |input, cx| {
+            if input.as_str() != start {
+                input.emplace(start, cx);
+            }
+            input.version()
+        });
+        self.last_handled_start_line_version = start_version;
+        let end_version = self.end_line_input.update(cx, |input, cx| {
+            if input.as_str() != end {
+                input.emplace(end, cx);
+            }
+            input.version()
+        });
+        self.last_handled_end_line_version = end_version;
+    }
+
+    fn set_line_range_status(&mut self, message: StatusMessage) {
+        self.line_range_status = Some(message.clone());
+        self.status = Some(message);
+    }
+
+    fn clear_line_range_status(&mut self) {
+        if let Some(active) = self.line_range_status.take()
+            && self.status.as_ref() == Some(&active)
+        {
+            self.status = None;
+        }
+    }
+
+    fn commit_active_line_range(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<SearchLineRange, LineRangeError> {
+        let start_raw = self.start_line_input.read(cx).as_str().to_owned();
+        let end_raw = self.end_line_input.read(cx).as_str().to_owned();
+        match SearchLineRange::parse(&start_raw, &end_raw) {
+            Ok(range) => {
+                let start_text = range.start_text();
+                let end_text = range.end_text();
+                if start_raw != start_text || end_raw != end_text {
+                    self.set_line_range_inputs_silently(&start_text, &end_text, cx);
+                }
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.line_range = range;
+                    tab.start_line_draft = start_text;
+                    tab.end_line_draft = end_text;
+                }
+                self.clear_line_range_status();
+                Ok(range)
+            }
+            Err(error) => {
+                self.set_line_range_status(StatusMessage::warning(error.to_string()));
+                cx.notify();
+                Err(error)
+            }
+        }
+    }
+
+    fn on_line_range_input_focus(&mut self, cx: &mut Context<Self>) {
+        self.show_goto = false;
+        self.dismiss_presets(cx);
+        self.close_search_history();
+        self.dismiss_path_editing(cx);
+        cx.notify();
+    }
+
+    fn on_line_range_input_changed(&mut self, is_start: bool, cx: &mut Context<Self>) {
+        let (version, last_version, raw) = if is_start {
+            let state = self.start_line_input.read(cx);
+            (
+                state.version(),
+                self.last_handled_start_line_version,
+                state.as_str().to_owned(),
+            )
+        } else {
+            let state = self.end_line_input.read(cx);
+            (
+                state.version(),
+                self.last_handled_end_line_version,
+                state.as_str().to_owned(),
+            )
+        };
+        if version == last_version {
+            return;
+        }
+        let cleaned = sanitize_single_line_search_text(&raw);
+        let new_version = if cleaned != raw {
+            if is_start {
+                self.start_line_input.update(cx, |input, cx| {
+                    input.emplace(&cleaned, cx);
+                    input.move_to(cleaned.len(), cx);
+                    input.version()
+                })
+            } else {
+                self.end_line_input.update(cx, |input, cx| {
+                    input.emplace(&cleaned, cx);
+                    input.move_to(cleaned.len(), cx);
+                    input.version()
+                })
+            }
+        } else {
+            version
+        };
+        if is_start {
+            self.last_handled_start_line_version = new_version;
+        } else {
+            self.last_handled_end_line_version = new_version;
+        }
+        let start_text = self.start_line_input.read(cx).as_str().to_owned();
+        let end_text = self.end_line_input.read(cx).as_str().to_owned();
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.start_line_draft = start_text.clone();
+            tab.end_line_draft = end_text.clone();
+        }
+        if SearchLineRange::parse(&start_text, &end_text).is_ok() {
+            self.clear_line_range_status();
+        }
+        cx.notify();
+    }
+
+    fn focus_search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn focus_start_line_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_line_input.update(cx, |input, cx| {
+            input.select_document(cx);
+        });
+        self.start_line_input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+        cx.notify();
+    }
+
+    fn focus_end_line_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_line_input.update(cx, |input, cx| {
+            input.select_document(cx);
+        });
+        self.end_line_input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+        cx.notify();
+    }
+
+    fn set_search_line_bound_from_log(
+        &mut self,
+        is_start: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.active_pane_for(window);
+        self.active_pane = pane;
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let Some(log) = &tab.log else {
+            return;
+        };
+        if log.is_empty() {
+            return;
+        }
+        let source_line = match pane {
+            Pane::Main => tab.selected.min(log.len() - 1),
+            Pane::Results => {
+                if tab.results.visible.is_empty() {
+                    return;
+                }
+                let row = tab
+                    .result_selection
+                    .cursor
+                    .min(tab.results.visible.len() - 1);
+                tab.results.visible[row]
+            }
+        };
+        let line_number = source_line + 1;
+        let committed_range = tab.line_range;
+        let tab_has_query = !tab.query.is_empty();
+        let input_has_query = !self.input.read(cx).as_str().is_empty();
+        let in_snippet = self.snippet_session.is_some();
+
+        let (next_range, cleared_opposite) = if is_start {
+            let end_raw = self.end_line_input.read(cx).as_str().to_owned();
+            let current_end = SearchLineRange::parse("", &end_raw)
+                .map(|range| range.end)
+                .unwrap_or(committed_range.end);
+            if current_end.is_some_and(|end| line_number > end) {
+                (
+                    SearchLineRange {
+                        start: Some(line_number),
+                        end: None,
+                    },
+                    true,
+                )
+            } else {
+                (
+                    SearchLineRange {
+                        start: Some(line_number),
+                        end: current_end,
+                    },
+                    false,
+                )
+            }
+        } else {
+            let start_raw = self.start_line_input.read(cx).as_str().to_owned();
+            let current_start = SearchLineRange::parse(&start_raw, "")
+                .map(|range| range.start)
+                .unwrap_or(committed_range.start);
+            if current_start.is_some_and(|start| start > line_number) {
+                (
+                    SearchLineRange {
+                        start: None,
+                        end: Some(line_number),
+                    },
+                    true,
+                )
+            } else {
+                (
+                    SearchLineRange {
+                        start: current_start,
+                        end: Some(line_number),
+                    },
+                    false,
+                )
+            }
+        };
+
+        let start_text = next_range.start_text();
+        let end_text = next_range.end_text();
+        self.set_line_range_inputs_silently(&start_text, &end_text, cx);
+        self.clear_line_range_status();
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.line_range = next_range;
+            tab.start_line_draft = start_text;
+            tab.end_line_draft = end_text;
+        }
+        let message = match (is_start, cleared_opposite) {
+            (true, false) => format!("Search start: Ln {}", format_count(line_number)),
+            (true, true) => format!(
+                "Search start: Ln {} (cleared end)",
+                format_count(line_number)
+            ),
+            (false, false) => format!("Search end: Ln {}", format_count(line_number)),
+            (false, true) => format!(
+                "Search end: Ln {} (cleared start)",
+                format_count(line_number)
+            ),
+        };
+        self.status = Some(StatusMessage::success(message));
+
+        if !in_snippet && (input_has_query || tab_has_query) {
+            self.start_search(self.active, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     fn close_search_history(&mut self) {
         self.show_search_history = false;
         self.search_history_index = None;
@@ -4955,6 +5486,7 @@ impl Workspace {
             if self.search_input_focused(window, cx) {
                 self.refresh_search_history_for_typing(cx);
             }
+            cx.notify();
             return;
         }
         let has_ime_marked = self
@@ -5313,15 +5845,59 @@ impl Workspace {
         tone: ButtonTone,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        icon_button(
+        let disabled = tone == ButtonTone::Disabled;
+        let btn = icon_button(
             id,
             icon,
             tooltip,
-            self.theme.shortcut(command),
+            (!disabled).then(|| self.theme.shortcut(command)).flatten(),
             tone,
             &self.theme,
-        )
-        .on_click(cx.listener(move |this, _, window, cx| this.command(command, window, cx)))
+        );
+        if disabled {
+            btn
+        } else {
+            btn.on_click(cx.listener(move |this, _, window, cx| this.command(command, window, cx)))
+        }
+    }
+
+    fn search_apply_button_state_for(
+        &self,
+        input: &str,
+        range_validation: &Result<SearchLineRange, LineRangeError>,
+    ) -> (ButtonTone, Option<SharedString>) {
+        if input.is_empty() {
+            return (ButtonTone::Disabled, Some("Enter a search term".into()));
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return (ButtonTone::Disabled, Some("No log loaded".into()));
+        };
+        if tab.log.is_none() {
+            let tooltip = if tab.loading {
+                "Opening file…"
+            } else {
+                "No log loaded"
+            };
+            return (ButtonTone::Disabled, Some(tooltip.into()));
+        }
+        let line_range = match range_validation {
+            Ok(range) => *range,
+            Err(error) => return (ButtonTone::Disabled, Some(error.to_string().into())),
+        };
+        if tab.matches_last_search(input, line_range) {
+            (ButtonTone::Disabled, None)
+        } else {
+            (ButtonTone::Primary, Some("Apply search".into()))
+        }
+    }
+
+    #[cfg(test)]
+    fn search_apply_button_state(&self, cx: &App) -> (ButtonTone, Option<SharedString>) {
+        let input = self.input.read(cx).as_str();
+        let start_raw = self.start_line_input.read(cx).as_str();
+        let end_raw = self.end_line_input.read(cx).as_str();
+        let range_validation = SearchLineRange::parse(start_raw, end_raw);
+        self.search_apply_button_state_for(input, &range_validation)
     }
 
     fn scrollbar_state(&self, id: ScrollbarId) -> &ScrollbarTrackState {
@@ -6011,12 +6587,14 @@ impl Workspace {
                 } else {
                     row
                 };
+                let row_highlight_regex =
+                    highlight_regex.filter(|_| tab.line_range.contains_zero_based(line));
                 let (text, selectable_len, highlight_ranges) = format_display_line(
                     &log,
                     line,
                     max_display_chars,
                     tab_width,
-                    highlight_regex,
+                    row_highlight_regex,
                     search_mode,
                 );
                 let text_color: Hsla = tab
@@ -8366,7 +8944,7 @@ impl Workspace {
         let search_box = div()
             .relative()
             .flex_1()
-            .min_w(px(200.))
+            .min_w(px(160.))
             .h(px(34.))
             .pl_2p5()
             .pr_1()
@@ -8691,6 +9269,219 @@ impl Workspace {
             ButtonTone::Ghost
         };
 
+        let start_text = self.start_line_input.read(cx).as_str().to_owned();
+        let end_text = self.end_line_input.read(cx).as_str().to_owned();
+        let has_line_range = !start_text.is_empty() || !end_text.is_empty();
+        let start_focused = self.start_line_input_focused(window, cx);
+        let end_focused = self.end_line_input_focused(window, cx);
+        let range_focused = start_focused || end_focused;
+        let range_validation = SearchLineRange::parse(&start_text, &end_text);
+        let range_invalid = range_validation.is_err();
+        let range_active = range_validation
+            .as_ref()
+            .is_ok_and(|range| !range.is_empty());
+        let (start_tip_text, start_invalid) =
+            line_range_field_tooltip(true, &start_text, &end_text);
+        let (end_tip_text, end_invalid) = line_range_field_tooltip(false, &start_text, &end_text);
+        let start_tip_label: SharedString = start_tip_text.into();
+        let end_tip_label: SharedString = end_tip_text.into();
+        let start_tip_shortcut = (!start_invalid)
+            .then(|| t.shortcut(Command::SetSearchStartLine))
+            .flatten();
+        let end_tip_shortcut = (!end_invalid)
+            .then(|| t.shortcut(Command::SetSearchEndLine))
+            .flatten();
+        let start_tip_theme = t.clone();
+        let end_tip_theme = t.clone();
+        let (search_tone, search_tooltip) =
+            self.search_apply_button_state_for(&current_input, &range_validation);
+
+        let clear_range_slot = div()
+            .debug_selector(|| "clear-search-range-slot".into())
+            .size(px(22.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(has_line_range, |el| {
+                el.child(
+                    icon_button(
+                        "clear-search-range",
+                        Icon::Close,
+                        "Clear line limits",
+                        None,
+                        ButtonTone::Ghost,
+                        t,
+                    )
+                    .debug_selector(|| "clear-search-range".into())
+                    .size(px(22.))
+                    .on_click(cx.listener(|this, _, _, cx| this.clear_search_line_range(cx))),
+                )
+            });
+
+        let line_range_box = div()
+            .id("search-line-range")
+            .debug_selector(|| "search-line-range".into())
+            .key_context("Search")
+            .on_action(cx.listener(|this, _: &input_actions::Enter, window, cx| {
+                this.submit_search(window, cx);
+            }))
+            .flex_shrink_0()
+            .h(px(34.))
+            .pl_2()
+            .pr_1()
+            .rounded_md()
+            .bg(if range_invalid {
+                t.danger_subtle
+            } else {
+                t.background
+            })
+            .border_1()
+            .border_color(if range_invalid {
+                t.danger
+            } else if range_focused || range_active {
+                t.accent_border
+            } else {
+                t.border
+            })
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .id("search-start-line-box")
+                    .debug_selector(|| "search-start-line-box".into())
+                    .key_context("Search")
+                    .relative()
+                    .w(px(62.))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .font(t.mono_font_spec())
+                    .text_size(t.small_size)
+                    .text_color(if start_invalid {
+                        t.danger
+                    } else {
+                        t.foreground
+                    })
+                    .line_height(relative(1.35))
+                    .tooltip_show_delay(TOOLTIP_DELAY)
+                    .tooltip(move |_window, cx| {
+                        Tooltip::view(
+                            start_tip_label.clone(),
+                            start_tip_shortcut.clone(),
+                            start_tip_theme.clone(),
+                            cx,
+                        )
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            if !this.start_line_input_focused(window, cx) {
+                                this.start_line_input
+                                    .read(cx)
+                                    .focus_handle(cx)
+                                    .focus(window, cx);
+                            }
+                        }),
+                    )
+                    .on_action(cx.listener(|this, _: &input_actions::Tab, window, cx| {
+                        this.focus_end_line_input(window, cx);
+                    }))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "tab" && event.keystroke.modifiers.shift {
+                            cx.stop_propagation();
+                            this.focus_search_input(window, cx);
+                        }
+                    }))
+                    .child(
+                        text_input("search-start-line")
+                            .debug_selector(|| "search-start-line".into())
+                            .key_context(format!("{DEFAULT_INPUT_CONTEXT} Search").as_str())
+                            .state(self.start_line_input.downgrade())
+                            .placeholder("Start")
+                            .caret_color(if start_invalid { t.danger } else { t.accent })
+                            .placeholder_color(t.muted)
+                            .font(t.mono_font_spec())
+                            .text_size(t.small_size)
+                            .line_height(relative(1.35))
+                            .min_w_0()
+                            .w_full()
+                            .whitespace_nowrap()
+                            .overflow_x_scroll()
+                            .restrict_scroll_to_axis(),
+                    ),
+            )
+            .child(
+                toolbar_divider(t)
+                    .debug_selector(|| "search-line-range-divider".into())
+                    .when(range_invalid, |el| el.bg(t.danger.opacity(0.55))),
+            )
+            .child(
+                div()
+                    .id("search-end-line-box")
+                    .debug_selector(|| "search-end-line-box".into())
+                    .key_context("Search")
+                    .relative()
+                    .w(px(62.))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .font(t.mono_font_spec())
+                    .text_size(t.small_size)
+                    .text_color(if end_invalid { t.danger } else { t.foreground })
+                    .line_height(relative(1.35))
+                    .tooltip_show_delay(TOOLTIP_DELAY)
+                    .tooltip(move |_window, cx| {
+                        Tooltip::view(
+                            end_tip_label.clone(),
+                            end_tip_shortcut.clone(),
+                            end_tip_theme.clone(),
+                            cx,
+                        )
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            if !this.end_line_input_focused(window, cx) {
+                                this.end_line_input
+                                    .read(cx)
+                                    .focus_handle(cx)
+                                    .focus(window, cx);
+                            }
+                        }),
+                    )
+                    .on_action(cx.listener(|this, _: &input_actions::Tab, window, cx| {
+                        this.focus_search_input(window, cx);
+                    }))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "tab" && event.keystroke.modifiers.shift {
+                            cx.stop_propagation();
+                            this.focus_start_line_input(window, cx);
+                        }
+                    }))
+                    .child(
+                        text_input("search-end-line")
+                            .debug_selector(|| "search-end-line".into())
+                            .key_context(format!("{DEFAULT_INPUT_CONTEXT} Search").as_str())
+                            .state(self.end_line_input.downgrade())
+                            .placeholder("End")
+                            .caret_color(if end_invalid { t.danger } else { t.accent })
+                            .placeholder_color(t.muted)
+                            .font(t.mono_font_spec())
+                            .text_size(t.small_size)
+                            .line_height(relative(1.35))
+                            .min_w_0()
+                            .w_full()
+                            .whitespace_nowrap()
+                            .overflow_x_scroll()
+                            .restrict_scroll_to_axis(),
+                    ),
+            )
+            .child(clear_range_slot);
+
         let mut bar = div()
             .h(px(44.))
             .flex_shrink_0()
@@ -8711,6 +9502,7 @@ impl Workspace {
                 .debug_selector(|| "highlight-matches".into()),
             )
             .child(search_box)
+            .child(line_range_box)
             .child(
                 self.cmd_icon(
                     "prev-match",
@@ -8737,9 +9529,9 @@ impl Workspace {
                 self.cmd_icon(
                     "search",
                     Icon::ArrowRight,
-                    "Apply search",
+                    search_tooltip.unwrap_or_default(),
                     Command::Search,
-                    ButtonTone::Primary,
+                    search_tone,
                     cx,
                 )
                 .debug_selector(|| "search-apply".into()),
@@ -8991,6 +9783,17 @@ impl Render for Workspace {
         let match_count = tab.map_or(0, |tab| tab.results.matches.len());
         let result_count = tab.map_or(0, |tab| tab.results.visible.len());
         let results_limited = tab.is_some_and(|tab| tab.results.limited);
+        let line_range_badge = tab
+            .map(|tab| tab.line_range)
+            .filter(|range| !range.is_empty())
+            .map(|range| match (range.start, range.end) {
+                (Some(start), Some(end)) => {
+                    format!("Ln {}–{}", format_count(start), format_count(end))
+                }
+                (Some(start), None) => format!("Ln {}–end", format_count(start)),
+                (None, Some(end)) => format!("Ln 1–{}", format_count(end)),
+                (None, None) => unreachable!(),
+            });
         let loading = tab.is_some_and(|tab| tab.loading);
         let show_searching = tab.is_some_and(Tab::show_searching_indicator);
         let tab_error = tab.and_then(|tab| tab.error.clone());
@@ -9190,6 +9993,22 @@ impl Render for Workspace {
                                         )
                                     }),
                             )
+                            .when_some(line_range_badge, |el, badge| {
+                                el.child(
+                                    div()
+                                        .debug_selector(|| "results-line-range".into())
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(t.accent_subtle)
+                                        .border_1()
+                                        .border_color(t.accent_border)
+                                        .font(t.mono_font_spec())
+                                        .text_size(px(10.5))
+                                        .text_color(t.accent)
+                                        .child(badge),
+                                )
+                            })
                             .when(results_limited, |el| {
                                 let tip_theme = t.clone();
                                 el.child(
@@ -9411,39 +10230,13 @@ impl Render for Workspace {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.drag_selecting = None;
-                    let mut changed = false;
-                    if this.text_drag.take().is_some() {
-                        changed = true;
-                    }
-                    if this.scrollbar_drag.take().is_some() {
-                        changed = true;
-                    }
-                    if this.results_resize_drag.take().is_some() {
-                        changed = true;
-                    }
-                    if changed {
-                        cx.notify();
-                    }
+                    this.handle_left_mouse_up(cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.drag_selecting = None;
-                    let mut changed = false;
-                    if this.text_drag.take().is_some() {
-                        changed = true;
-                    }
-                    if this.scrollbar_drag.take().is_some() {
-                        changed = true;
-                    }
-                    if this.results_resize_drag.take().is_some() {
-                        changed = true;
-                    }
-                    if changed {
-                        cx.notify();
-                    }
+                    this.handle_left_mouse_up(cx);
                 }),
             )
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
@@ -13214,6 +14007,293 @@ mod tests {
         view.read_with(cx, |view, _| {
             assert!(!view.tabs[0].has_text_selection(Pane::Results));
         });
+    }
+
+    #[gpui::test]
+    fn copy_on_select_is_disabled_by_default_and_copies_only_inline_text_selections_when_enabled(
+        cx: &mut TestAppContext,
+    ) {
+        let mut config = Config::load(None).unwrap();
+        assert!(!config.viewer.copy_on_select);
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        config.viewer.max_display_chars = 48;
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("copy-on-select.log");
+        let lines = [
+            "INFO service started request_id=req_1001",
+            "ERROR database timeout user=alice_42 retry=3",
+            "INFO skipping unrelated noise",
+            "ERROR gateway failed status=503 host=edge",
+            "ERROR truncated payload 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        ];
+        std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+        let log = Arc::new(LogFile::open(&path, &AtomicBool::new(false)).unwrap());
+        let results = SearchResults {
+            matches: vec![1, 3, 4],
+            visible: vec![1, 3, 4],
+            limited: false,
+            widest_row: 2,
+        };
+        let (view, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(config, vec![path], window, cx));
+        view.update(cx, |view, cx| {
+            view.tabs[0].log = Some(log);
+            view.tabs[0].query = "ERROR".into();
+            view.tabs[0].sync_highlight_regex();
+            view.tabs[0].results = results;
+            view.tabs[0].main_selection = LineSelection::single(0);
+            view.tabs[0].result_selection = LineSelection::single(0);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let clipboard_text = |cx: &mut VisualTestContext| {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default()
+        };
+
+        // 1. Default (copy_on_select = false): inline text selections do not touch the clipboard.
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("sentinel".to_owned())));
+        let main0 = cx
+            .debug_bounds("main-text-0")
+            .expect("main text 0 should render");
+        let main1 = cx
+            .debug_bounds("main-text-1")
+            .expect("main text 1 should render");
+        let main4 = cx
+            .debug_bounds("main-text-4")
+            .expect("main text 4 should render");
+
+        let drag_start = point(main0.origin.x + px(1.0), main0.center().y);
+        let drag_end = point(main0.origin.x + main0.size.width * 0.3, main0.center().y);
+        cx.simulate_mouse_down(drag_start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(drag_end, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(drag_end, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.tabs[0].has_text_selection(Pane::Main));
+        });
+        assert_eq!(clipboard_text(cx), "sentinel");
+
+        let word_pt = point(main1.origin.x + px(4.0), main1.center().y);
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: word_pt,
+            modifiers: Modifiers::none(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_mouse_up(word_pt, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(clipboard_text(cx), "sentinel");
+
+        // 2. Enable copy_on_select: inline text selection copies on mouse release (not mid-drag).
+        view.update(cx, |view, cx| {
+            view.config.viewer.copy_on_select = true;
+            view.tabs[0].main_text_selection = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // Single-line drag in main pane.
+        cx.simulate_mouse_down(drag_start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(drag_end, Some(MouseButton::Left), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            clipboard_text(cx),
+            "sentinel",
+            "copy_on_select should wait until mouse release"
+        );
+        cx.simulate_mouse_up(drag_end, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        let drag_copied = clipboard_text(cx);
+        assert!(
+            !drag_copied.is_empty()
+                && drag_copied.len() < lines[0].len()
+                && lines[0].starts_with(&drag_copied),
+            "expected prefix substring of line 0, got {drag_copied:?}"
+        );
+        view.read_with(cx, |view, _| {
+            assert!(view.tabs[0].has_text_selection(Pane::Main));
+            assert!(
+                view.status
+                    .as_ref()
+                    .is_some_and(|status| status.text.starts_with("Copied ")),
+                "expected copy confirmation status, got {:?}",
+                view.status
+            );
+        });
+
+        // Shift+click extends the active text selection across rows 0..=1 and copies on release.
+        let shift_target = point(main1.origin.x + main1.size.width * 0.25, main1.center().y);
+        cx.simulate_click(shift_target, Modifiers::shift());
+        cx.run_until_parked();
+        let multi_copied = clipboard_text(cx);
+        let parts: Vec<&str> = multi_copied.split('\n').collect();
+        assert_eq!(parts.len(), 2);
+        assert!(lines[0].ends_with(parts[0]));
+        assert!(lines[1].starts_with(parts[1]));
+
+        // Plain single-click without drag clears text selection without overwriting the clipboard.
+        cx.simulate_click(drag_start, Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(!view.tabs[0].has_text_selection(Pane::Main));
+        });
+        assert_eq!(clipboard_text(cx), multi_copied);
+
+        // Double-click word selection copies immediately on mouse release.
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: word_pt,
+            modifiers: Modifiers::none(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_mouse_up(word_pt, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(clipboard_text(cx), "ERROR");
+
+        // Triple-click line text selection copies displayed text (excluding [truncated]).
+        let triple_pt = point(main4.origin.x + px(8.0), main4.center().y);
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: triple_pt,
+            modifiers: Modifiers::none(),
+            click_count: 3,
+            first_mouse: false,
+        });
+        cx.simulate_mouse_up(triple_pt, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        let triple_copied = clipboard_text(cx);
+        assert_eq!(triple_copied.chars().count(), 48);
+        assert!(!triple_copied.contains("[truncated]"));
+
+        // 3. Filter (results) pane: single-line drag and multi-row drag (including release outside
+        // window bounds) also auto-copy.
+        let res0 = cx
+            .debug_bounds("result-text-0")
+            .expect("result text 0 should render");
+        let res1 = cx
+            .debug_bounds("result-text-1")
+            .expect("result text 1 should render");
+        let r_start = point(res0.origin.x + px(1.0), res0.center().y);
+        let r_end = point(res0.origin.x + res0.size.width * 0.35, res0.center().y);
+        cx.simulate_mouse_down(r_start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(r_end, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(r_end, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        let res_copied = clipboard_text(cx);
+        assert!(
+            !res_copied.is_empty()
+                && res_copied.len() < lines[1].len()
+                && lines[1].starts_with(&res_copied),
+            "expected prefix substring of filtered line 1, got {res_copied:?}"
+        );
+
+        let r_multi_end = point(res1.origin.x + res1.size.width * 0.25, res1.center().y);
+        cx.simulate_mouse_down(r_start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(r_multi_end, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(
+            point(px(-20.0), px(-20.0)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.run_until_parked();
+        let res_multi = clipboard_text(cx);
+        let res_parts: Vec<&str> = res_multi.split('\n').collect();
+        assert_eq!(res_parts.len(), 2);
+        assert!(lines[1].ends_with(res_parts[0]));
+        assert!(lines[3].starts_with(res_parts[1]));
+        assert!(!res_multi.contains("skipping unrelated noise"));
+
+        // 4. Line selection must NEVER trigger copy_on_select (gutter drag, Shift+click without
+        // active text selection, Cmd/Ctrl+click toggle, Shift+Down, and Select All).
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("keep-clipboard".to_owned()))
+        });
+
+        let gutter0 = cx
+            .debug_bounds("main-linenum-0")
+            .expect("main linenum 0")
+            .center();
+        let gutter2 = cx
+            .debug_bounds("main-linenum-2")
+            .expect("main linenum 2")
+            .center();
+        cx.simulate_mouse_down(gutter0, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(gutter2, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(gutter2, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs[0].main_selection.count(), 3);
+            assert!(!view.tabs[0].has_text_selection(Pane::Main));
+        });
+        assert_eq!(clipboard_text(cx), "keep-clipboard");
+
+        // Shift+click on text with no active text selection extends line selection instead.
+        let main3 = cx.debug_bounds("main-text-3").expect("main text 3");
+        cx.simulate_click(main3.center(), Modifiers::shift());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs[0].main_selection.count(), 4);
+            assert!(!view.tabs[0].has_text_selection(Pane::Main));
+        });
+        assert_eq!(clipboard_text(cx), "keep-clipboard");
+
+        // Cmd/Ctrl+click toggles line selection without copying.
+        cx.simulate_click(main0.center(), Modifiers::secondary_key());
+        cx.run_until_parked();
+        assert_eq!(clipboard_text(cx), "keep-clipboard");
+
+        // Keyboard Shift+Down and Select All select lines without copying.
+        cx.simulate_keystrokes("shift-down");
+        cx.run_until_parked();
+        assert_eq!(clipboard_text(cx), "keep-clipboard");
+
+        let select_all_key = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        cx.simulate_keystrokes(select_all_key);
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs[0].main_selection.count(), lines.len());
+        });
+        assert_eq!(clipboard_text(cx), "keep-clipboard");
+
+        // Results pane gutter drag and Shift+Down line selection also leave clipboard untouched.
+        let res_gutter0 = cx
+            .debug_bounds("result-linenum-0")
+            .expect("result linenum 0")
+            .center();
+        let res_gutter2 = cx
+            .debug_bounds("result-linenum-2")
+            .expect("result linenum 2")
+            .center();
+        cx.simulate_mouse_down(res_gutter0, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(res_gutter2, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(res_gutter2, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs[0].result_selection.count(), 3);
+            assert!(!view.tabs[0].has_text_selection(Pane::Results));
+        });
+        assert_eq!(clipboard_text(cx), "keep-clipboard");
+
+        cx.simulate_keystrokes("shift-down");
+        cx.run_until_parked();
+        assert_eq!(clipboard_text(cx), "keep-clipboard");
     }
 
     #[gpui::test]
@@ -19060,6 +20140,8 @@ mod tests {
             tabs: vec![SavedTab {
                 path: existing_path.clone(),
                 query: "old".into(),
+                start_line: None,
+                end_line: None,
                 options: config.search.clone(),
                 bookmarks: BTreeSet::new(),
                 selected: 0,
@@ -21010,6 +22092,8 @@ mod tests {
                 SavedTab {
                     path: old1_canon.clone(),
                     query: "FIRST".into(),
+                    start_line: None,
+                    end_line: None,
                     options: config.search.clone(),
                     bookmarks: BTreeSet::new(),
                     selected: 0,
@@ -21018,6 +22102,8 @@ mod tests {
                 SavedTab {
                     path: old2_canon.clone(),
                     query: "SECOND".into(),
+                    start_line: None,
+                    end_line: None,
                     options: config.search.clone(),
                     bookmarks: BTreeSet::from([1]),
                     selected: 1,
@@ -21115,6 +22201,8 @@ mod tests {
             tabs: vec![SavedTab {
                 path: old_canon.clone(),
                 query: "OLD_QUERY".into(),
+                start_line: None,
+                end_line: None,
                 options: config.search.clone(),
                 bookmarks: BTreeSet::new(),
                 selected: 0,
@@ -21302,6 +22390,8 @@ mod tests {
             tabs: vec![SavedTab {
                 path: canonical_a.clone(),
                 query: "ERROR".into(),
+                start_line: None,
+                end_line: None,
                 options: config.search.clone(),
                 bookmarks: BTreeSet::new(),
                 selected: 0,
@@ -22172,14 +23262,16 @@ mod tests {
                 "#89B4FA"
             );
 
-            // Viewer: toggle line numbers and include_bookmarks (live updates parent Workspace filter pane!).
+            // Viewer: toggle line numbers, include_bookmarks, and copy_on_select (live updates parent Workspace!).
             click_id(&mut scx, "settings-nav-viewer");
             click_id(&mut scx, "settings-viewer-line-numbers");
             click_id(&mut scx, "settings-viewer-include-bookmarks");
+            click_id(&mut scx, "settings-viewer-copy-on-select");
             ws_handle
                 .read_with(&scx, |view, _| {
                     assert!(!view.config.viewer.line_numbers);
                     assert!(!view.config.viewer.include_bookmarks);
+                    assert!(view.config.viewer.copy_on_select);
                     assert!(view.tabs[0].results.visible.is_empty());
                 })
                 .unwrap();
@@ -22475,6 +23567,7 @@ mod tests {
             let reloaded = Config::load(Some(&cfg_dir)).unwrap();
             assert_eq!(reloaded.appearance, Config::defaults().appearance);
             assert!(!reloaded.viewer.line_numbers);
+            assert!(reloaded.viewer.copy_on_select);
             assert_eq!(reloaded.search.mode, SearchMode::Literal);
             assert_eq!(reloaded.search.presets.len(), 4);
             assert!(!reloaded.window.show_status_bar);
@@ -24921,5 +26014,1825 @@ mod tests {
             }
             other => panic!("Expected Tab close response, got {other:?}"),
         }
+    }
+
+    #[gpui::test]
+    fn search_line_range_inputs_limit_matches_validate_bounds_and_persist_across_tabs_and_session(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let log_a = directory.path().join("a.log");
+        let log_b = directory.path().join("b.log");
+        let state_file = directory.path().join("session.json");
+        std::fs::write(
+            &log_a,
+            concat!(
+                "ERROR line 1\n",
+                "ERROR line 2\n",
+                "INFO line 3\n",
+                "ERROR line 4\n",
+                "ERROR line 5\n",
+                "ERROR line 6\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(&log_b, "ERROR b1\nERROR b2\nERROR b3\nERROR b4\n").unwrap();
+
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = true;
+        config.files.restore_session = true;
+        config.files.state_file = Some(state_file.display().to_string());
+        config.search.mode = SearchMode::Literal;
+
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new(
+                config.clone(),
+                vec![log_a.clone(), log_b.clone()],
+                window,
+                cx,
+            )
+        });
+        wait_for_tab_loaded(&view, 0, cx);
+        wait_for_tab_loaded(&view, 1, cx);
+        view.update(cx, |view, cx| view.switch(0, cx));
+        cx.run_until_parked();
+
+        // Both inputs render single-line with a vertical pipe separator, no leading `#` icon,
+        // and a reserved clear slot so layout never shifts when typing starts or clears.
+        let range_bounds_empty = cx
+            .debug_bounds("search-line-range")
+            .expect("line range container should be rendered");
+        let start_bounds = cx
+            .debug_bounds("search-start-line")
+            .expect("start line input should be rendered");
+        let divider_bounds = cx
+            .debug_bounds("search-line-range-divider")
+            .expect("vertical pipe divider should be rendered between start and end");
+        let end_bounds = cx
+            .debug_bounds("search-end-line")
+            .expect("end line input should be rendered");
+        let clear_slot_bounds = cx
+            .debug_bounds("clear-search-range-slot")
+            .expect("clear button slot should always be reserved");
+        assert!(cx.debug_bounds("search-line-range-icon").is_none());
+        assert!(cx.debug_bounds("search-start-line-box").is_some());
+        assert!(cx.debug_bounds("search-end-line-box").is_some());
+        assert!(start_bounds.size.height <= px(34.));
+        assert!(end_bounds.size.height <= px(34.));
+        assert_eq!(divider_bounds.size.width, px(1.));
+        assert!(start_bounds.right() < divider_bounds.left());
+        assert!(divider_bounds.right() < end_bounds.left());
+        assert!(end_bounds.right() <= clear_slot_bounds.left());
+        assert!(cx.debug_bounds("clear-search-range").is_none());
+        assert!(cx.debug_bounds("results-line-range").is_none());
+
+        // Tooltip labels cover normal and error states for both Start and End inputs.
+        assert_eq!(
+            line_range_field_tooltip(true, "", ""),
+            ("Search start line".to_owned(), false)
+        );
+        assert_eq!(
+            line_range_field_tooltip(false, "", ""),
+            ("Search end line".to_owned(), false)
+        );
+        assert_eq!(
+            line_range_field_tooltip(true, "10", "5"),
+            ("Start line (10) must be <= end line (5)".to_owned(), true)
+        );
+        assert_eq!(
+            line_range_field_tooltip(false, "10", "5"),
+            ("Start line (10) must be <= end line (5)".to_owned(), true)
+        );
+        assert_eq!(
+            line_range_field_tooltip(true, "0", "5"),
+            ("Start line must be >= 1".to_owned(), true)
+        );
+        assert_eq!(
+            line_range_field_tooltip(false, "0", "5"),
+            ("Search end line".to_owned(), false)
+        );
+        assert_eq!(
+            line_range_field_tooltip(false, "1", "abc"),
+            ("Invalid end line number".to_owned(), true)
+        );
+
+        // Empty start and end searches all lines.
+        view.update_in(cx, |view, window, cx| {
+            view.set_search_input_silently("ERROR", None, cx);
+            view.command(Command::Search, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs[0].results.matches, vec![0, 1, 3, 4, 5]);
+            assert_eq!(view.tabs[0].line_range, SearchLineRange::default());
+        });
+        assert!(cx.debug_bounds("results-line-range").is_none());
+
+        // Start-only input (end empty) limits matches to start..=EOF and keeps container/input widths constant.
+        let search_input_bounds_before_range = cx
+            .debug_bounds("search-input")
+            .expect("search input should be rendered");
+        cx.simulate_click(start_bounds.center(), Modifiers::none());
+        cx.simulate_input("4");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("clear-search-range").is_some());
+        assert_eq!(
+            cx.debug_bounds("search-line-range"),
+            Some(range_bounds_empty),
+            "line range container must not change width or shift when typing starts"
+        );
+        assert_eq!(
+            cx.debug_bounds("search-start-line"),
+            Some(start_bounds),
+            "start input must not shift when clear button appears"
+        );
+        assert_eq!(
+            cx.debug_bounds("search-end-line"),
+            Some(end_bounds),
+            "end input must not shift when clear button appears"
+        );
+        assert_eq!(
+            cx.debug_bounds("search-input"),
+            Some(search_input_bounds_before_range),
+            "search input must not shift when clear-range button appears"
+        );
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.tabs[0].line_range,
+                SearchLineRange {
+                    start: Some(4),
+                    end: None
+                }
+            );
+            assert_eq!(view.tabs[0].results.matches, vec![3, 4, 5]);
+            assert!(view.status.is_none());
+        });
+        assert!(cx.debug_bounds("results-line-range").is_some());
+
+        // Tab moves focus from start -> end -> query; Shift+Tab moves back.
+        view.update_in(cx, |view, window, cx| {
+            view.focus_start_line_input(window, cx);
+            assert!(view.start_line_input_focused(window, cx));
+        });
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.end_line_input.read(cx).as_str(), "");
+        });
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.end_line_input_focused(window, cx));
+        });
+
+        // Up/Down inside line range inputs does not change log selection or open search history.
+        let selected_before = view.read_with(cx, |view, _| view.tabs[0].selected);
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs[0].selected, selected_before);
+            assert!(!view.show_search_history);
+        });
+
+        // Typing end < start (4 > 2) and pressing Enter rejects the search and preserves committed state.
+        cx.simulate_input("2");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.status,
+                Some(StatusMessage::warning(
+                    "Start line (4) must be <= end line (2)"
+                ))
+            );
+            assert_eq!(
+                view.tabs[0].line_range,
+                SearchLineRange {
+                    start: Some(4),
+                    end: None
+                }
+            );
+            assert_eq!(view.tabs[0].results.matches, vec![3, 4, 5]);
+        });
+
+        // Updating end to 5 clears the validation warning live and runs the inclusive 4..=5 search on Enter.
+        cx.simulate_keystrokes("backspace");
+        cx.simulate_input("5");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.status.is_none());
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.tabs[0].line_range,
+                SearchLineRange {
+                    start: Some(4),
+                    end: Some(5)
+                }
+            );
+            assert_eq!(view.tabs[0].results.matches, vec![3, 4]);
+        });
+
+        // Equal start == end (4..=4) is valid and matches only that single line.
+        cx.simulate_keystrokes("shift-tab");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.start_line_input_focused(window, cx));
+            view.set_line_range_inputs_silently("4", "4", cx);
+            view.command(Command::Search, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.tabs[0].line_range,
+                SearchLineRange {
+                    start: Some(4),
+                    end: Some(4)
+                }
+            );
+            assert_eq!(view.tabs[0].results.matches, vec![3]);
+        });
+
+        // End-only (start empty, end = 2) limits matches to lines 1..=2.
+        view.update_in(cx, |view, window, cx| {
+            view.set_line_range_inputs_silently("", "2", cx);
+            view.command(Command::Search, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.tabs[0].line_range,
+                SearchLineRange {
+                    start: None,
+                    end: Some(2)
+                }
+            );
+            assert_eq!(view.tabs[0].results.matches, vec![0, 1]);
+        });
+
+        // Zero and non-numeric values are rejected cleanly.
+        view.update_in(cx, |view, window, cx| {
+            view.set_line_range_inputs_silently("0", "2", cx);
+            view.command(Command::Search, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.status,
+                Some(StatusMessage::warning("Start line must be >= 1"))
+            );
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.set_line_range_inputs_silently("1", "abc", cx);
+            view.command(Command::Search, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.status,
+                Some(StatusMessage::warning("Invalid end line number"))
+            );
+        });
+
+        // Clearing query preserves line range inputs even when an invalid draft is present.
+        view.update(cx, |view, cx| view.clear_search(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.input.read(cx).as_str(), "");
+            assert_eq!(view.start_line_input.read(cx).as_str(), "1");
+            assert_eq!(view.end_line_input.read(cx).as_str(), "abc");
+        });
+
+        // Clicking clear-search-range clears both inputs and re-runs full search.
+        view.update(cx, |view, cx| {
+            view.set_search_input_silently("ERROR", None, cx);
+            view.set_line_range_inputs_silently("2", "4", cx);
+            view.start_search(0, cx);
+        });
+        cx.run_until_parked();
+        let clear_range_bounds = cx
+            .debug_bounds("clear-search-range")
+            .expect("clear range button should be rendered");
+        cx.simulate_click(clear_range_bounds.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("search-line-range"),
+            Some(range_bounds_empty),
+            "line range container must keep constant width when cleared"
+        );
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.start_line_input.read(cx).as_str(), "");
+            assert_eq!(view.end_line_input.read(cx).as_str(), "");
+            assert_eq!(view.tabs[0].line_range, SearchLineRange::default());
+            assert_eq!(view.tabs[0].results.matches, vec![0, 1, 3, 4, 5]);
+        });
+
+        // Tab switching isolates line ranges per tab; closing & restoring preserves them.
+        view.update(cx, |view, cx| {
+            view.set_line_range_inputs_silently("2", "5", cx);
+            view.start_search(0, cx);
+            view.switch(1, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.start_line_input.read(cx).as_str(), "");
+            assert_eq!(view.end_line_input.read(cx).as_str(), "");
+        });
+        view.update(cx, |view, cx| {
+            view.set_search_input_silently("ERROR", None, cx);
+            view.set_line_range_inputs_silently("2", "3", cx);
+            view.start_search(1, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs[1].results.matches, vec![1, 2]);
+        });
+
+        // Closing and restoring tab 1 restores its line range.
+        view.update(cx, |view, cx| {
+            view.close_tab_at(1, cx);
+            assert!(view.restore_closed_tab(cx));
+        });
+        wait_for_tab_loaded(&view, 1, cx);
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.start_line_input.read(cx).as_str(), "2");
+            assert_eq!(view.end_line_input.read(cx).as_str(), "3");
+            assert_eq!(
+                view.tabs[1].line_range,
+                SearchLineRange {
+                    start: Some(2),
+                    end: Some(3)
+                }
+            );
+            assert_eq!(view.tabs[1].results.matches, vec![1, 2]);
+        });
+
+        // Saving session with an invalid uncommitted draft falls back to the last valid range.
+        view.update(cx, |view, cx| {
+            view.set_line_range_inputs_silently("99", "1", cx);
+            view.save_session(cx);
+        });
+        let saved = Session::load(&state_file, &config).unwrap();
+        assert_eq!(saved.tabs[0].start_line, Some(2));
+        assert_eq!(saved.tabs[0].end_line, Some(5));
+        assert_eq!(saved.tabs[1].start_line, Some(2));
+        assert_eq!(saved.tabs[1].end_line, Some(3));
+
+        // IPC TabAction::Clear clears the line range as well as the query.
+        let (clear_tx, clear_rx) = mpsc::channel();
+        view.update_in(cx, |view, window, cx| {
+            view.handle_ipc_request(
+                IpcRequest::Tab(TabRequest {
+                    action: TabAction::Clear,
+                    index: Some(1),
+                    path: None,
+                    destination: None,
+                }),
+                clear_tx,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        match clear_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            IpcResponse::Tab(resp) => assert!(resp.ok),
+            other => panic!("Expected Tab clear response, got {other:?}"),
+        }
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.start_line_input.read(cx).as_str(), "");
+            assert_eq!(view.end_line_input.read(cx).as_str(), "");
+            assert_eq!(view.tabs[1].line_range, SearchLineRange::default());
+        });
+
+        // Restoring the saved session repopulates the active tab's line range inputs and results.
+        let (restored_view, rcx) =
+            cx.add_window_view(|window, cx| Workspace::new(config.clone(), Vec::new(), window, cx));
+        wait_for_tab_loaded(&restored_view, 0, rcx);
+        wait_for_tab_loaded(&restored_view, 1, rcx);
+        rcx.run_until_parked();
+        restored_view.read_with(rcx, |view, cx| {
+            assert_eq!(view.active, 1);
+            assert_eq!(view.start_line_input.read(cx).as_str(), "2");
+            assert_eq!(view.end_line_input.read(cx).as_str(), "3");
+            assert_eq!(view.tabs[1].results.matches, vec![1, 2]);
+            assert_eq!(
+                view.tabs[0].line_range,
+                SearchLineRange {
+                    start: Some(2),
+                    end: Some(5)
+                }
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn log_shortcuts_set_search_start_and_end_limits_and_clear_conflicts(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let log_path = directory.path().join("app.log");
+        let empty_path = directory.path().join("empty.log");
+        std::fs::write(
+            &log_path,
+            concat!(
+                "ERROR line 1\n",
+                "INFO line 2\n",
+                "ERROR line 3\n",
+                "ERROR line 4\n",
+                "INFO line 5\n",
+                "ERROR line 6\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(&empty_path, "").unwrap();
+
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        config.search.mode = SearchMode::Literal;
+
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new(
+                config.clone(),
+                vec![log_path.clone(), empty_path.clone()],
+                window,
+                cx,
+            )
+        });
+        wait_for_tab_loaded(&view, 0, cx);
+        wait_for_tab_loaded(&view, 1, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.switch(0, cx);
+            view.focus_pane(Pane::Main, window, cx);
+        });
+        cx.run_until_parked();
+
+        // Default `shift-s` and `shift-e` shortcut badges are registered on the theme.
+        let expected_start_shortcut = if cfg!(target_os = "macos") {
+            "⇧S"
+        } else {
+            "Shift+S"
+        };
+        let expected_end_shortcut = if cfg!(target_os = "macos") {
+            "⇧E"
+        } else {
+            "Shift+E"
+        };
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.theme.shortcut(Command::SetSearchStartLine).as_deref(),
+                Some(expected_start_shortcut)
+            );
+            assert_eq!(
+                view.theme.shortcut(Command::SetSearchEndLine).as_deref(),
+                Some(expected_end_shortcut)
+            );
+        });
+
+        // Start with an active query matching lines 1, 3, 4, 6 (0-based 0, 2, 3, 5).
+        view.update_in(cx, |view, window, cx| {
+            view.set_search_input_silently("ERROR", None, cx);
+            view.command(Command::Search, window, cx);
+            view.focus_pane(Pane::Main, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs[0].results.matches, vec![0, 2, 3, 5]);
+        });
+
+        // Move to line 3 (index 2) in Main pane and press `shift-s` -> sets start = 3 and re-searches live.
+        view.update(cx, |view, cx| {
+            view.tabs[0].selected = 2;
+            view.tabs[0].main_selection.select_single(2);
+            cx.notify();
+        });
+        cx.simulate_keystrokes("shift-s");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.start_line_input.read(cx).as_str(), "3");
+            assert_eq!(view.end_line_input.read(cx).as_str(), "");
+            assert_eq!(
+                view.tabs[0].line_range,
+                SearchLineRange {
+                    start: Some(3),
+                    end: None
+                }
+            );
+            assert_eq!(view.tabs[0].results.matches, vec![2, 3, 5]);
+            assert_eq!(
+                view.status,
+                Some(StatusMessage::success("Search start: Ln 3"))
+            );
+        });
+
+        // Move to line 4 (index 3) in Main pane and press `shift-e` -> sets end = 4 and re-searches live.
+        view.update(cx, |view, cx| {
+            view.tabs[0].selected = 3;
+            view.tabs[0].main_selection.select_single(3);
+            cx.notify();
+        });
+        cx.simulate_keystrokes("shift-e");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.start_line_input.read(cx).as_str(), "3");
+            assert_eq!(view.end_line_input.read(cx).as_str(), "4");
+            assert_eq!(
+                view.tabs[0].line_range,
+                SearchLineRange {
+                    start: Some(3),
+                    end: Some(4)
+                }
+            );
+            assert_eq!(view.tabs[0].results.matches, vec![2, 3]);
+            assert_eq!(
+                view.status,
+                Some(StatusMessage::success("Search end: Ln 4"))
+            );
+        });
+
+        // Focus Filter/Results pane on row 1 (source line 4) and press `shift-s` -> sets start = 4 (source line).
+        view.update_in(cx, |view, window, cx| {
+            view.focus_pane(Pane::Results, window, cx);
+            view.tabs[0].result_selection.select_single(1);
+            cx.notify();
+        });
+        cx.simulate_keystrokes("shift-s");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.start_line_input.read(cx).as_str(), "4");
+            assert_eq!(view.end_line_input.read(cx).as_str(), "4");
+            assert_eq!(view.tabs[0].results.matches, vec![3]);
+            assert_eq!(
+                view.status,
+                Some(StatusMessage::success("Search start: Ln 4"))
+            );
+        });
+
+        // Moving to line 6 (index 5 > end 4) and pressing `shift-s` clears the conflicting end bound.
+        view.update_in(cx, |view, window, cx| {
+            view.focus_pane(Pane::Main, window, cx);
+            view.tabs[0].selected = 5;
+            view.tabs[0].main_selection.select_single(5);
+            cx.notify();
+        });
+        cx.simulate_keystrokes("shift-s");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.start_line_input.read(cx).as_str(), "6");
+            assert_eq!(view.end_line_input.read(cx).as_str(), "");
+            assert_eq!(
+                view.tabs[0].line_range,
+                SearchLineRange {
+                    start: Some(6),
+                    end: None
+                }
+            );
+            assert_eq!(view.tabs[0].results.matches, vec![5]);
+            assert_eq!(
+                view.status,
+                Some(StatusMessage::success("Search start: Ln 6 (cleared end)"))
+            );
+        });
+
+        // Moving to line 3 (index 2 < start 6) and pressing `shift-e` clears the conflicting start bound.
+        view.update(cx, |view, cx| {
+            view.tabs[0].selected = 2;
+            view.tabs[0].main_selection.select_single(2);
+            cx.notify();
+        });
+        cx.simulate_keystrokes("shift-e");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.start_line_input.read(cx).as_str(), "");
+            assert_eq!(view.end_line_input.read(cx).as_str(), "3");
+            assert_eq!(
+                view.tabs[0].line_range,
+                SearchLineRange {
+                    start: None,
+                    end: Some(3)
+                }
+            );
+            assert_eq!(view.tabs[0].results.matches, vec![0, 2]);
+            assert_eq!(
+                view.status,
+                Some(StatusMessage::success("Search end: Ln 3 (cleared start)"))
+            );
+        });
+
+        // Invalid uncommitted draft in opposite field falls back cleanly to committed opposite bound.
+        view.update(cx, |view, cx| {
+            view.set_line_range_inputs_silently("", "abc", cx);
+            view.tabs[0].selected = 1; // line 2 <= committed end 3
+            view.tabs[0].main_selection.select_single(1);
+            cx.notify();
+        });
+        cx.simulate_keystrokes("shift-s");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.start_line_input.read(cx).as_str(), "2");
+            assert_eq!(view.end_line_input.read(cx).as_str(), "3");
+            assert_eq!(
+                view.tabs[0].line_range,
+                SearchLineRange {
+                    start: Some(2),
+                    end: Some(3)
+                }
+            );
+            assert_eq!(view.tabs[0].results.matches, vec![2]);
+        });
+
+        // On an empty log file, `shift-s` and `shift-e` are safe no-ops.
+        view.update_in(cx, |view, window, cx| {
+            view.switch(1, cx);
+            view.focus_pane(Pane::Main, window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("shift-s");
+        cx.simulate_keystrokes("shift-e");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.start_line_input.read(cx).as_str(), "");
+            assert_eq!(view.end_line_input.read(cx).as_str(), "");
+            assert_eq!(view.tabs[1].line_range, SearchLineRange::default());
+        });
+    }
+
+    #[test]
+    fn executed_search_matches_query_and_effective_search_options_only() {
+        let base = Config::defaults().search;
+        let range = SearchLineRange {
+            start: Some(2),
+            end: Some(10),
+        };
+        let executed = ExecutedSearch::new("ERROR".into(), &base, range);
+
+        assert!(executed.matches("ERROR", &base, range));
+        assert!(!executed.matches("WARN", &base, range));
+        assert!(!executed.matches("", &base, range));
+
+        let mut changed_mode = base.clone();
+        changed_mode.mode = if base.mode == SearchMode::Regex {
+            SearchMode::Literal
+        } else {
+            SearchMode::Regex
+        };
+        assert!(!executed.matches("ERROR", &changed_mode, range));
+
+        let mut changed_case = base.clone();
+        changed_case.case_sensitive = !base.case_sensitive;
+        assert!(!executed.matches("ERROR", &changed_case, range));
+
+        let mut changed_word = base.clone();
+        changed_word.whole_word = !base.whole_word;
+        assert!(!executed.matches("ERROR", &changed_word, range));
+
+        let mut changed_invert = base.clone();
+        changed_invert.invert = !base.invert;
+        assert!(!executed.matches("ERROR", &changed_invert, range));
+
+        // Changing start or end line limits invalidates the applied search.
+        assert!(!executed.matches(
+            "ERROR",
+            &base,
+            SearchLineRange {
+                start: Some(3),
+                end: Some(10),
+            }
+        ));
+        assert!(!executed.matches(
+            "ERROR",
+            &base,
+            SearchLineRange {
+                start: Some(2),
+                end: Some(11),
+            }
+        ));
+        assert!(!executed.matches(
+            "ERROR",
+            &base,
+            SearchLineRange {
+                start: Some(2),
+                end: None,
+            }
+        ));
+        assert!(!executed.matches("ERROR", &base, SearchLineRange::default()));
+
+        // Visual-only highlighting and unrelated config fields do not invalidate the applied search.
+        let mut changed_visual = base.clone();
+        changed_visual.highlight_matches = !base.highlight_matches;
+        changed_visual.context_lines = base.context_lines.saturating_add(2);
+        assert!(executed.matches("ERROR", &changed_visual, range));
+    }
+
+    #[gpui::test]
+    fn search_apply_button_reflects_searchable_state_and_ignores_inactive_clicks(
+        cx: &mut TestAppContext,
+    ) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        config.search.presets.push(config::Preset {
+            name: "Snippet Error".into(),
+            pattern: None,
+            snippet: Some("${1:ERROR}".into()),
+            mode: SearchMode::Regex,
+            highlight_match: true,
+            match_case: PresetToggle::Leave,
+            whole_word: PresetToggle::Leave,
+            select_text: None,
+        });
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let path_a = directory.path().join("a.log");
+        let path_b = directory.path().join("b.log");
+        std::fs::write(
+            &path_a,
+            "INFO boot\nERROR timeout\nWARN retry\nERROR crash\n",
+        )
+        .unwrap();
+        std::fs::write(&path_b, "INFO ready\nWARN slow\n").unwrap();
+        let log_a = Arc::new(LogFile::open(&path_a, &AtomicBool::new(false)).unwrap());
+        let log_b = Arc::new(LogFile::open(&path_b, &AtomicBool::new(false)).unwrap());
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new(config.clone(), vec![path_a.clone()], window, cx)
+        });
+        cx.run_until_parked();
+
+        // While the tab has no loaded log yet, the search button stays inactive even with text.
+        view.update(cx, |view, cx| {
+            view.tabs[0].log = None;
+            view.tabs[0].loading = true;
+            view.set_search_input_silently("ERROR", None, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, Some("Opening file…".into()))
+            );
+        });
+
+        // If loading failed (not loading and no log), the button stays inactive with "No log loaded".
+        view.update(cx, |view, cx| {
+            view.tabs[0].loading = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, Some("No log loaded".into()))
+            );
+        });
+
+        // Attach loaded log and reset to fresh empty input.
+        view.update(cx, |view, cx| {
+            view.tabs[0].log = Some(log_a);
+            view.tabs[0].loading = false;
+            view.tabs[0].last_searched = None;
+            view.tabs[0].query.clear();
+            view.set_search_input_silently("", None, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let select_all = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        let click_search_apply = |cx: &mut VisualTestContext| {
+            let center = cx
+                .debug_bounds("search-apply")
+                .expect("search-apply button bounds")
+                .center();
+            cx.simulate_click(center, Modifiers::none());
+            cx.run_until_parked();
+        };
+
+        // 1. Fresh tab with empty search box: inactive and clicking is a no-op.
+        let initial_rev = view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, Some("Enter a search term".into()))
+            );
+            view.tabs[0].revision
+        });
+        click_search_apply(cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs[0].revision, initial_rev);
+            assert!(view.search_history.is_empty());
+        });
+
+        // Focusing the search box while still empty keeps the button inactive.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, Some("Enter a search term".into()))
+            );
+        });
+
+        // 2. Typing a first search term activates the button even when search history is empty.
+        cx.simulate_input("ERROR");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+
+        // Moving focus to the log pane keeps the unsearched term active and clickable.
+        view.update_in(cx, |view, window, cx| {
+            view.focus_pane(Pane::Main, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        click_search_apply(cx);
+        let after_first_rev = view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].query, "ERROR");
+            assert_eq!(view.tabs[0].results.matches, vec![1, 3]);
+            assert_eq!(view.search_history, vec!["ERROR"]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+            view.tabs[0].revision
+        });
+
+        // 3. Clicking the button again with the same query is functionally inactive (no-op)
+        //    and shows no tooltip.
+        click_search_apply(cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs[0].revision, after_first_rev);
+        });
+
+        // Toggling match highlighting does not activate the search button.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::ToggleHighlightMatches, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 4. Focusing the search box with the same query stays inactive; editing activates it,
+        //    and editing back to the previous query deactivates it again.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+        cx.simulate_input("2");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.input.read(cx).as_str(), "ERROR2");
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.input.read(cx).as_str(), "ERROR");
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 5. Backspacing the box to empty after a previous search keeps the button inactive
+        //    and ignores clicks (leaving previous results untouched).
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.input.read(cx).as_str().is_empty());
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, Some("Enter a search term".into()))
+            );
+        });
+        click_search_apply(cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs[0].revision, after_first_rev);
+            assert_eq!(view.tabs[0].query, "ERROR");
+            assert_eq!(view.tabs[0].results.matches, vec![1, 3]);
+        });
+
+        // 6. Typing a new term while focused and clicking search-apply runs it and deactivates.
+        cx.simulate_input("WARN");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        click_search_apply(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].query, "WARN");
+            assert_eq!(view.tabs[0].results.matches, vec![2]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 7. Clearing the search resets last_searched so typing the same term activates again.
+        view.update(cx, |view, cx| view.clear_search(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, Some("Enter a search term".into()))
+            );
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+        });
+        cx.simulate_input("WARN");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        click_search_apply(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].results.matches, vec![2]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 8. Tab switching preserves unsearched edits on one tab independently of another tab.
+        view.update(cx, |view, cx| {
+            view.open(path_b.clone(), cx);
+            view.tabs[1].log = Some(log_b);
+            view.tabs[1].loading = false;
+            view.set_search_input_silently("INFO", None, cx);
+            view.start_search(1, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.active, 1);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+        // Switch back to tab 0 ("WARN" already searched), edit to "INFO" without running, switch away & back.
+        view.update(cx, |view, cx| {
+            view.switch(0, cx);
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+        });
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_input("INFO");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        view.update(cx, |view, cx| view.switch(1, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.input.read(cx).as_str(), "INFO");
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+        view.update(cx, |view, cx| view.switch(0, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.input.read(cx).as_str(), "INFO");
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        click_search_apply(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].results.matches, vec![0]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 9. Toggling a search option during snippet mode (deferred search) activates the button
+        //    even when the snippet text matches the previously searched text.
+        view.update_in(cx, |view, window, cx| {
+            view.set_search_input_silently("ERROR", None, cx);
+            view.start_search(0, cx);
+            let snippet_idx = view.config.search.presets.len() - 1;
+            view.apply_preset(snippet_idx, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.snippet_session.is_some());
+            assert_eq!(view.input.read(cx).as_str(), "ERROR");
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::ToggleCaseSensitive, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        click_search_apply(cx);
+        view.read_with(cx, |view, cx| {
+            assert!(view.snippet_session.is_none());
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn search_apply_button_updates_for_presets_selected_text_options_history_and_restore(
+        cx: &mut TestAppContext,
+    ) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        config.search.presets = vec![
+            config::Preset {
+                name: "Errors".into(),
+                pattern: Some("ERROR".into()),
+                snippet: None,
+                mode: SearchMode::Regex,
+                highlight_match: true,
+                match_case: PresetToggle::Leave,
+                whole_word: PresetToggle::Leave,
+                select_text: None,
+            },
+            config::Preset {
+                name: "User Filter".into(),
+                pattern: Some("user=NAME".into()),
+                snippet: None,
+                mode: SearchMode::Literal,
+                highlight_match: true,
+                match_case: PresetToggle::Leave,
+                whole_word: PresetToggle::Leave,
+                select_text: Some("NAME".into()),
+            },
+        ];
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let path_a = directory.path().join("first.log");
+        let path_b = directory.path().join("second.log");
+        std::fs::write(
+            &path_a,
+            "INFO user=alice\nERROR timeout req-1\nWARN slow user=bob\nERROR [unclosed] ok\n",
+        )
+        .unwrap();
+        std::fs::write(&path_b, "ERROR replaced\nINFO done\n").unwrap();
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new(config.clone(), vec![path_a.clone()], window, cx)
+        });
+        wait_for_tab_loaded(&view, 0, cx);
+        cx.run_until_parked();
+
+        let select_all = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        let click_search_apply = |cx: &mut VisualTestContext| {
+            let center = cx
+                .debug_bounds("search-apply")
+                .expect("search-apply button bounds")
+                .center();
+            cx.simulate_click(center, Modifiers::none());
+            cx.run_until_parked();
+        };
+
+        // 1. Plain preset applies immediately and settles into inactive with no tooltip.
+        view.update_in(cx, |view, window, cx| {
+            view.apply_preset(0, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].query, "ERROR");
+            assert_eq!(view.tabs[0].results.matches, vec![1, 3]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 2. Selectable preset defers search, activating the button until clicked.
+        view.update_in(cx, |view, window, cx| {
+            view.apply_preset(1, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.input.read(cx).as_str(), "user=NAME");
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        cx.simulate_input("alice");
+        cx.run_until_parked();
+        click_search_apply(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].query, "user=alice");
+            assert_eq!(view.tabs[0].results.matches, vec![0]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 3. SearchSelectedText activates only when the selected text differs from last search;
+        //    AppendSelectedTextToSearch in Regex mode activates and applies on click.
+        view.update_in(cx, |view, window, cx| {
+            view.tabs[0].options.mode = SearchMode::Regex;
+            view.set_search_input_silently("ERROR", None, cx);
+            view.start_search(0, cx);
+            view.focus_pane(Pane::Main, window, cx);
+            view.tabs[0].main_text_selection = Some(TextSelection {
+                anchor: TextPosition { row: 1, offset: 0 },
+                head: TextPosition { row: 1, offset: 5 },
+            });
+            view.command(Command::SearchSelectedText, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.input.read(cx).as_str(), "ERROR");
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.focus_pane(Pane::Main, window, cx);
+            view.tabs[0].main_text_selection = Some(TextSelection {
+                anchor: TextPosition { row: 2, offset: 0 },
+                head: TextPosition { row: 2, offset: 4 },
+            });
+            view.command(Command::SearchSelectedText, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.input.read(cx).as_str(), "WARN");
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        // Toggling a search option outside snippet mode immediately runs the unsearched input
+        // and deactivates the button.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::ToggleCaseSensitive, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].query, "WARN");
+            assert!(view.tabs[0].options.case_sensitive);
+            assert_eq!(view.tabs[0].results.matches, vec![2]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+        // Appending selected text activates the button until applied.
+        view.update_in(cx, |view, window, cx| {
+            view.focus_pane(Pane::Main, window, cx);
+            view.tabs[0].main_text_selection = Some(TextSelection {
+                anchor: TextPosition { row: 0, offset: 0 },
+                head: TextPosition { row: 0, offset: 4 },
+            });
+            view.command(Command::AppendSelectedTextToSearch, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.input.read(cx).as_str(), "WARN|INFO");
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        click_search_apply(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].results.matches, vec![0, 2]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 4. Typing a prefix that opens search history activates the button; clicking search-apply
+        //    closes the history popup, applies the typed text, and deactivates.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+        });
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_input("ERR");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.show_search_history);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        click_search_apply(cx);
+        view.read_with(cx, |view, cx| {
+            assert!(!view.show_search_history);
+            assert_eq!(view.tabs[0].query, "ERR");
+            assert_eq!(view.tabs[0].results.matches, vec![1, 3]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // Applying an entry from search history immediately settles into inactive with no tooltip.
+        view.update_in(cx, |view, window, cx| {
+            let err_idx = view
+                .search_history
+                .iter()
+                .position(|entry| entry == "ERROR")
+                .expect("ERROR in search history");
+            view.apply_search_history_item(err_idx, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].query, "ERROR");
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 5. Invalid regex search transitions to inactive (no-op clicks) until edited to valid regex.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+        });
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_input("[unclosed");
+        cx.run_until_parked();
+        click_search_apply(cx);
+        let invalid_rev = view.read_with(cx, |view, cx| {
+            assert!(view.tabs[0].error.is_some());
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+            view.tabs[0].revision
+        });
+        click_search_apply(cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs[0].revision, invalid_rev);
+        });
+        cx.simulate_input("]");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        click_search_apply(cx);
+        view.read_with(cx, |view, cx| {
+            assert!(view.tabs[0].error.is_none());
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 6. Restoring a closed tab and replacing the active tab both re-run the saved query on
+        //    load and settle into inactive with no tooltip.
+        view.update_in(cx, |view, window, cx| {
+            view.set_search_input_silently("ERROR", None, cx);
+            view.start_search(0, cx);
+            view.focus_pane(Pane::Main, window, cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.close_tab_at(0, cx);
+            assert!(view.restore_closed_tab(cx));
+        });
+        wait_for_tab_loaded(&view, 0, cx);
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].query, "ERROR");
+            assert_eq!(view.tabs[0].results.matches, vec![1, 3]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        view.update(cx, |view, cx| {
+            view.replace_active_tab(path_b.clone(), cx);
+        });
+        wait_for_tab_loaded(&view, 0, cx);
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].query, "ERROR");
+            assert_eq!(view.tabs[0].results.matches, vec![0]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn search_apply_button_updates_for_search_line_range_limits(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let log_a = directory.path().join("a.log");
+        let log_b = directory.path().join("b.log");
+        std::fs::write(
+            &log_a,
+            concat!(
+                "ERROR line 1\n",
+                "ERROR line 2\n",
+                "INFO line 3\n",
+                "ERROR line 4\n",
+                "ERROR line 5\n",
+                "ERROR line 6\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(&log_b, "ERROR b1\nERROR b2\nERROR b3\nERROR b4\n").unwrap();
+
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        config.search.mode = SearchMode::Literal;
+        config.search.presets.push(config::Preset {
+            name: "Snippet Error".into(),
+            pattern: None,
+            snippet: Some("${1:ERROR}".into()),
+            mode: SearchMode::Literal,
+            highlight_match: true,
+            match_case: PresetToggle::Leave,
+            whole_word: PresetToggle::Leave,
+            select_text: None,
+        });
+
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new(
+                config.clone(),
+                vec![log_a.clone(), log_b.clone()],
+                window,
+                cx,
+            )
+        });
+        wait_for_tab_loaded(&view, 0, cx);
+        wait_for_tab_loaded(&view, 1, cx);
+        view.update(cx, |view, cx| view.switch(0, cx));
+        cx.run_until_parked();
+
+        let select_all = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        let click_search_apply = |cx: &mut VisualTestContext| {
+            let center = cx
+                .debug_bounds("search-apply")
+                .expect("search-apply button bounds")
+                .center();
+            cx.simulate_click(center, Modifiers::none());
+            cx.run_until_parked();
+        };
+
+        // 1. Empty search term stays inactive ("Enter a search term") regardless of valid or invalid limits.
+        view.update(cx, |view, cx| {
+            view.set_line_range_inputs_silently("2", "5", cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, Some("Enter a search term".into()))
+            );
+        });
+        view.update(cx, |view, cx| {
+            view.set_line_range_inputs_silently("10", "2", cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, Some("Enter a search term".into()))
+            );
+        });
+
+        // 2. Non-empty query with valid line limits activates the button; clicking applies limits and deactivates.
+        view.update(cx, |view, cx| {
+            view.set_search_input_silently("ERROR", None, cx);
+            view.set_line_range_inputs_silently("2", "5", cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        click_search_apply(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.tabs[0].line_range,
+                SearchLineRange {
+                    start: Some(2),
+                    end: Some(5)
+                }
+            );
+            assert_eq!(view.tabs[0].results.matches, vec![1, 3, 4]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 3. Editing start/end activates the button; reverting (or semantically equivalent " 02 ")
+        //    deactivates it again.
+        let start_bounds = cx
+            .debug_bounds("search-start-line")
+            .expect("start line input bounds");
+        cx.simulate_click(start_bounds.center(), Modifiers::none());
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_input("4");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_input(" 02 ");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // Clearing end manually (open-ended 2..) differs from 2..=5, so the button activates and applies on click.
+        let end_bounds = cx
+            .debug_bounds("search-end-line")
+            .expect("end line input bounds");
+        cx.simulate_click(end_bounds.center(), Modifiers::none());
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        click_search_apply(cx);
+        let after_open_end_rev = view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.tabs[0].line_range,
+                SearchLineRange {
+                    start: Some(2),
+                    end: None
+                }
+            );
+            assert_eq!(view.tabs[0].results.matches, vec![1, 3, 4, 5]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+            view.tabs[0].revision
+        });
+
+        // 4. Invalid line range inputs disable the button with the validation reason and ignore clicks.
+        for (start, end, expected_tooltip) in [
+            ("4", "2", "Start line (4) must be <= end line (2)"),
+            ("0", "4", "Start line must be >= 1"),
+            ("2", "0", "End line must be >= 1"),
+            ("abc", "4", "Invalid start line number"),
+            ("2", "xyz", "Invalid end line number"),
+        ] {
+            view.update(cx, |view, cx| {
+                view.set_line_range_inputs_silently(start, end, cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |view, cx| {
+                assert_eq!(
+                    view.search_apply_button_state(cx),
+                    (ButtonTone::Disabled, Some(expected_tooltip.into()))
+                );
+            });
+            click_search_apply(cx);
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.tabs[0].revision, after_open_end_rev);
+                assert_eq!(
+                    view.tabs[0].line_range,
+                    SearchLineRange {
+                        start: Some(2),
+                        end: None
+                    }
+                );
+                assert_eq!(view.tabs[0].results.matches, vec![1, 3, 4, 5]);
+            });
+        }
+
+        // Fixing an invalid draft back to the already-searched range deactivates; changing to a new valid
+        // range activates.
+        view.update(cx, |view, cx| {
+            view.set_line_range_inputs_silently("2", "", cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+        view.update(cx, |view, cx| {
+            view.set_line_range_inputs_silently("4", "2", cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // 5. Toggling a search option while range is invalid fails to run search; fixing range back to the
+        //    previous bounds still activates the button because the search option changed.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::ToggleCaseSensitive, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.tabs[0].options.case_sensitive);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (
+                    ButtonTone::Disabled,
+                    Some("Start line (4) must be <= end line (2)".into())
+                )
+            );
+        });
+        view.update(cx, |view, cx| {
+            view.set_line_range_inputs_silently("2", "", cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        click_search_apply(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 6. Clicking clear-search-range re-runs full search and settles into inactive.
+        let clear_range_bounds = cx
+            .debug_bounds("clear-search-range")
+            .expect("clear range button bounds");
+        cx.simulate_click(clear_range_bounds.center(), Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].line_range, SearchLineRange::default());
+            assert_eq!(view.tabs[0].results.matches, vec![0, 1, 3, 4, 5]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 7. Shift+S / Shift+E re-search live and settle into inactive; in snippet mode (deferred search),
+        //    updating a line bound activates the button.
+        view.update_in(cx, |view, window, cx| {
+            view.focus_pane(Pane::Main, window, cx);
+            view.tabs[0].selected = 2; // line 3
+            view.tabs[0].main_selection.select_single(2);
+            cx.notify();
+        });
+        cx.simulate_keystrokes("shift-s");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].results.matches, vec![3, 4, 5]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+        view.update(cx, |view, cx| {
+            view.tabs[0].selected = 4; // line 5
+            view.tabs[0].main_selection.select_single(4);
+            cx.notify();
+        });
+        cx.simulate_keystrokes("shift-e");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[0].results.matches, vec![3, 4]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        view.update_in(cx, |view, window, cx| {
+            let snippet_idx = view.config.search.presets.len() - 1;
+            view.apply_preset(snippet_idx, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.snippet_session.is_some());
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.tabs[0].selected = 3; // line 4
+            view.tabs[0].main_selection.select_single(3);
+            view.command(Command::SetSearchStartLine, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.start_line_input.read(cx).as_str(), "4");
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        click_search_apply(cx);
+        view.read_with(cx, |view, cx| {
+            assert!(view.snippet_session.is_none());
+            assert_eq!(view.tabs[0].results.matches, vec![3, 4]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        // 8. Tab switching preserves uncommitted valid and invalid line-range drafts independently.
+        view.update(cx, |view, cx| {
+            view.set_line_range_inputs_silently("4", "6", cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        view.update(cx, |view, cx| {
+            view.switch(1, cx);
+            view.set_search_input_silently("ERROR", None, cx);
+            view.set_line_range_inputs_silently("2", "3", cx);
+            view.start_search(1, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tabs[1].results.matches, vec![1, 2]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+        view.update(cx, |view, cx| view.switch(0, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.start_line_input.read(cx).as_str(), "4");
+            assert_eq!(view.end_line_input.read(cx).as_str(), "6");
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Primary, Some("Apply search".into()))
+            );
+        });
+        view.update(cx, |view, cx| {
+            view.set_line_range_inputs_silently("9", "6", cx);
+            view.switch(1, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+        view.update(cx, |view, cx| view.switch(0, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (
+                    ButtonTone::Disabled,
+                    Some("Start line (9) must be <= end line (6)".into())
+                )
+            );
+        });
+
+        // 9. Restoring a closed tab and replacing the active tab with valid line limits settle into inactive.
+        view.update(cx, |view, cx| {
+            view.switch(1, cx);
+            view.close_tab_at(1, cx);
+            assert!(view.restore_closed_tab(cx));
+        });
+        wait_for_tab_loaded(&view, 1, cx);
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.start_line_input.read(cx).as_str(), "2");
+            assert_eq!(view.end_line_input.read(cx).as_str(), "3");
+            assert_eq!(view.tabs[1].results.matches, vec![1, 2]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
+
+        view.update(cx, |view, cx| {
+            view.replace_active_tab(log_a.clone(), cx);
+        });
+        wait_for_tab_loaded(&view, 1, cx);
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.start_line_input.read(cx).as_str(), "2");
+            assert_eq!(view.end_line_input.read(cx).as_str(), "3");
+            assert_eq!(view.tabs[1].results.matches, vec![1]);
+            assert_eq!(
+                view.search_apply_button_state(cx),
+                (ButtonTone::Disabled, None)
+            );
+        });
     }
 }

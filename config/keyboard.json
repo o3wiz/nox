@@ -352,6 +352,16 @@
       "context": "Log"
     },
     {
+      "keys": "shift-s",
+      "action": "set_search_start_line",
+      "context": "Log"
+    },
+    {
+      "keys": "shift-e",
+      "action": "set_search_end_line",
+      "context": "Log"
+    },
+    {
       "keys": "alt-o",
       "action": "swap_selection_anchor",
       "context": "Selection"

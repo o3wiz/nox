@@ -72,12 +72,74 @@ impl Render for Tooltip {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonTone {
     Ghost,
     Active,
     Primary,
     Subtle,
+    Disabled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct IconButtonStyle {
+    bg: Hsla,
+    border: Hsla,
+    fg: Hsla,
+    hover_bg: Hsla,
+    hover_fg: Hsla,
+    opacity: Option<f32>,
+    interactive: bool,
+}
+
+fn icon_button_style(tone: ButtonTone, theme: &Theme) -> IconButtonStyle {
+    match tone {
+        ButtonTone::Ghost => IconButtonStyle {
+            bg: gpui::transparent_black(),
+            border: gpui::transparent_black(),
+            fg: theme.muted,
+            hover_bg: theme.hover,
+            hover_fg: theme.foreground,
+            opacity: None,
+            interactive: true,
+        },
+        ButtonTone::Subtle => IconButtonStyle {
+            bg: theme.elevated,
+            border: theme.border,
+            fg: theme.foreground,
+            hover_bg: theme.hover,
+            hover_fg: theme.foreground,
+            opacity: None,
+            interactive: true,
+        },
+        ButtonTone::Active => IconButtonStyle {
+            bg: theme.accent_subtle,
+            border: theme.accent_border,
+            fg: theme.accent,
+            hover_bg: theme.accent_subtle,
+            hover_fg: theme.accent,
+            opacity: None,
+            interactive: true,
+        },
+        ButtonTone::Primary => IconButtonStyle {
+            bg: theme.accent,
+            border: theme.accent,
+            fg: theme.on_accent,
+            hover_bg: theme.accent.opacity(0.88),
+            hover_fg: theme.on_accent,
+            opacity: None,
+            interactive: true,
+        },
+        ButtonTone::Disabled => IconButtonStyle {
+            bg: theme.elevated,
+            border: theme.border,
+            fg: theme.muted,
+            hover_bg: theme.elevated,
+            hover_fg: theme.muted,
+            opacity: Some(0.6),
+            interactive: false,
+        },
+    }
 }
 
 /// Crisp icon-only button with stable bounds, semantic state styling, and rich tooltip.
@@ -91,36 +153,7 @@ pub fn icon_button(
 ) -> Stateful<Div> {
     let tooltip: SharedString = tooltip.into();
     let tip_theme = theme.clone();
-    let (bg, border, fg, hover_bg, hover_fg) = match tone {
-        ButtonTone::Ghost => (
-            gpui::transparent_black(),
-            gpui::transparent_black(),
-            theme.muted,
-            theme.hover,
-            theme.foreground,
-        ),
-        ButtonTone::Subtle => (
-            theme.elevated,
-            theme.border,
-            theme.foreground,
-            theme.hover,
-            theme.foreground,
-        ),
-        ButtonTone::Active => (
-            theme.accent_subtle,
-            theme.accent_border,
-            theme.accent,
-            theme.accent_subtle,
-            theme.accent,
-        ),
-        ButtonTone::Primary => (
-            theme.accent,
-            theme.accent,
-            theme.on_accent,
-            theme.accent.opacity(0.88),
-            theme.on_accent,
-        ),
-    };
+    let style = icon_button_style(tone, theme);
 
     div()
         .id(id)
@@ -132,17 +165,23 @@ pub fn icon_button(
         .justify_center()
         .rounded_md()
         .border_1()
-        .border_color(border)
-        .bg(bg)
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
+        .border_color(style.border)
+        .bg(style.bg)
+        .when_some(style.opacity, |el, opacity| el.opacity(opacity))
+        .when(style.interactive, |el| {
+            el.cursor_pointer().hover(move |s| s.bg(style.hover_bg))
+        })
         .child(
-            icon.element(ICON_SM, fg)
-                .group_hover(id, move |s| s.text_color(hover_fg)),
+            icon.element(ICON_SM, style.fg)
+                .when(style.interactive, |el| {
+                    el.group_hover(id, move |s| s.text_color(style.hover_fg))
+                }),
         )
-        .tooltip_show_delay(TOOLTIP_DELAY)
-        .tooltip(move |_window, cx| {
-            Tooltip::view(tooltip.clone(), shortcut.clone(), tip_theme.clone(), cx)
+        .when(!tooltip.is_empty(), |el| {
+            el.tooltip_show_delay(TOOLTIP_DELAY)
+                .tooltip(move |_window, cx| {
+                    Tooltip::view(tooltip.clone(), shortcut.clone(), tip_theme.clone(), cx)
+                })
         })
 }
 
@@ -193,9 +232,11 @@ pub fn search_toggle(
             icon.element(px(14.0), fg)
                 .group_hover(id, move |s| s.text_color(hover_fg)),
         )
-        .tooltip_show_delay(TOOLTIP_DELAY)
-        .tooltip(move |_window, cx| {
-            Tooltip::view(tooltip.clone(), shortcut.clone(), tip_theme.clone(), cx)
+        .when(!tooltip.is_empty(), |el| {
+            el.tooltip_show_delay(TOOLTIP_DELAY)
+                .tooltip(move |_window, cx| {
+                    Tooltip::view(tooltip.clone(), shortcut.clone(), tip_theme.clone(), cx)
+                })
         })
 }
 
@@ -568,8 +609,10 @@ pub fn format_count(value: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::WindowsCaptionButtonKind;
+    use super::{ButtonTone, WindowsCaptionButtonKind, icon_button_style};
+    use crate::ui::theme::Theme;
     use gpui::WindowControlArea;
+    use nox::config::Config;
 
     #[test]
     fn windows_caption_buttons_map_to_expected_control_areas_and_glyphs() {
@@ -593,5 +636,28 @@ mod tests {
             WindowControlArea::Close
         );
         assert_eq!(WindowsCaptionButtonKind::Close.glyph(), "\u{e8bb}");
+    }
+
+    #[test]
+    fn disabled_icon_button_style_is_non_interactive_and_distinct_from_primary() {
+        let theme = Theme::from_config_with_fonts(&Config::defaults(), &[]);
+        let primary = icon_button_style(ButtonTone::Primary, &theme);
+        let disabled = icon_button_style(ButtonTone::Disabled, &theme);
+
+        assert!(primary.interactive);
+        assert_eq!(primary.opacity, None);
+        assert_eq!(primary.bg, theme.accent);
+        assert_eq!(primary.border, theme.accent);
+        assert_eq!(primary.fg, theme.on_accent);
+        assert_ne!(primary.hover_bg, primary.bg);
+
+        assert!(!disabled.interactive);
+        assert_eq!(disabled.opacity, Some(0.6));
+        assert_eq!(disabled.bg, theme.elevated);
+        assert_eq!(disabled.border, theme.border);
+        assert_eq!(disabled.fg, theme.muted);
+        assert_eq!(disabled.hover_bg, disabled.bg);
+        assert_eq!(disabled.hover_fg, disabled.fg);
+        assert_ne!(disabled.bg, primary.bg);
     }
 }

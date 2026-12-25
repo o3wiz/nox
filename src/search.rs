@@ -9,10 +9,164 @@ use regex::{Regex, RegexBuilder};
 use std::{
     borrow::Cow,
     collections::BTreeSet,
+    fmt,
     io::BufRead,
     ops::Range,
     sync::atomic::{AtomicBool, Ordering},
 };
+
+/// Validation or parse failure for a [`SearchLineRange`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LineRangeError {
+    /// Start line input could not be parsed as a positive integer.
+    InvalidStart,
+    /// End line input could not be parsed as a positive integer.
+    InvalidEnd,
+    /// Start line number was `0` (line numbers are 1-based).
+    StartZero,
+    /// End line number was `0` (line numbers are 1-based).
+    EndZero,
+    /// Both bounds are present and `start > end`.
+    StartAfterEnd { start: usize, end: usize },
+}
+
+impl LineRangeError {
+    /// Returns `true` when this error implicates the start line input.
+    pub fn affects_start(&self) -> bool {
+        matches!(
+            self,
+            Self::InvalidStart | Self::StartZero | Self::StartAfterEnd { .. }
+        )
+    }
+
+    /// Returns `true` when this error implicates the end line input.
+    pub fn affects_end(&self) -> bool {
+        matches!(
+            self,
+            Self::InvalidEnd | Self::EndZero | Self::StartAfterEnd { .. }
+        )
+    }
+}
+
+impl fmt::Display for LineRangeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidStart => write!(f, "Invalid start line number"),
+            Self::InvalidEnd => write!(f, "Invalid end line number"),
+            Self::StartZero => write!(f, "Start line must be >= 1"),
+            Self::EndZero => write!(f, "End line must be >= 1"),
+            Self::StartAfterEnd { start, end } => {
+                write!(f, "Start line ({start}) must be <= end line ({end})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for LineRangeError {}
+
+/// Optional inclusive 1-based line number bounds restricting which lines a search scans.
+///
+/// Either bound may be `None` (unbounded on that side). When present, each bound must be
+/// `>= 1`, and when both are present, `start <= end`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchLineRange {
+    pub start: Option<usize>,
+    pub end: Option<usize>,
+}
+
+impl SearchLineRange {
+    /// Constructs and validates a line range from optional 1-based inclusive bounds.
+    pub fn new(
+        start: Option<usize>,
+        end: Option<usize>,
+    ) -> std::result::Result<Self, LineRangeError> {
+        let range = Self { start, end };
+        range.validate()?;
+        Ok(range)
+    }
+
+    /// Ensures any present bounds are `>= 1` and, when both are present, `start <= end`.
+    pub fn validate(&self) -> std::result::Result<(), LineRangeError> {
+        if self.start == Some(0) {
+            return Err(LineRangeError::StartZero);
+        }
+        if self.end == Some(0) {
+            return Err(LineRangeError::EndZero);
+        }
+        if let (Some(start), Some(end)) = (self.start, self.end)
+            && start > end
+        {
+            return Err(LineRangeError::StartAfterEnd { start, end });
+        }
+        Ok(())
+    }
+
+    /// Parses optional 1-based start and end line inputs, treating empty or whitespace-only
+    /// strings as unbounded (`None`) and enforcing `start <= end` when both are present.
+    pub fn parse(start_raw: &str, end_raw: &str) -> std::result::Result<Self, LineRangeError> {
+        fn parse_bound(
+            raw: &str,
+            invalid: LineRangeError,
+            zero: LineRangeError,
+        ) -> std::result::Result<Option<usize>, LineRangeError> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid);
+            }
+            let value = trimmed.parse::<usize>().map_err(|_| invalid)?;
+            if value == 0 {
+                return Err(zero);
+            }
+            Ok(Some(value))
+        }
+
+        let start = parse_bound(
+            start_raw,
+            LineRangeError::InvalidStart,
+            LineRangeError::StartZero,
+        )?;
+        let end = parse_bound(end_raw, LineRangeError::InvalidEnd, LineRangeError::EndZero)?;
+        Self::new(start, end)
+    }
+
+    /// Returns `true` when neither a start nor an end line limit is set.
+    pub fn is_empty(self) -> bool {
+        self.start.is_none() && self.end.is_none()
+    }
+
+    /// Converts these 1-based inclusive bounds into a clamped 0-based half-open range
+    /// within `0..=log_len`.
+    pub fn zero_based_bounds(self, log_len: usize) -> Range<usize> {
+        let start = self
+            .start
+            .map_or(0, |line| line.saturating_sub(1))
+            .min(log_len);
+        let end = self.end.map_or(log_len, |line| line.min(log_len));
+        start..end.max(start)
+    }
+
+    /// Returns `true` when 0-based line `index` falls within these inclusive bounds.
+    pub fn contains_zero_based(self, index: usize) -> bool {
+        let after_start = self
+            .start
+            .is_none_or(|start| index >= start.saturating_sub(1));
+        let before_end = self.end.is_none_or(|end| index < end);
+        after_start && before_end
+    }
+
+    /// Formats the optional start bound as text for UI inputs.
+    pub fn start_text(self) -> String {
+        self.start.map_or_else(String::new, |line| line.to_string())
+    }
+
+    /// Formats the optional end bound as text for UI inputs.
+    pub fn end_text(self) -> String {
+        self.end.map_or_else(String::new, |line| line.to_string())
+    }
+}
 
 fn ends_with_unescaped_pipe(pattern: &str) -> bool {
     let Some(prefix) = pattern.strip_suffix('|') else {
@@ -305,6 +459,25 @@ pub fn search(
     bookmarks: &BTreeSet<usize>,
     cancel: &AtomicBool,
 ) -> Result<SearchResults> {
+    search_in_range(
+        log,
+        pattern,
+        options,
+        SearchLineRange::default(),
+        bookmarks,
+        cancel,
+    )
+}
+
+pub fn search_in_range(
+    log: &LogFile,
+    pattern: &str,
+    options: &SearchConfig,
+    line_range: SearchLineRange,
+    bookmarks: &BTreeSet<usize>,
+    cancel: &AtomicBool,
+) -> Result<SearchResults> {
+    line_range.validate()?;
     if pattern.is_empty() {
         let (visible, widest_row) = visible_rows(log, &[], options.context_lines, bookmarks);
         return Ok(SearchResults {
@@ -314,28 +487,31 @@ pub fn search(
         });
     }
     let regex = compile(pattern, options)?;
+    let bounds = line_range.zero_based_bounds(log.len());
     let mut result = SearchResults::default();
-    let mut reader = log.lines();
-    let mut bytes = Vec::new();
-    let mut index = 0;
-    while index < log.len() {
-        ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
-        bytes.clear();
-        if reader.read_until(b'\n', &mut bytes)? == 0 {
-            break;
-        }
-        while matches!(bytes.last(), Some(b'\n' | b'\r')) {
-            bytes.pop();
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        if regex.is_match(&text) != options.invert {
-            if result.matches.len() == options.max_results {
-                result.limited = true;
+    if !bounds.is_empty() {
+        let mut reader = log.lines_in_range(bounds.clone());
+        let mut bytes = Vec::new();
+        let mut index = bounds.start;
+        while index < bounds.end {
+            ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+            bytes.clear();
+            if reader.read_until(b'\n', &mut bytes)? == 0 {
                 break;
             }
-            result.matches.push(index);
+            while matches!(bytes.last(), Some(b'\n' | b'\r')) {
+                bytes.pop();
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            if regex.is_match(&text) != options.invert {
+                if result.matches.len() == options.max_results {
+                    result.limited = true;
+                    break;
+                }
+                result.matches.push(index);
+            }
+            index += 1;
         }
-        index += 1;
     }
     let (visible, widest_row) =
         visible_rows(log, &result.matches, options.context_lines, bookmarks);
@@ -1335,5 +1511,282 @@ mod tests {
         );
         assert_eq!(normalized, vec!["one", "two", "three"]);
         assert!(normalize_search_history(vec!["one".into()], 0).is_empty());
+    }
+
+    #[test]
+    fn search_line_range_parses_validates_and_computes_bounds() {
+        assert_eq!(
+            SearchLineRange::parse("", ""),
+            Ok(SearchLineRange::default())
+        );
+        assert!(SearchLineRange::default().is_empty());
+        assert_eq!(
+            SearchLineRange::parse("  ", "\t"),
+            Ok(SearchLineRange::default())
+        );
+        assert_eq!(
+            SearchLineRange::parse("5", ""),
+            Ok(SearchLineRange {
+                start: Some(5),
+                end: None
+            })
+        );
+        assert_eq!(
+            SearchLineRange::parse("", "10"),
+            Ok(SearchLineRange {
+                start: None,
+                end: Some(10)
+            })
+        );
+        let closed = SearchLineRange::parse(" 05 ", " 010 ").unwrap();
+        assert_eq!(
+            closed,
+            SearchLineRange {
+                start: Some(5),
+                end: Some(10)
+            }
+        );
+        assert!(!closed.is_empty());
+        assert_eq!(closed.start_text(), "5");
+        assert_eq!(closed.end_text(), "10");
+        assert_eq!(
+            SearchLineRange::parse("7", "7"),
+            Ok(SearchLineRange {
+                start: Some(7),
+                end: Some(7)
+            })
+        );
+
+        let inverted = SearchLineRange::parse("10", "5").unwrap_err();
+        assert_eq!(
+            inverted,
+            LineRangeError::StartAfterEnd { start: 10, end: 5 }
+        );
+        assert!(inverted.affects_start());
+        assert!(inverted.affects_end());
+        assert_eq!(
+            inverted.to_string(),
+            "Start line (10) must be <= end line (5)"
+        );
+
+        let start_zero = SearchLineRange::parse("0", "").unwrap_err();
+        assert_eq!(start_zero, LineRangeError::StartZero);
+        assert!(start_zero.affects_start());
+        assert!(!start_zero.affects_end());
+        assert_eq!(
+            SearchLineRange::parse("00", "5"),
+            Err(LineRangeError::StartZero)
+        );
+
+        let end_zero = SearchLineRange::parse("", "0").unwrap_err();
+        assert_eq!(end_zero, LineRangeError::EndZero);
+        assert!(!end_zero.affects_start());
+        assert!(end_zero.affects_end());
+        assert_eq!(
+            SearchLineRange::parse("1", "0"),
+            Err(LineRangeError::EndZero)
+        );
+
+        for bad in [
+            "-1",
+            "+1",
+            "1.5",
+            "abc",
+            "10a",
+            "999999999999999999999999999",
+        ] {
+            assert_eq!(
+                SearchLineRange::parse(bad, ""),
+                Err(LineRangeError::InvalidStart),
+                "expected InvalidStart for {bad:?}"
+            );
+            assert_eq!(
+                SearchLineRange::parse("", bad),
+                Err(LineRangeError::InvalidEnd),
+                "expected InvalidEnd for {bad:?}"
+            );
+        }
+
+        // Clamped 0-based bounds and containment checks.
+        assert_eq!(SearchLineRange::default().zero_based_bounds(0), 0..0);
+        assert_eq!(SearchLineRange::default().zero_based_bounds(10), 0..10);
+        assert_eq!(
+            SearchLineRange::new(Some(3), None)
+                .unwrap()
+                .zero_based_bounds(10),
+            2..10
+        );
+        assert_eq!(
+            SearchLineRange::new(None, Some(5))
+                .unwrap()
+                .zero_based_bounds(10),
+            0..5
+        );
+        assert_eq!(
+            SearchLineRange::new(Some(3), Some(5))
+                .unwrap()
+                .zero_based_bounds(10),
+            2..5
+        );
+        assert_eq!(
+            SearchLineRange::new(Some(3), Some(3))
+                .unwrap()
+                .zero_based_bounds(10),
+            2..3
+        );
+        assert_eq!(
+            SearchLineRange::new(Some(11), Some(20))
+                .unwrap()
+                .zero_based_bounds(10),
+            10..10
+        );
+        assert_eq!(
+            SearchLineRange::new(Some(usize::MAX), Some(usize::MAX))
+                .unwrap()
+                .zero_based_bounds(10),
+            10..10
+        );
+
+        let r = SearchLineRange::new(Some(3), Some(5)).unwrap();
+        assert!(!r.contains_zero_based(0));
+        assert!(!r.contains_zero_based(1));
+        assert!(r.contains_zero_based(2));
+        assert!(r.contains_zero_based(3));
+        assert!(r.contains_zero_based(4));
+        assert!(!r.contains_zero_based(5));
+        assert!(SearchLineRange::default().contains_zero_based(0));
+        assert!(SearchLineRange::default().contains_zero_based(100));
+    }
+
+    #[test]
+    fn search_in_range_limits_matches_for_open_closed_and_inverted_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ranged.log");
+        std::fs::write(
+            &path,
+            "ERROR one\r\nINFO two\nERROR three\nERROR four\nINFO five\nERROR six",
+        )
+        .unwrap();
+        let log = LogFile::open(&path, &AtomicBool::new(false)).unwrap();
+        assert_eq!(log.len(), 6);
+        let cancel = AtomicBool::new(false);
+        let mut opts = Config::load(None).unwrap().search;
+        opts.mode = SearchMode::Literal;
+
+        let run = |range: SearchLineRange, opts: &SearchConfig, marks: &BTreeSet<usize>| {
+            search_in_range(&log, "ERROR", opts, range, marks, &cancel).unwrap()
+        };
+
+        // Both empty: full file (lines 1, 3, 4, 6 -> 0-based 0, 2, 3, 5).
+        assert_eq!(
+            run(SearchLineRange::default(), &opts, &BTreeSet::new()).matches,
+            vec![0, 2, 3, 5]
+        );
+        // Start only (3..=EOF).
+        assert_eq!(
+            run(
+                SearchLineRange::new(Some(3), None).unwrap(),
+                &opts,
+                &BTreeSet::new()
+            )
+            .matches,
+            vec![2, 3, 5]
+        );
+        // End only (1..=3).
+        assert_eq!(
+            run(
+                SearchLineRange::new(None, Some(3)).unwrap(),
+                &opts,
+                &BTreeSet::new()
+            )
+            .matches,
+            vec![0, 2]
+        );
+        // Closed range (2..=4).
+        assert_eq!(
+            run(
+                SearchLineRange::new(Some(2), Some(4)).unwrap(),
+                &opts,
+                &BTreeSet::new()
+            )
+            .matches,
+            vec![2, 3]
+        );
+        // Single-line range (start == end == 3).
+        assert_eq!(
+            run(
+                SearchLineRange::new(Some(3), Some(3)).unwrap(),
+                &opts,
+                &BTreeSet::new()
+            )
+            .matches,
+            vec![2]
+        );
+        // End beyond EOF clamps cleanly; start beyond EOF produces no matches.
+        assert_eq!(
+            run(
+                SearchLineRange::new(Some(4), Some(100)).unwrap(),
+                &opts,
+                &BTreeSet::new()
+            )
+            .matches,
+            vec![3, 5]
+        );
+        assert!(
+            run(
+                SearchLineRange::new(Some(10), None).unwrap(),
+                &opts,
+                &BTreeSet::new()
+            )
+            .matches
+            .is_empty()
+        );
+
+        // Inverted search is also scoped to the inclusive line range.
+        let mut inverted_opts = opts.clone();
+        inverted_opts.invert = true;
+        assert_eq!(
+            run(
+                SearchLineRange::new(Some(2), Some(5)).unwrap(),
+                &inverted_opts,
+                &BTreeSet::new()
+            )
+            .matches,
+            vec![1, 4]
+        );
+
+        // Context lines and bookmarks merge cleanly around ranged matches, and max_results applies.
+        let mut ctx_opts = opts.clone();
+        ctx_opts.context_lines = 1;
+        ctx_opts.max_results = 1;
+        let res = run(
+            SearchLineRange::new(Some(3), Some(6)).unwrap(),
+            &ctx_opts,
+            &BTreeSet::from([0]),
+        );
+        assert_eq!(res.matches, vec![2]);
+        assert!(res.limited);
+        assert_eq!(res.visible, vec![0, 1, 2, 3]);
+
+        // Invalid ranges fail immediately (even for empty patterns).
+        for invalid in [
+            SearchLineRange {
+                start: Some(5),
+                end: Some(2),
+            },
+            SearchLineRange {
+                start: Some(0),
+                end: None,
+            },
+            SearchLineRange {
+                start: None,
+                end: Some(0),
+            },
+        ] {
+            assert!(
+                search_in_range(&log, "ERROR", &opts, invalid, &BTreeSet::new(), &cancel).is_err()
+            );
+            assert!(search_in_range(&log, "", &opts, invalid, &BTreeSet::new(), &cancel).is_err());
+        }
     }
 }

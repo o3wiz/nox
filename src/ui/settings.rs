@@ -448,7 +448,7 @@ impl SettingsSection {
                 "Configure interface fonts, log monospace fonts, and semantic color tokens."
             }
             Self::Viewer => {
-                "Control gutters, line spacing, overview minimap, following, and file polling."
+                "Control gutters, line spacing, overview minimap, selection, following, and file polling."
             }
             Self::Search => "Configure default search options applied to newly opened tabs.",
             Self::Patterns => "Manage saved search patterns and interactive snippet presets.",
@@ -3445,6 +3445,7 @@ impl SettingsModal {
         let show_overview = v.show_overview;
         let follow = v.follow;
         let include_bookmarks = v.include_bookmarks;
+        let copy_on_select = v.copy_on_select;
 
         let display_card = self.render_card(
             "Display",
@@ -3585,6 +3586,19 @@ impl SettingsModal {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.config.viewer.include_bookmarks =
                                 !this.config.viewer.include_bookmarks;
+                            this.emit_change(ConfigSection::Viewer, true, cx);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                ),
+                self.render_setting_row(
+                    "Copy on select",
+                    "Automatically copy inline text selections to the clipboard (excludes line selection)",
+                    toggle_switch("viewer-copy-on-select", copy_on_select, t)
+                        .debug_selector(|| "settings-viewer-copy-on-select".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.viewer.copy_on_select =
+                                !this.config.viewer.copy_on_select;
                             this.emit_change(ConfigSection::Viewer, true, cx);
                             cx.notify();
                         }))

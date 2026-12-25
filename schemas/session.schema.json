@@ -65,6 +65,22 @@
         "query": {
           "type": "string"
         },
+        "start_line": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 1
+        },
+        "end_line": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 1
+        },
         "options": {
           "$ref": "#/$defs/SearchConfig"
         },
