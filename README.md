@@ -83,7 +83,7 @@ Hover any toolbar icon to see its label and shortcut.
 - **Follow live logs**: Toggle following with `f` (or the follow icon). Selecting a line pauses following; file watching continues in the background, and reload (`Cmd/Ctrl+R`) forces a fresh reindex.
 
 ### Copying, exporting & layout
-- **Copy**: Press `Cmd/Ctrl+C` to copy selected text or lines. Press `c` to copy only the matched text or capturing groups from selected lines (in regex mode) or the matched lines (in literal mode).
+- **Copy**: Press `Cmd/Ctrl+C` to copy selected text or lines (or enable `viewer.copy_on_select` / **Settings → Viewer → Copy on select** to copy inline text selections automatically). Press `c` to copy only the matched text or capturing groups from selected lines (in regex mode) or the matched lines (in literal mode).
 - **Export**: Press `Cmd/Ctrl+E` (or click Export) to save all displayed results—including context lines and bookmarks—to a new file without truncating long lines or overwriting existing files.
 - **Resize & zoom**: Drag the split divider (double-click to reset) or press `-` / `Shift+-` to resize the results pane. Zoom with `Cmd/Ctrl+=`, `Cmd/Ctrl+-`, and `Cmd/Ctrl+0`.
 
@@ -157,7 +157,7 @@ nox --migrate-config ./my-config
 | --- | --- |
 | `window.json` | Window title, size, results-pane height, resize sensitivity, status bar |
 | `appearance.json` | Fonts, font sizes, theme colors, selection and match highlight colors |
-| `viewer.json` | Line numbers, row height, overview bar, tab width, display limit, follow & polling |
+| `viewer.json` | Line numbers, row height, overview bar, tab width, display limit, copy-on-select, follow & polling |
 | `search.json` | Default search options, context lines, match limit, saved patterns & snippets |
 | `highlighting.json` | Ordered regex highlighting rules (first match wins) |
 | `files.json` | Startup files, favorites, recent-file limit, session save/restore settings |

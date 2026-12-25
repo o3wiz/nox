@@ -3032,8 +3032,9 @@ impl Workspace {
             return;
         };
         if event.pressed_button != Some(MouseButton::Left) {
-            self.text_drag = None;
-            cx.notify();
+            if self.finish_text_drag(cx) {
+                cx.notify();
+            }
             return;
         }
         let Some(target) = self.row_layouts(drag.pane).row_at_y(event.position.y) else {
@@ -3076,6 +3077,30 @@ impl Workspace {
                 *slot = next;
                 cx.notify();
             }
+        }
+    }
+
+    fn finish_text_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(drag) = self.text_drag.take() else {
+            return false;
+        };
+        if self.config.viewer.copy_on_select {
+            self.copy_selected_text(drag.pane, cx);
+        }
+        true
+    }
+
+    fn handle_left_mouse_up(&mut self, cx: &mut Context<Self>) {
+        self.drag_selecting = None;
+        let mut changed = self.finish_text_drag(cx);
+        if self.scrollbar_drag.take().is_some() {
+            changed = true;
+        }
+        if self.results_resize_drag.take().is_some() {
+            changed = true;
+        }
+        if changed {
+            cx.notify();
         }
     }
 
@@ -3131,6 +3156,9 @@ impl Workspace {
                 return;
             }
         };
+        if copied.is_empty() {
+            return;
+        }
         let char_count = copied.chars().count();
         cx.write_to_clipboard(ClipboardItem::new_string(copied));
         self.status = Some(StatusMessage::success(if line_count > 1 {
@@ -9411,39 +9439,13 @@ impl Render for Workspace {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.drag_selecting = None;
-                    let mut changed = false;
-                    if this.text_drag.take().is_some() {
-                        changed = true;
-                    }
-                    if this.scrollbar_drag.take().is_some() {
-                        changed = true;
-                    }
-                    if this.results_resize_drag.take().is_some() {
-                        changed = true;
-                    }
-                    if changed {
-                        cx.notify();
-                    }
+                    this.handle_left_mouse_up(cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.drag_selecting = None;
-                    let mut changed = false;
-                    if this.text_drag.take().is_some() {
-                        changed = true;
-                    }
-                    if this.scrollbar_drag.take().is_some() {
-                        changed = true;
-                    }
-                    if this.results_resize_drag.take().is_some() {
-                        changed = true;
-                    }
-                    if changed {
-                        cx.notify();
-                    }
+                    this.handle_left_mouse_up(cx);
                 }),
             )
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
@@ -13214,6 +13216,293 @@ mod tests {
         view.read_with(cx, |view, _| {
             assert!(!view.tabs[0].has_text_selection(Pane::Results));
         });
+    }
+
+    #[gpui::test]
+    fn copy_on_select_is_disabled_by_default_and_copies_only_inline_text_selections_when_enabled(
+        cx: &mut TestAppContext,
+    ) {
+        let mut config = Config::load(None).unwrap();
+        assert!(!config.viewer.copy_on_select);
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        config.viewer.max_display_chars = 48;
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("copy-on-select.log");
+        let lines = [
+            "INFO service started request_id=req_1001",
+            "ERROR database timeout user=alice_42 retry=3",
+            "INFO skipping unrelated noise",
+            "ERROR gateway failed status=503 host=edge",
+            "ERROR truncated payload 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        ];
+        std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+        let log = Arc::new(LogFile::open(&path, &AtomicBool::new(false)).unwrap());
+        let results = SearchResults {
+            matches: vec![1, 3, 4],
+            visible: vec![1, 3, 4],
+            limited: false,
+            widest_row: 2,
+        };
+        let (view, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(config, vec![path], window, cx));
+        view.update(cx, |view, cx| {
+            view.tabs[0].log = Some(log);
+            view.tabs[0].query = "ERROR".into();
+            view.tabs[0].sync_highlight_regex();
+            view.tabs[0].results = results;
+            view.tabs[0].main_selection = LineSelection::single(0);
+            view.tabs[0].result_selection = LineSelection::single(0);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let clipboard_text = |cx: &mut VisualTestContext| {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default()
+        };
+
+        // 1. Default (copy_on_select = false): inline text selections do not touch the clipboard.
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("sentinel".to_owned())));
+        let main0 = cx
+            .debug_bounds("main-text-0")
+            .expect("main text 0 should render");
+        let main1 = cx
+            .debug_bounds("main-text-1")
+            .expect("main text 1 should render");
+        let main4 = cx
+            .debug_bounds("main-text-4")
+            .expect("main text 4 should render");
+
+        let drag_start = point(main0.origin.x + px(1.0), main0.center().y);
+        let drag_end = point(main0.origin.x + main0.size.width * 0.3, main0.center().y);
+        cx.simulate_mouse_down(drag_start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(drag_end, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(drag_end, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.tabs[0].has_text_selection(Pane::Main));
+        });
+        assert_eq!(clipboard_text(cx), "sentinel");
+
+        let word_pt = point(main1.origin.x + px(4.0), main1.center().y);
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: word_pt,
+            modifiers: Modifiers::none(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_mouse_up(word_pt, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(clipboard_text(cx), "sentinel");
+
+        // 2. Enable copy_on_select: inline text selection copies on mouse release (not mid-drag).
+        view.update(cx, |view, cx| {
+            view.config.viewer.copy_on_select = true;
+            view.tabs[0].main_text_selection = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // Single-line drag in main pane.
+        cx.simulate_mouse_down(drag_start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(drag_end, Some(MouseButton::Left), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            clipboard_text(cx),
+            "sentinel",
+            "copy_on_select should wait until mouse release"
+        );
+        cx.simulate_mouse_up(drag_end, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        let drag_copied = clipboard_text(cx);
+        assert!(
+            !drag_copied.is_empty()
+                && drag_copied.len() < lines[0].len()
+                && lines[0].starts_with(&drag_copied),
+            "expected prefix substring of line 0, got {drag_copied:?}"
+        );
+        view.read_with(cx, |view, _| {
+            assert!(view.tabs[0].has_text_selection(Pane::Main));
+            assert!(
+                view.status
+                    .as_ref()
+                    .is_some_and(|status| status.text.starts_with("Copied ")),
+                "expected copy confirmation status, got {:?}",
+                view.status
+            );
+        });
+
+        // Shift+click extends the active text selection across rows 0..=1 and copies on release.
+        let shift_target = point(main1.origin.x + main1.size.width * 0.25, main1.center().y);
+        cx.simulate_click(shift_target, Modifiers::shift());
+        cx.run_until_parked();
+        let multi_copied = clipboard_text(cx);
+        let parts: Vec<&str> = multi_copied.split('\n').collect();
+        assert_eq!(parts.len(), 2);
+        assert!(lines[0].ends_with(parts[0]));
+        assert!(lines[1].starts_with(parts[1]));
+
+        // Plain single-click without drag clears text selection without overwriting the clipboard.
+        cx.simulate_click(drag_start, Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(!view.tabs[0].has_text_selection(Pane::Main));
+        });
+        assert_eq!(clipboard_text(cx), multi_copied);
+
+        // Double-click word selection copies immediately on mouse release.
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: word_pt,
+            modifiers: Modifiers::none(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_mouse_up(word_pt, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(clipboard_text(cx), "ERROR");
+
+        // Triple-click line text selection copies displayed text (excluding [truncated]).
+        let triple_pt = point(main4.origin.x + px(8.0), main4.center().y);
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: triple_pt,
+            modifiers: Modifiers::none(),
+            click_count: 3,
+            first_mouse: false,
+        });
+        cx.simulate_mouse_up(triple_pt, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        let triple_copied = clipboard_text(cx);
+        assert_eq!(triple_copied.chars().count(), 48);
+        assert!(!triple_copied.contains("[truncated]"));
+
+        // 3. Filter (results) pane: single-line drag and multi-row drag (including release outside
+        // window bounds) also auto-copy.
+        let res0 = cx
+            .debug_bounds("result-text-0")
+            .expect("result text 0 should render");
+        let res1 = cx
+            .debug_bounds("result-text-1")
+            .expect("result text 1 should render");
+        let r_start = point(res0.origin.x + px(1.0), res0.center().y);
+        let r_end = point(res0.origin.x + res0.size.width * 0.35, res0.center().y);
+        cx.simulate_mouse_down(r_start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(r_end, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(r_end, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        let res_copied = clipboard_text(cx);
+        assert!(
+            !res_copied.is_empty()
+                && res_copied.len() < lines[1].len()
+                && lines[1].starts_with(&res_copied),
+            "expected prefix substring of filtered line 1, got {res_copied:?}"
+        );
+
+        let r_multi_end = point(res1.origin.x + res1.size.width * 0.25, res1.center().y);
+        cx.simulate_mouse_down(r_start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(r_multi_end, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(
+            point(px(-20.0), px(-20.0)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.run_until_parked();
+        let res_multi = clipboard_text(cx);
+        let res_parts: Vec<&str> = res_multi.split('\n').collect();
+        assert_eq!(res_parts.len(), 2);
+        assert!(lines[1].ends_with(res_parts[0]));
+        assert!(lines[3].starts_with(res_parts[1]));
+        assert!(!res_multi.contains("skipping unrelated noise"));
+
+        // 4. Line selection must NEVER trigger copy_on_select (gutter drag, Shift+click without
+        // active text selection, Cmd/Ctrl+click toggle, Shift+Down, and Select All).
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("keep-clipboard".to_owned()))
+        });
+
+        let gutter0 = cx
+            .debug_bounds("main-linenum-0")
+            .expect("main linenum 0")
+            .center();
+        let gutter2 = cx
+            .debug_bounds("main-linenum-2")
+            .expect("main linenum 2")
+            .center();
+        cx.simulate_mouse_down(gutter0, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(gutter2, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(gutter2, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs[0].main_selection.count(), 3);
+            assert!(!view.tabs[0].has_text_selection(Pane::Main));
+        });
+        assert_eq!(clipboard_text(cx), "keep-clipboard");
+
+        // Shift+click on text with no active text selection extends line selection instead.
+        let main3 = cx.debug_bounds("main-text-3").expect("main text 3");
+        cx.simulate_click(main3.center(), Modifiers::shift());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs[0].main_selection.count(), 4);
+            assert!(!view.tabs[0].has_text_selection(Pane::Main));
+        });
+        assert_eq!(clipboard_text(cx), "keep-clipboard");
+
+        // Cmd/Ctrl+click toggles line selection without copying.
+        cx.simulate_click(main0.center(), Modifiers::secondary_key());
+        cx.run_until_parked();
+        assert_eq!(clipboard_text(cx), "keep-clipboard");
+
+        // Keyboard Shift+Down and Select All select lines without copying.
+        cx.simulate_keystrokes("shift-down");
+        cx.run_until_parked();
+        assert_eq!(clipboard_text(cx), "keep-clipboard");
+
+        let select_all_key = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        cx.simulate_keystrokes(select_all_key);
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs[0].main_selection.count(), lines.len());
+        });
+        assert_eq!(clipboard_text(cx), "keep-clipboard");
+
+        // Results pane gutter drag and Shift+Down line selection also leave clipboard untouched.
+        let res_gutter0 = cx
+            .debug_bounds("result-linenum-0")
+            .expect("result linenum 0")
+            .center();
+        let res_gutter2 = cx
+            .debug_bounds("result-linenum-2")
+            .expect("result linenum 2")
+            .center();
+        cx.simulate_mouse_down(res_gutter0, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(res_gutter2, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(res_gutter2, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs[0].result_selection.count(), 3);
+            assert!(!view.tabs[0].has_text_selection(Pane::Results));
+        });
+        assert_eq!(clipboard_text(cx), "keep-clipboard");
+
+        cx.simulate_keystrokes("shift-down");
+        cx.run_until_parked();
+        assert_eq!(clipboard_text(cx), "keep-clipboard");
     }
 
     #[gpui::test]
@@ -22172,14 +22461,16 @@ mod tests {
                 "#89B4FA"
             );
 
-            // Viewer: toggle line numbers and include_bookmarks (live updates parent Workspace filter pane!).
+            // Viewer: toggle line numbers, include_bookmarks, and copy_on_select (live updates parent Workspace!).
             click_id(&mut scx, "settings-nav-viewer");
             click_id(&mut scx, "settings-viewer-line-numbers");
             click_id(&mut scx, "settings-viewer-include-bookmarks");
+            click_id(&mut scx, "settings-viewer-copy-on-select");
             ws_handle
                 .read_with(&scx, |view, _| {
                     assert!(!view.config.viewer.line_numbers);
                     assert!(!view.config.viewer.include_bookmarks);
+                    assert!(view.config.viewer.copy_on_select);
                     assert!(view.tabs[0].results.visible.is_empty());
                 })
                 .unwrap();
@@ -22475,6 +22766,7 @@ mod tests {
             let reloaded = Config::load(Some(&cfg_dir)).unwrap();
             assert_eq!(reloaded.appearance, Config::defaults().appearance);
             assert!(!reloaded.viewer.line_numbers);
+            assert!(reloaded.viewer.copy_on_select);
             assert_eq!(reloaded.search.mode, SearchMode::Literal);
             assert_eq!(reloaded.search.presets.len(), 4);
             assert!(!reloaded.window.show_status_bar);

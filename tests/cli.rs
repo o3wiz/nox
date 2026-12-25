@@ -190,6 +190,7 @@ fn migrate_config_cli_updates_explicit_and_default_directories_and_skips_missing
             .unwrap();
     assert_eq!(viewer["tab_width"], 2);
     assert_eq!(viewer["cursor_surrounding_lines"], 0);
+    assert_eq!(viewer["copy_on_select"], false);
     assert!(env_dir.join("schemas/viewer.schema.json").is_file());
 
     // Default platform directory (without NOX_CONFIG_DIR) skips when missing and migrates when present.

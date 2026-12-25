@@ -560,6 +560,39 @@ fn viewer_overlays_and_validates_cursor_surrounding_lines() {
         );
     }
 }
+
+#[test]
+fn viewer_overlays_and_validates_copy_on_select() {
+    let defaults = Config::load(None).unwrap();
+    assert!(!defaults.viewer.copy_on_select);
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("viewer.json");
+    fs::write(&path, r#"{"copy_on_select": true}"#).unwrap();
+    let custom = Config::load(Some(dir.path())).unwrap();
+    assert!(custom.viewer.copy_on_select);
+    assert_eq!(custom.viewer.line_height, defaults.viewer.line_height);
+
+    fs::write(&path, r#"{"copy_on_select": false}"#).unwrap();
+    assert!(
+        !Config::load(Some(dir.path()))
+            .unwrap()
+            .viewer
+            .copy_on_select
+    );
+
+    for invalid in [
+        r#"{"copy_on_select": 1}"#,
+        r#"{"copy_on_select": "true"}"#,
+        r#"{"copy_on_select": null}"#,
+    ] {
+        fs::write(&path, invalid).unwrap();
+        assert!(
+            Config::load(Some(dir.path())).is_err(),
+            "accepted invalid copy_on_select {invalid}"
+        );
+    }
+}
 #[test]
 fn generated_config_round_trips_and_preserves_existing_files() {
     let dir = tempdir().unwrap();
@@ -1122,6 +1155,7 @@ fn migrate_config_adds_missing_files_fields_preset_defaults_bindings_and_updates
         serde_json::from_str(&fs::read_to_string(dir.path().join("viewer.json")).unwrap()).unwrap();
     assert_eq!(viewer["tab_width"], 8);
     assert_eq!(viewer["cursor_surrounding_lines"], 0);
+    assert_eq!(viewer["copy_on_select"], false);
     assert_eq!(viewer["overview_width"], 16);
 
     // Check search.json: user presets preserved, missing preset field defaulted, deprecated kept.
@@ -2461,6 +2495,7 @@ fn save_section_writes_valid_atomic_json_with_schema_and_round_trips() {
     cfg.appearance.font_size = 15.0;
     cfg.viewer.line_numbers = false;
     cfg.viewer.cursor_surrounding_lines = 4;
+    cfg.viewer.copy_on_select = true;
     cfg.search.mode = SearchMode::Literal;
     cfg.search.presets.push(Preset {
         name: "Custom".into(),

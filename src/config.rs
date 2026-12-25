@@ -129,6 +129,8 @@ pub struct ViewerConfig {
     #[serde(default)]
     #[schemars(range(min = 0, max = 1000))]
     pub cursor_surrounding_lines: usize,
+    #[serde(default)]
+    pub copy_on_select: bool,
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(rename_all = "snake_case")]
