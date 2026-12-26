@@ -1,6 +1,20 @@
 //! Interval-backed multi-line selection and character-accurate text selection for log panes.
 
+use crate::search::SearchLineRange;
 use std::ops::{Range, RangeInclusive};
+
+/// Outcome of remapping a filter-pane [`LineSelection`] after search line limits change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeRemapOutcome {
+    /// The updated visible list is empty; selection was cleared.
+    Empty,
+    /// No row was selected before; defaulted to row `0`.
+    DefaultedToFirst,
+    /// The previous cursor line remained visible (moving from `old_row` to `new_row`).
+    Preserved { old_row: usize, new_row: usize },
+    /// The previous cursor line is no longer visible; selection clamped to `new_row`.
+    Clamped { new_row: usize },
+}
 
 /// Tracks the cursor, anchor, and selected row indices for a single list pane.
 ///
@@ -265,6 +279,170 @@ impl LineSelection {
         self.ranges = new_ranges;
         self.base_ranges.clear();
     }
+
+    /// Remaps a filter-pane selection when search line limits change under the same query and
+    /// options.
+    ///
+    /// - If `new_lines` is empty, clears the selection.
+    /// - If no row was selected beforehand, defaults to row `0`.
+    /// - Preserves the highlighted line (and any surviving multi-selected rows) when still
+    ///   present in `new_lines`.
+    /// - When the highlighted line disappears (e.g., falls outside `line_range`), clamps to the
+    ///   nearest surviving row inside `line_range` (falling back to the nearest surviving row in
+    ///   `new_lines` if no visible rows fall inside `line_range`).
+    pub fn remap_for_line_range(
+        &mut self,
+        old_lines: &[usize],
+        new_lines: &[usize],
+        line_range: SearchLineRange,
+    ) -> RangeRemapOutcome {
+        if new_lines.is_empty() {
+            *self = Self::empty();
+            return RangeRemapOutcome::Empty;
+        }
+        if self.is_empty() {
+            *self = Self::single(0);
+            return RangeRemapOutcome::DefaultedToFirst;
+        }
+        let old_cursor_row = self.cursor;
+        let Some(&old_cursor_line) = old_lines.get(old_cursor_row) else {
+            *self = Self::single(0);
+            return RangeRemapOutcome::DefaultedToFirst;
+        };
+
+        const MAX_REMAP_ROWS: usize = 100_000;
+        let is_single_cursor_row =
+            self.ranges.len() == 1 && self.ranges[0] == (old_cursor_row, old_cursor_row);
+        if is_single_cursor_row || self.count() > MAX_REMAP_ROWS {
+            return match new_lines.binary_search(&old_cursor_line) {
+                Ok(new_row) => {
+                    self.select_single(new_row);
+                    RangeRemapOutcome::Preserved {
+                        old_row: old_cursor_row,
+                        new_row,
+                    }
+                }
+                Err(_) => {
+                    let clamped = clamp_line_to_range(new_lines, old_cursor_line, line_range);
+                    self.select_single(clamped);
+                    RangeRemapOutcome::Clamped { new_row: clamped }
+                }
+            };
+        }
+
+        let mut new_ranges = Vec::new();
+        for row in self.iter() {
+            if let Some(source_line) = old_lines.get(row)
+                && let Ok(new_row) = new_lines.binary_search(source_line)
+            {
+                push_sorted_row(&mut new_ranges, new_row);
+            }
+        }
+
+        if new_ranges.is_empty() {
+            let clamped = clamp_line_to_range(new_lines, old_cursor_line, line_range);
+            self.select_single(clamped);
+            return RangeRemapOutcome::Clamped { new_row: clamped };
+        }
+
+        let (mapped_cursor, outcome) = match new_lines.binary_search(&old_cursor_line) {
+            Ok(new_row) => (
+                new_row,
+                RangeRemapOutcome::Preserved {
+                    old_row: old_cursor_row,
+                    new_row,
+                },
+            ),
+            Err(_) => {
+                let nearest = nearest_selected_row(new_lines, &new_ranges, old_cursor_line);
+                (nearest, RangeRemapOutcome::Clamped { new_row: nearest })
+            }
+        };
+
+        let mapped_anchor = old_lines
+            .get(self.anchor)
+            .map(|&anchor_line| {
+                new_lines
+                    .binary_search(&anchor_line)
+                    .unwrap_or_else(|_| nearest_selected_row(new_lines, &new_ranges, anchor_line))
+            })
+            .unwrap_or(mapped_cursor);
+
+        self.cursor = mapped_cursor;
+        self.anchor = mapped_anchor;
+        self.ranges = new_ranges;
+        self.base_ranges.clear();
+        outcome
+    }
+}
+
+fn nearest_row_in_sorted(lines: &[usize], target: usize) -> Option<usize> {
+    if lines.is_empty() {
+        return None;
+    }
+    match lines.binary_search(&target) {
+        Ok(idx) => Some(idx),
+        Err(0) => Some(0),
+        Err(idx) if idx >= lines.len() => Some(lines.len() - 1),
+        Err(idx) => {
+            let prev_dist = target - lines[idx - 1];
+            let next_dist = lines[idx] - target;
+            if prev_dist <= next_dist {
+                Some(idx - 1)
+            } else {
+                Some(idx)
+            }
+        }
+    }
+}
+
+fn clamp_line_to_range(
+    new_lines: &[usize],
+    target_line: usize,
+    line_range: SearchLineRange,
+) -> usize {
+    let in_range = line_range.visible_index_range(new_lines);
+    if !in_range.is_empty() {
+        in_range.start
+            + nearest_row_in_sorted(&new_lines[in_range], target_line)
+                .expect("non-empty in-range slice")
+    } else {
+        nearest_row_in_sorted(new_lines, target_line).expect("non-empty new_lines")
+    }
+}
+
+fn nearest_selected_row(
+    new_lines: &[usize],
+    ranges: &[(usize, usize)],
+    target_line: usize,
+) -> usize {
+    debug_assert!(!ranges.is_empty());
+    let mut best_row = ranges[0].0;
+    let mut best_dist = new_lines[best_row].abs_diff(target_line);
+
+    for &(start, end) in ranges {
+        let start_line = new_lines[start];
+        if target_line <= start_line {
+            let dist = start_line - target_line;
+            if dist < best_dist {
+                best_row = start;
+            }
+            break;
+        }
+        let end_line = new_lines[end];
+        if target_line >= end_line {
+            let dist = target_line - end_line;
+            if dist < best_dist {
+                best_row = end;
+                best_dist = dist;
+            }
+            continue;
+        }
+        let rel = nearest_row_in_sorted(&new_lines[start..=end], target_line).unwrap_or(0);
+        return start + rel;
+    }
+
+    best_row
 }
 
 fn push_sorted_row(ranges: &mut Vec<(usize, usize)>, row: usize) {
@@ -607,6 +785,191 @@ mod tests {
         sel.remap_sorted(&old, &new);
         assert_eq!(sel.iter().collect::<Vec<_>>(), vec![2, 4]); // lines 20 and 40
         assert_eq!(sel.cursor, 4);
+    }
+
+    #[test]
+    fn remap_for_line_range_preserves_in_range_clamps_to_nearest_end_and_defaults_when_empty() {
+        // 0-based indices for 1-based lines [5, 9, 11, 20, 31, 50].
+        let full = vec![4, 8, 10, 19, 30, 49];
+        let ranged = vec![10, 19, 30]; // 1-based 11, 20, 31
+        let range_11_31 = SearchLineRange::new(Some(11), Some(31)).unwrap();
+
+        // In-range line stays selected when narrowing and widening.
+        let mut sel = LineSelection::single(3); // line 20 (0-based 19)
+        assert_eq!(
+            sel.remap_for_line_range(&full, &ranged, range_11_31),
+            RangeRemapOutcome::Preserved {
+                old_row: 3,
+                new_row: 1
+            }
+        );
+        assert_eq!(sel, LineSelection::single(1));
+        assert_eq!(
+            sel.remap_for_line_range(&ranged, &full, SearchLineRange::default()),
+            RangeRemapOutcome::Preserved {
+                old_row: 1,
+                new_row: 3
+            }
+        );
+        assert_eq!(sel, LineSelection::single(3));
+
+        // Before start (line 9 with 11..=31) clamps to start end (line 11 -> row 0).
+        let mut sel = LineSelection::single(1); // line 9 (0-based 8)
+        assert_eq!(
+            sel.remap_for_line_range(&full, &ranged, range_11_31),
+            RangeRemapOutcome::Clamped { new_row: 0 }
+        );
+        assert_eq!(sel, LineSelection::single(0));
+
+        // Sparse range where exact start/end lines don't match clamps to first/last match in range.
+        let sparse = vec![14, 19, 27]; // 1-based 15, 20, 28
+        let mut sel = LineSelection::single(1); // line 9
+        assert_eq!(
+            sel.remap_for_line_range(&full, &sparse, range_11_31),
+            RangeRemapOutcome::Clamped { new_row: 0 }
+        );
+        assert_eq!(sel, LineSelection::single(0)); // line 15
+
+        // After end (line 50 with 11..=31) clamps to end (line 28 -> row 2).
+        let mut sel = LineSelection::single(5); // line 50 (0-based 49)
+        assert_eq!(
+            sel.remap_for_line_range(&full, &sparse, range_11_31),
+            RangeRemapOutcome::Clamped { new_row: 2 }
+        );
+        assert_eq!(sel, LineSelection::single(2)); // line 28
+
+        // Empty prior selection defaults to row 0.
+        let mut empty = LineSelection::empty();
+        assert_eq!(
+            empty.remap_for_line_range(&full, &ranged, range_11_31),
+            RangeRemapOutcome::DefaultedToFirst
+        );
+        assert_eq!(empty, LineSelection::single(0));
+
+        // Cmd/Ctrl-deselected single row (cursor still set, ranges empty) also defaults to row 0.
+        let mut deselected = LineSelection::single(4);
+        deselected.toggle(4);
+        assert!(deselected.is_empty());
+        assert_eq!(
+            deselected.remap_for_line_range(&full, &ranged, range_11_31),
+            RangeRemapOutcome::DefaultedToFirst
+        );
+        assert_eq!(deselected, LineSelection::single(0));
+
+        // Empty new results clear selection.
+        let mut sel = LineSelection::single(2);
+        assert_eq!(
+            sel.remap_for_line_range(&full, &[], range_11_31),
+            RangeRemapOutcome::Empty
+        );
+        assert!(sel.is_empty());
+
+        // Widening a 1-row result keeps only that single row selected (never expands to Select All).
+        let single_old = vec![19];
+        let mut sel = LineSelection::single(0);
+        assert_eq!(
+            sel.remap_for_line_range(&single_old, &full, SearchLineRange::default()),
+            RangeRemapOutcome::Preserved {
+                old_row: 0,
+                new_row: 3
+            }
+        );
+        assert_eq!(sel, LineSelection::single(3));
+    }
+
+    #[test]
+    fn remap_for_line_range_handles_bookmarks_context_and_multi_selection() {
+        let range_11_31 = SearchLineRange::new(Some(11), Some(31)).unwrap();
+
+        // Bookmarks outside range: non-bookmarked line 9 clamps to line 11 (row 1), NOT bookmark 8 (row 0).
+        let old_with_bm = vec![7, 8, 10, 19, 30, 44, 49]; // 1-based: 8(bm), 9, 11, 20, 31, 45, 50(bm)
+        let new_with_bm = vec![7, 10, 19, 30, 49]; // 1-based: 8(bm), 11, 20, 31, 50(bm)
+        let mut sel = LineSelection::single(1); // line 9
+        assert_eq!(
+            sel.remap_for_line_range(&old_with_bm, &new_with_bm, range_11_31),
+            RangeRemapOutcome::Clamped { new_row: 1 }
+        );
+        assert_eq!(sel, LineSelection::single(1)); // line 11
+
+        // Non-bookmarked line 45 clamps to line 31 (row 3), NOT bookmark 50 (row 4).
+        let mut sel = LineSelection::single(5); // line 45
+        assert_eq!(
+            sel.remap_for_line_range(&old_with_bm, &new_with_bm, range_11_31),
+            RangeRemapOutcome::Clamped { new_row: 3 }
+        );
+        assert_eq!(sel, LineSelection::single(3)); // line 31
+
+        // Highlighted bookmarked line 8 stays on row 0 since it remains visible.
+        let mut sel = LineSelection::single(0); // line 8(bm)
+        assert_eq!(
+            sel.remap_for_line_range(&old_with_bm, &new_with_bm, range_11_31),
+            RangeRemapOutcome::Preserved {
+                old_row: 0,
+                new_row: 0
+            }
+        );
+        assert_eq!(sel, LineSelection::single(0));
+
+        // When zero visible lines fall inside range (only bookmarks remain), clamp to nearest bookmark.
+        let bookmarks_only = vec![7, 49]; // 1-based 8(bm), 50(bm)
+        let mut sel = LineSelection::single(1); // line 9 -> closer to 8
+        assert_eq!(
+            sel.remap_for_line_range(&old_with_bm, &bookmarks_only, range_11_31),
+            RangeRemapOutcome::Clamped { new_row: 0 }
+        );
+        let mut sel = LineSelection::single(5); // line 45 -> closer to 50
+        assert_eq!(
+            sel.remap_for_line_range(&old_with_bm, &bookmarks_only, range_11_31),
+            RangeRemapOutcome::Clamped { new_row: 1 }
+        );
+
+        // Context line before start (line 10 around match 11): line 9 clamps to line 11 (row 1), not ctx line 10.
+        let new_with_ctx = vec![9, 10, 11, 19]; // 1-based 10(ctx), 11(match), 12(ctx), 20
+        let mut sel = LineSelection::single(1); // line 9
+        assert_eq!(
+            sel.remap_for_line_range(&old_with_bm, &new_with_ctx, range_11_31),
+            RangeRemapOutcome::Clamped { new_row: 1 }
+        );
+
+        // Multi-selection partially surviving preserves surviving rows and clamps dropped anchor/cursor.
+        let old_multi = vec![4, 8, 14, 19, 24, 39]; // 1-based 5, 9, 15, 20, 25, 40
+        let new_multi = vec![10, 14, 19, 24, 30]; // 1-based 11, 15, 20, 25, 31
+        let mut sel = LineSelection::single(1); // anchor line 9
+        sel.extend_to(5); // cursor line 40 -> selects [9, 15, 20, 25, 40]
+        assert_eq!(
+            sel.remap_for_line_range(&old_multi, &new_multi, range_11_31),
+            RangeRemapOutcome::Clamped { new_row: 3 }
+        );
+        assert_eq!(sel.ranges(), &[(1, 3)]); // lines 15, 20, 25
+        assert_eq!(sel.anchor, 1); // clamped from line 9 -> line 15
+        assert_eq!(sel.cursor, 3); // clamped from line 40 -> line 25
+
+        // Multi-selection with zero surviving rows clamps to nearest end using active cursor line.
+        let mut sel = LineSelection::single(0); // line 5
+        sel.extend_to(1); // line 9
+        assert_eq!(
+            sel.remap_for_line_range(&old_multi, &new_multi, range_11_31),
+            RangeRemapOutcome::Clamped { new_row: 0 }
+        );
+        assert_eq!(sel, LineSelection::single(0)); // line 11
+
+        // Large (> MAX_REMAP_ROWS) selection preserves cursor cleanly without iterating all rows.
+        let large_old: Vec<usize> = (0..120_000).collect();
+        let large_new: Vec<usize> = (50_000..110_000).collect();
+        let mut sel = LineSelection::single(75_000);
+        sel.select_all(large_old.len());
+        assert_eq!(
+            sel.remap_for_line_range(
+                &large_old,
+                &large_new,
+                SearchLineRange::new(Some(50_001), Some(110_000)).unwrap()
+            ),
+            RangeRemapOutcome::Preserved {
+                old_row: 75_000,
+                new_row: 25_000
+            }
+        );
+        assert_eq!(sel, LineSelection::single(25_000));
     }
 
     #[test]

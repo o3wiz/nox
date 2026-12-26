@@ -41,7 +41,7 @@ use nox::{
         self, LineRangeError, MatchCopyResult, SearchLineRange, SearchResults,
         append_preset_to_regex, append_regex_alternative,
     },
-    selection::{LineSelection, TextPosition, TextSelection, word_range_at},
+    selection::{LineSelection, RangeRemapOutcome, TextPosition, TextSelection, word_range_at},
     session::{self, SavedTab, Session},
     snippet::{
         ParsedSnippet, SnippetEditOutcome, SnippetInstantiation, SnippetNavOutcome, SnippetSession,
@@ -64,7 +64,8 @@ use scrollbar::{
     DEFAULT_SCROLLBAR_WIDTH, HORIZONTAL_BAR_HEIGHT, RevealOutcome, RevealStrategy, ScrollAxis,
     ScrollbarSource, ScrollbarTrackState, horizontal_scroll_step, resolve_track_press,
     reveal_uniform_list_row, scroll_offset_for_drag, scrollbar_canvas,
-    set_uniform_list_axis_offset, step_uniform_list_axis_offset, vertical_scrollbar_rail,
+    set_uniform_list_axis_offset, shift_uniform_list_scroll_by_rows, step_uniform_list_axis_offset,
+    vertical_scrollbar_rail,
 };
 use selectable_text::{RowLayoutCache, SelectableRowText, TextPressEvent};
 use serde::Deserialize;
@@ -313,14 +314,24 @@ impl ExecutedSearch {
         }
     }
 
-    fn matches(&self, query: &str, options: &SearchConfig, line_range: SearchLineRange) -> bool {
+    fn matches_query_and_options(&self, query: &str, options: &SearchConfig) -> bool {
         self.query == query
             && self.mode == options.mode
             && self.case_sensitive == options.case_sensitive
             && self.whole_word == options.whole_word
             && self.invert == options.invert
-            && self.line_range == line_range
     }
+
+    fn matches(&self, query: &str, options: &SearchConfig, line_range: SearchLineRange) -> bool {
+        self.matches_query_and_options(query, options) && self.line_range == line_range
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResultSelectionMode {
+    Reset,
+    PreserveRefresh,
+    PreserveRangeChange,
 }
 
 struct Tab {
@@ -342,6 +353,7 @@ struct Tab {
     start_line_draft: String,
     end_line_draft: String,
     last_searched: Option<ExecutedSearch>,
+    applied_search: Option<ExecutedSearch>,
     options: SearchConfig,
     highlight_regex: Option<Regex>,
     ephemeral_highlights: Vec<(Regex, u32)>,
@@ -381,6 +393,7 @@ impl Tab {
             start_line_draft: String::new(),
             end_line_draft: String::new(),
             last_searched: None,
+            applied_search: None,
             options,
             highlight_regex: None,
             ephemeral_highlights: Vec::new(),
@@ -422,6 +435,7 @@ impl Tab {
         self.start_line_draft = self.line_range.start_text();
         self.end_line_draft = self.line_range.end_text();
         self.last_searched = None;
+        self.applied_search = None;
         self.options = saved.options;
         self.sync_highlight_regex();
         self.bookmarks = saved.bookmarks;
@@ -1655,6 +1669,7 @@ impl Workspace {
             tab.line_range = range;
         }
         tab.last_searched = None;
+        tab.applied_search = None;
         tab.sync_highlight_regex();
         tab.results = SearchResults::default();
         tab.bookmarks.clear();
@@ -1718,13 +1733,28 @@ impl Workspace {
                 );
             }
         }
-        self.start_search_preserving(index, false, cx);
+        let selection_mode = if self.tabs.get(index).is_some_and(|tab| {
+            let next_query = if index == self.active {
+                self.input.read(cx).as_str()
+            } else {
+                tab.query.as_str()
+            };
+            tab.applied_search
+                .as_ref()
+                .is_some_and(|applied| applied.matches_query_and_options(next_query, &tab.options))
+                || (next_query.is_empty() && tab.query.is_empty() && tab.applied_search.is_none())
+        }) {
+            ResultSelectionMode::PreserveRangeChange
+        } else {
+            ResultSelectionMode::Reset
+        };
+        self.start_search_with_mode(index, selection_mode, cx);
     }
 
-    fn start_search_preserving(
+    fn start_search_with_mode(
         &mut self,
         index: usize,
-        preserve_selection: bool,
+        selection_mode: ResultSelectionMode,
         cx: &mut Context<Self>,
     ) {
         let include_bookmarks = self.config.viewer.include_bookmarks;
@@ -1756,6 +1786,7 @@ impl Workspace {
         };
         if tab.query.is_empty() {
             tab.last_searched = None;
+            tab.applied_search = None;
             tab.clear_searching();
             let (visible, widest_row) =
                 search::visible_rows(&log, &[], tab.options.context_lines, &marks);
@@ -1764,36 +1795,37 @@ impl Workspace {
                 widest_row,
                 ..Default::default()
             };
-            if preserve_selection {
-                tab.result_selection
-                    .remap_sorted(&tab.results.visible, &results.visible);
-                if let Some(sel) = &mut tab.result_text_selection
-                    && !sel.remap_sorted(&tab.results.visible, &results.visible)
-                {
-                    tab.result_text_selection = None;
+            match selection_mode {
+                ResultSelectionMode::PreserveRefresh | ResultSelectionMode::PreserveRangeChange => {
+                    tab.result_selection
+                        .remap_sorted(&tab.results.visible, &results.visible);
+                    if let Some(sel) = &mut tab.result_text_selection
+                        && !sel.remap_sorted(&tab.results.visible, &results.visible)
+                    {
+                        tab.result_text_selection = None;
+                    }
+                    tab.results = results;
                 }
-                tab.results = results;
-            } else {
-                let len = results.visible.len();
-                tab.results = results;
-                tab.result_selection = LineSelection::single_clamped(0, len);
-                tab.result_text_selection = None;
-                tab.pending_results_reveal = None;
-                tab.result_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                ResultSelectionMode::Reset => {
+                    let len = results.visible.len();
+                    tab.results = results;
+                    tab.result_selection = LineSelection::single_clamped(0, len);
+                    tab.result_text_selection = None;
+                    tab.pending_results_reveal = None;
+                    tab.result_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                }
             }
             cx.notify();
             return;
         }
-        tab.last_searched = Some(ExecutedSearch::new(
-            tab.query.clone(),
-            &tab.options,
-            tab.line_range,
-        ));
+        let executed = ExecutedSearch::new(tab.query.clone(), &tab.options, tab.line_range);
+        tab.last_searched = Some(executed.clone());
         tab.searching = true;
         tab.searching_since = Some(Instant::now());
         tab.searching_visible = false;
-        tab.refreshing_search =
-            preserve_selection && previous_query == tab.query && previous_error.is_none();
+        tab.refreshing_search = selection_mode == ResultSelectionMode::PreserveRefresh
+            && previous_query == tab.query
+            && previous_error.is_none();
         let (id, revision, query, options, line_range, cancel) = (
             tab.id,
             tab.revision,
@@ -1811,7 +1843,7 @@ impl Workspace {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.apply_search_result(id, revision, preserve_selection, result, cx);
+                this.apply_search_result(id, revision, executed, selection_mode, result, cx);
             });
         })
         .detach();
@@ -1822,11 +1854,14 @@ impl Workspace {
         &mut self,
         id: usize,
         revision: usize,
-        preserve_selection: bool,
+        executed: ExecutedSearch,
+        selection_mode: ResultSelectionMode,
         result: Result<SearchResults, String>,
         cx: &mut Context<Self>,
     ) {
         let include_bookmarks = self.config.viewer.include_bookmarks;
+        let line_height = self.zoom_metrics().line_height;
+        let surrounding_lines = self.config.viewer.cursor_surrounding_lines;
         let Some(tab) = self
             .tabs
             .iter_mut()
@@ -1837,6 +1872,7 @@ impl Workspace {
         tab.clear_searching();
         match result {
             Ok(mut results) => {
+                tab.applied_search = Some(executed.clone());
                 tab.sync_highlight_regex();
                 if include_bookmarks && let Some(log) = &tab.log {
                     let (visible, widest_row) = search::visible_rows(
@@ -1848,26 +1884,78 @@ impl Workspace {
                     results.visible = visible;
                     results.widest_row = widest_row;
                 }
-                if preserve_selection {
-                    tab.result_selection
-                        .remap_sorted(&tab.results.visible, &results.visible);
-                    if let Some(sel) = &mut tab.result_text_selection
-                        && !sel.remap_sorted(&tab.results.visible, &results.visible)
-                    {
-                        tab.result_text_selection = None;
+                match selection_mode {
+                    ResultSelectionMode::PreserveRefresh => {
+                        tab.result_selection
+                            .remap_sorted(&tab.results.visible, &results.visible);
+                        if let Some(sel) = &mut tab.result_text_selection
+                            && !sel.remap_sorted(&tab.results.visible, &results.visible)
+                        {
+                            tab.result_text_selection = None;
+                        }
+                        tab.results = results;
                     }
-                    tab.results = results;
-                } else {
-                    let len = results.visible.len();
-                    tab.results = results;
-                    tab.result_selection = LineSelection::single_clamped(0, len);
-                    tab.result_text_selection = None;
-                    tab.pending_results_reveal = None;
-                    tab.result_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    ResultSelectionMode::PreserveRangeChange => {
+                        let outcome = tab.result_selection.remap_for_line_range(
+                            &tab.results.visible,
+                            &results.visible,
+                            executed.line_range,
+                        );
+                        if matches!(
+                            outcome,
+                            RangeRemapOutcome::Empty | RangeRemapOutcome::DefaultedToFirst
+                        ) {
+                            tab.result_text_selection = None;
+                        } else if let Some(sel) = &mut tab.result_text_selection
+                            && !sel.remap_sorted(&tab.results.visible, &results.visible)
+                        {
+                            tab.result_text_selection = None;
+                        }
+                        tab.results = results;
+                        match outcome {
+                            RangeRemapOutcome::Empty | RangeRemapOutcome::DefaultedToFirst => {
+                                tab.pending_results_reveal = None;
+                                tab.result_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                            }
+                            RangeRemapOutcome::Preserved { old_row, new_row } => {
+                                shift_uniform_list_scroll_by_rows(
+                                    &tab.result_scroll,
+                                    new_row as isize - old_row as isize,
+                                    tab.results.visible.len(),
+                                    line_height,
+                                );
+                                Self::reveal_results_row_in_tab(
+                                    tab,
+                                    new_row,
+                                    line_height,
+                                    surrounding_lines,
+                                    RevealStrategy::Center,
+                                );
+                            }
+                            RangeRemapOutcome::Clamped { new_row } => {
+                                Self::reveal_results_row_in_tab(
+                                    tab,
+                                    new_row,
+                                    line_height,
+                                    surrounding_lines,
+                                    RevealStrategy::Center,
+                                );
+                            }
+                        }
+                    }
+                    ResultSelectionMode::Reset => {
+                        let len = results.visible.len();
+                        tab.results = results;
+                        tab.result_selection = LineSelection::single_clamped(0, len);
+                        tab.result_text_selection = None;
+                        tab.pending_results_reveal = None;
+                        tab.result_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    }
                 }
             }
             Err(error) => {
                 tab.error = Some(error);
+                tab.applied_search = None;
                 tab.highlight_regex = None;
                 tab.results = SearchResults::default();
                 tab.result_selection = LineSelection::empty();
@@ -1913,7 +2001,7 @@ impl Workspace {
         self.close_search_history();
         self.exit_snippet_mode();
         self.set_search_input_silently("", None, cx);
-        self.start_search_preserving(self.active, false, cx);
+        self.start_search_with_mode(self.active, ResultSelectionMode::Reset, cx);
     }
 
     fn clear_search_line_range(&mut self, cx: &mut Context<Self>) {
@@ -1952,6 +2040,7 @@ impl Workspace {
                                 let replaced =
                                     tab.log.as_ref().is_some_and(|old| old.replaced_by(&log));
                                 if replaced {
+                                    tab.applied_search = None;
                                     tab.bookmarks.clear();
                                     tab.main_selection =
                                         LineSelection::single_clamped(0, log.len());
@@ -1986,7 +2075,12 @@ impl Workspace {
                                         RevealStrategy::Center,
                                     );
                                 }
-                                self.start_search_preserving(index, !replaced && !initial, cx);
+                                let selection_mode = if !replaced && !initial {
+                                    ResultSelectionMode::PreserveRefresh
+                                } else {
+                                    ResultSelectionMode::Reset
+                                };
+                                self.start_search_with_mode(index, selection_mode, cx);
                             }
                             Err(error) => {
                                 tab.error = Some(error);
@@ -2553,6 +2647,7 @@ impl Workspace {
                     tab.start_line_draft.clear();
                     tab.end_line_draft.clear();
                     tab.last_searched = None;
+                    tab.applied_search = None;
                     tab.bookmarks.clear();
                     tab.ephemeral_highlights.clear();
                     tab.sync_highlight_regex();
@@ -20903,7 +20998,7 @@ mod tests {
         // A background refresh search (< SEARCH_INDICATOR_DELAY) also keeps "No matches" steady.
         wait_for_tab_loaded(&view, 0, cx);
         view.update(cx, |view, cx| {
-            view.start_search_preserving(0, true, cx);
+            view.start_search_with_mode(0, ResultSelectionMode::PreserveRefresh, cx);
         });
         view.read_with(cx, |view, _| {
             let tab = &view.tabs[0];
@@ -28461,6 +28556,462 @@ mod tests {
             assert!(!view.start_line_input_focused(window, cx));
             assert!(!view.end_line_input_focused(window, cx));
             assert!(view.focus.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn changing_search_line_limits_preserves_and_clamps_filter_highlight_across_edge_cases(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let log_path = directory.path().join("range_highlight.log");
+        // 60 lines: ERROR on 1-based lines [5, 9, 11, 15, 20, 25, 31, 40, 50],
+        // WARN on 1-based lines [12, 22, 35], INFO everywhere else.
+        let error_lines = [5usize, 9, 11, 15, 20, 25, 31, 40, 50];
+        let warn_lines = [12usize, 22, 35];
+        let mut content = String::new();
+        for line_no in 1..=60 {
+            if error_lines.contains(&line_no) {
+                content.push_str(&format!("ERROR event at line {line_no}\n"));
+            } else if warn_lines.contains(&line_no) {
+                content.push_str(&format!("WARN event at line {line_no}\n"));
+            } else {
+                content.push_str(&format!("INFO noise at line {line_no}\n"));
+            }
+        }
+        std::fs::write(&log_path, content).unwrap();
+
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        config.search.mode = SearchMode::Literal;
+        config.viewer.include_bookmarks = true;
+
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new(config.clone(), vec![log_path.clone()], window, cx)
+        });
+        wait_for_tab_loaded(&view, 0, cx);
+        let cursor_line = |cx: &mut VisualTestContext| -> Option<usize> {
+            view.read_with(cx, |view, _| {
+                let tab = &view.tabs[0];
+                if tab.result_selection.is_empty() {
+                    None
+                } else {
+                    tab.results
+                        .visible
+                        .get(tab.result_selection.cursor)
+                        .map(|&zero_based| zero_based + 1)
+                }
+            })
+        };
+        let select_filter_line = |cx: &mut VisualTestContext, one_based_line: usize| {
+            view.update(cx, |view, cx| {
+                let tab = &mut view.tabs[0];
+                let row = tab
+                    .results
+                    .visible
+                    .binary_search(&(one_based_line - 1))
+                    .expect("expected line in visible results");
+                tab.result_selection.select_single(row);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+
+        // Initial search selects the first match (line 5).
+        view.update_in(cx, |view, window, cx| {
+            view.set_search_input_silently("ERROR", None, cx);
+            view.command(Command::Search, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cursor_line(cx), Some(5));
+
+        // 1. Highlight line 20 and narrow to 11..=31 via Start/End + Enter -> stays on line 20.
+        select_filter_line(cx, 20);
+        view.update_in(cx, |view, window, cx| {
+            view.set_line_range_inputs_silently("11", "31", cx);
+            view.focus_start_line_input(window, cx);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(cursor_line(cx), Some(20));
+
+        // 2. Clicking Clear line limits widens back to full range -> stays on line 20.
+        let clear_range_bounds = cx
+            .debug_bounds("clear-search-range")
+            .expect("clear range button bounds");
+        cx.simulate_click(clear_range_bounds.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(cursor_line(cx), Some(20));
+
+        // 3. Highlight line 9 (< start 11), set 11..=31 via Apply button -> clamps to line 11.
+        select_filter_line(cx, 9);
+        view.update(cx, |view, cx| {
+            view.set_line_range_inputs_silently("11", "31", cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let apply_bounds = cx
+            .debug_bounds("search-apply")
+            .expect("search apply button bounds");
+        cx.simulate_click(apply_bounds.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(cursor_line(cx), Some(11));
+
+        // 4. Sparse bounds (12..=30 where 12 and 30 do not match; matches are 15, 20, 25):
+        //    From line 11 (< 12) -> clamps to first match in range (15).
+        view.update_in(cx, |view, window, cx| {
+            view.set_line_range_inputs_silently("12", "30", cx);
+            view.command(Command::Search, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cursor_line(cx), Some(15));
+
+        //    Widen to full, highlight line 50 (> 30), set 12..=30 -> clamps to last match in range (25).
+        view.update(cx, |view, cx| view.clear_search_line_range(cx));
+        cx.run_until_parked();
+        select_filter_line(cx, 50);
+        view.update_in(cx, |view, window, cx| {
+            view.set_line_range_inputs_silently("12", "30", cx);
+            view.command(Command::Search, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cursor_line(cx), Some(25));
+
+        // 5. Shift+S / Shift+E from both Filter pane and Main pane preserve/clamp without yanking Main.
+        view.update(cx, |view, cx| view.clear_search_line_range(cx));
+        cx.run_until_parked();
+        select_filter_line(cx, 25);
+        view.update_in(cx, |view, window, cx| {
+            view.focus_pane(Pane::Results, window, cx);
+        });
+        cx.simulate_keystrokes("shift-e");
+        cx.run_until_parked();
+        // End becomes 25 -> line 25 remains highlighted (now the last row, NOT row 0).
+        assert_eq!(cursor_line(cx), Some(25));
+
+        // Main pane on line 11 while Filter highlight is on line 9 -> Shift+S clamps Filter to 11.
+        view.update(cx, |view, cx| view.clear_search_line_range(cx));
+        cx.run_until_parked();
+        select_filter_line(cx, 9);
+        view.update_in(cx, |view, window, cx| {
+            view.focus_pane(Pane::Main, window, cx);
+            view.tabs[0].selected = 10; // line 11
+            view.tabs[0].main_selection.select_single(10);
+            cx.notify();
+        });
+        cx.simulate_keystrokes("shift-s");
+        cx.run_until_parked();
+        assert_eq!(cursor_line(cx), Some(11));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs[0].selected, 10);
+        });
+
+        // 6. Empty range (0 matches) clears selection; widening afterwards defaults to first row.
+        view.update_in(cx, |view, window, cx| {
+            view.set_line_range_inputs_silently("55", "60", cx);
+            view.command(Command::Search, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cursor_line(cx), None);
+
+        view.update_in(cx, |view, window, cx| {
+            view.set_line_range_inputs_silently("11", "31", cx);
+            view.command(Command::Search, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cursor_line(cx), Some(11));
+
+        // Cmd/Ctrl-toggling off the only selected row leaves no selection -> next range defaults to first.
+        view.update(cx, |view, cx| {
+            let row = view.tabs[0].result_selection.cursor;
+            view.tabs[0].result_selection.toggle(row);
+            assert!(view.tabs[0].result_selection.is_empty());
+            cx.notify();
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.set_line_range_inputs_silently("15", "40", cx);
+            view.command(Command::Search, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cursor_line(cx), Some(15));
+
+        // 7. Invalid draft fails validation without disturbing current highlight.
+        select_filter_line(cx, 25);
+        view.update_in(cx, |view, window, cx| {
+            view.set_line_range_inputs_silently("40", "15", cx);
+            view.command(Command::Search, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cursor_line(cx), Some(25));
+
+        // 8. Bookmarks outside range (lines 8 and 52):
+        //    - Non-bookmarked line 9 clamps to 11 (skips bookmark 8).
+        //    - Non-bookmarked line 40 clamps to 31 (skips bookmark 52).
+        //    - Bookmarked line 8 stays on line 8 because it remains visible.
+        view.update(cx, |view, cx| {
+            view.tabs[0].bookmarks.insert(7); // line 8
+            view.tabs[0].bookmarks.insert(51); // line 52
+            view.clear_search_line_range(cx);
+        });
+        cx.run_until_parked();
+
+        select_filter_line(cx, 9);
+        view.update_in(cx, |view, window, cx| {
+            view.set_line_range_inputs_silently("11", "31", cx);
+            view.command(Command::Search, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cursor_line(cx), Some(11));
+
+        view.update(cx, |view, cx| view.clear_search_line_range(cx));
+        cx.run_until_parked();
+        select_filter_line(cx, 40);
+        view.update_in(cx, |view, window, cx| {
+            view.set_line_range_inputs_silently("11", "31", cx);
+            view.command(Command::Search, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cursor_line(cx), Some(31));
+
+        view.update(cx, |view, cx| view.clear_search_line_range(cx));
+        cx.run_until_parked();
+        select_filter_line(cx, 8);
+        view.update_in(cx, |view, window, cx| {
+            view.set_line_range_inputs_silently("11", "31", cx);
+            view.command(Command::Search, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cursor_line(cx), Some(8));
+
+        // 9. Multi-selection and inline text selection remap cleanly on range change.
+        view.update(cx, |view, cx| {
+            view.tabs[0].bookmarks.clear();
+            view.clear_search_line_range(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            let tab = &mut view.tabs[0];
+            let row_9 = tab.results.visible.binary_search(&8).unwrap();
+            let row_40 = tab.results.visible.binary_search(&39).unwrap();
+            let row_20 = tab.results.visible.binary_search(&19).unwrap();
+            tab.result_selection.select_single(row_9);
+            tab.result_selection.extend_to(row_40);
+            tab.result_text_selection = Some(TextSelection::new(
+                TextPosition::new(row_20, 0),
+                TextPosition::new(row_20, 5),
+            ));
+            cx.notify();
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.set_line_range_inputs_silently("15", "25", cx);
+            view.command(Command::Search, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let tab = &view.tabs[0];
+            // Visible matches are lines 15, 20, 25 (rows 0, 1, 2).
+            assert_eq!(tab.results.visible, vec![14, 19, 24]);
+            assert_eq!(tab.result_selection.ranges(), &[(0, 2)]);
+            assert_eq!(tab.result_selection.anchor, 0); // clamped from 9 -> 15
+            assert_eq!(tab.result_selection.cursor, 2); // clamped from 40 -> 25
+            assert_eq!(
+                tab.result_text_selection,
+                Some(TextSelection::new(
+                    TextPosition::new(1, 0),
+                    TextPosition::new(1, 5),
+                ))
+            );
+        });
+
+        // Moving range past line 20 clears the now-vanished inline text selection.
+        view.update_in(cx, |view, window, cx| {
+            view.set_line_range_inputs_silently("30", "50", cx);
+            view.command(Command::Search, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cursor_line(cx), Some(31));
+        view.read_with(cx, |view, _| {
+            assert!(view.tabs[0].result_text_selection.is_none());
+        });
+
+        // 10. Context lines: pre-start context line 10 around match 11 is skipped when clamping from 9.
+        view.update(cx, |view, cx| {
+            view.tabs[0].options.context_lines = 1;
+            view.clear_search_line_range(cx);
+        });
+        cx.run_until_parked();
+        select_filter_line(cx, 9);
+        view.update_in(cx, |view, window, cx| {
+            view.set_line_range_inputs_silently("11", "31", cx);
+            view.command(Command::Search, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cursor_line(cx), Some(11));
+        view.update(cx, |view, cx| {
+            view.tabs[0].options.context_lines = 0;
+            view.clear_search_line_range(cx);
+        });
+        cx.run_until_parked();
+
+        // 11. Changing query text or toggling search options resets to row 0 (top).
+        select_filter_line(cx, 25);
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::ToggleCaseSensitive, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cursor_line(cx), Some(5));
+
+        select_filter_line(cx, 25);
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::ToggleInvert, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cursor_line(cx), Some(1));
+
+        // Changing range while inverted preserves the inverted highlight.
+        select_filter_line(cx, 22);
+        view.update_in(cx, |view, window, cx| {
+            view.set_line_range_inputs_silently("15", "30", cx);
+            view.command(Command::Search, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cursor_line(cx), Some(22));
+
+        // Switching to a new query resets to its first match in range (line 22 -> line 22 in 15..=30,
+        // so test with full range where WARN matches 12, 22, 35).
+        view.update(cx, |view, cx| {
+            view.tabs[0].options.invert = false;
+            view.clear_search_line_range(cx);
+        });
+        cx.run_until_parked();
+        select_filter_line(cx, 25);
+        view.update_in(cx, |view, window, cx| {
+            view.set_search_input_silently("WARN", None, cx);
+            view.command(Command::Search, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cursor_line(cx), Some(12));
+
+        // 12. Empty query with bookmarks shown: pressing Enter in Start/End preserves bookmark highlight.
+        view.update(cx, |view, cx| {
+            view.tabs[0].bookmarks = BTreeSet::from([4, 19, 39]); // lines 5, 20, 40
+            view.clear_search(cx);
+        });
+        cx.run_until_parked();
+        select_filter_line(cx, 20);
+        view.update_in(cx, |view, window, cx| {
+            view.set_line_range_inputs_silently("10", "30", cx);
+            view.focus_start_line_input(window, cx);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(cursor_line(cx), Some(20));
+    }
+
+    #[gpui::test]
+    fn changing_search_line_limits_preserves_filter_scroll_position_and_handles_inflight_resets(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let log_path = directory.path().join("scroll_range.log");
+        let mut content = String::new();
+        for line_no in 1..=120 {
+            content.push_str(&format!("ERROR row {line_no} WARN\n"));
+        }
+        std::fs::write(&log_path, content).unwrap();
+
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        config.search.mode = SearchMode::Literal;
+        config.viewer.cursor_surrounding_lines = 0;
+
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new(config.clone(), vec![log_path.clone()], window, cx)
+        });
+        wait_for_tab_loaded(&view, 0, cx);
+
+        view.update_in(cx, |view, window, cx| {
+            view.set_search_input_silently("ERROR", None, cx);
+            view.command(Command::Search, window, cx);
+        });
+        cx.run_until_parked();
+
+        // Position line 61 (row 60) 3 rows below the top of the filter viewport.
+        let (line_height, initial_rel_y) = view.update(cx, |view, cx| {
+            let line_height = view.zoom_metrics().line_height;
+            let tab = &mut view.tabs[0];
+            tab.result_selection.select_single(60); // line 61
+            let scroll_top = 57.0 * line_height;
+            tab.result_scroll
+                .0
+                .borrow_mut()
+                .base_handle
+                .set_offset(point(px(0.0), px(-scroll_top)));
+            cx.notify();
+            (line_height, 60.0 * line_height - scroll_top)
+        });
+        cx.run_until_parked();
+
+        // Narrow to 41..=100 so line 61 shifts from row 60 to row 20 (delta = -40 rows).
+        view.update_in(cx, |view, window, cx| {
+            view.set_line_range_inputs_silently("41", "100", cx);
+            view.command(Command::Search, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let tab = &view.tabs[0];
+            assert_eq!(tab.result_selection.cursor, 20);
+            assert_eq!(tab.results.visible[20], 60); // line 61
+            let scroll_top = -f32::from(tab.result_scroll.0.borrow().base_handle.offset().y);
+            let rel_y = 20.0 * line_height - scroll_top;
+            assert!(
+                (rel_y - initial_rel_y).abs() < 1.0,
+                "expected preserved row to stay at same vertical viewport offset (got {rel_y}, expected {initial_rel_y})"
+            );
+        });
+
+        // Clear limits so line 61 shifts back from row 20 to row 60 (delta = +40 rows).
+        view.update(cx, |view, cx| view.clear_search_line_range(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let tab = &view.tabs[0];
+            assert_eq!(tab.result_selection.cursor, 60);
+            assert_eq!(tab.results.visible[60], 60);
+            let scroll_top = -f32::from(tab.result_scroll.0.borrow().base_handle.offset().y);
+            let rel_y = 60.0 * line_height - scroll_top;
+            assert!(
+                (rel_y - initial_rel_y).abs() < 1.0,
+                "expected widened preserved row to stay at same vertical viewport offset (got {rel_y}, expected {initial_rel_y})"
+            );
+        });
+
+        // In-flight new-query reset safety: start a NEW query ("WARN") without letting it finish,
+        // then immediately submit a range change before "WARN" applies -> must still reset to row 0
+        // (line 11) rather than preserving "ERROR"'s highlight on line 61.
+        view.update_in(cx, |view, window, cx| {
+            view.set_search_input_silently("WARN", None, cx);
+            view.command(Command::Search, window, cx);
+            view.set_line_range_inputs_silently("11", "100", cx);
+            view.command(Command::Search, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let tab = &view.tabs[0];
+            assert_eq!(tab.query, "WARN");
+            assert_eq!(tab.result_selection, LineSelection::single(0));
+            assert_eq!(tab.results.visible[0], 10); // line 11
         });
     }
 }

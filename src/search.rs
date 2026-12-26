@@ -157,6 +157,18 @@ impl SearchLineRange {
         after_start && before_end
     }
 
+    /// Returns the index range within ascending 0-based `lines` that satisfies these bounds.
+    pub fn visible_index_range(self, lines: &[usize]) -> Range<usize> {
+        let lo = self.start.map_or(0, |start| {
+            let start_zero = start.saturating_sub(1);
+            lines.partition_point(|&line| line < start_zero)
+        });
+        let hi = self
+            .end
+            .map_or(lines.len(), |end| lines.partition_point(|&line| line < end));
+        lo..hi.max(lo)
+    }
+
     /// Formats the optional start bound as text for UI inputs.
     pub fn start_text(self) -> String {
         self.start.map_or_else(String::new, |line| line.to_string())
@@ -1788,5 +1800,62 @@ mod tests {
             );
             assert!(search_in_range(&log, "", &opts, invalid, &BTreeSet::new(), &cancel).is_err());
         }
+    }
+
+    #[test]
+    fn visible_index_range_slices_sorted_zero_based_lines() {
+        // 0-based indices representing 1-based lines [2, 8, 11, 20, 31, 50].
+        let lines = [1, 7, 10, 19, 30, 49];
+
+        assert_eq!(SearchLineRange::default().visible_index_range(&lines), 0..6);
+        assert_eq!(
+            SearchLineRange::new(Some(11), Some(31))
+                .unwrap()
+                .visible_index_range(&lines),
+            2..5
+        );
+        assert_eq!(
+            SearchLineRange::new(Some(11), None)
+                .unwrap()
+                .visible_index_range(&lines),
+            2..6
+        );
+        assert_eq!(
+            SearchLineRange::new(None, Some(31))
+                .unwrap()
+                .visible_index_range(&lines),
+            0..5
+        );
+        assert_eq!(
+            SearchLineRange::new(Some(20), Some(20))
+                .unwrap()
+                .visible_index_range(&lines),
+            3..4
+        );
+        // Range with no matching lines returns an empty slice at the insertion point.
+        assert_eq!(
+            SearchLineRange::new(Some(12), Some(19))
+                .unwrap()
+                .visible_index_range(&lines),
+            3..3
+        );
+        assert_eq!(
+            SearchLineRange::new(Some(60), Some(100))
+                .unwrap()
+                .visible_index_range(&lines),
+            6..6
+        );
+        assert_eq!(
+            SearchLineRange::new(Some(1), Some(1))
+                .unwrap()
+                .visible_index_range(&lines),
+            0..0
+        );
+        assert_eq!(
+            SearchLineRange::new(Some(1), Some(10))
+                .unwrap()
+                .visible_index_range(&[]),
+            0..0
+        );
     }
 }
