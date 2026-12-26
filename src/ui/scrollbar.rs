@@ -591,6 +591,82 @@ pub fn reveal_uniform_list_row(
     }
 }
 
+/// Computes the new positive vertical scroll offset (`scroll_top >= 0.0`) after the anchored row
+/// moves by `row_delta` rows (e.g., rows inserted or removed above it in the list).
+///
+/// Returns `None` when the list is empty or row/viewport geometry is non-positive or non-finite.
+pub fn shifted_scroll_top(
+    current_scroll_top: f32,
+    row_delta: isize,
+    row_count: usize,
+    row_height: f32,
+    viewport_height: f32,
+) -> Option<f32> {
+    if row_count == 0
+        || !row_height.is_finite()
+        || row_height <= 0.0
+        || !viewport_height.is_finite()
+        || viewport_height <= 0.0
+    {
+        return None;
+    }
+
+    let row_h = f64::from(row_height);
+    let max_scroll = (row_count as f64 * row_h - f64::from(viewport_height)).max(0.0);
+    let current = if current_scroll_top.is_finite() {
+        f64::from(current_scroll_top)
+    } else {
+        0.0
+    };
+    let target = (current + row_delta as f64 * row_h).clamp(0.0, max_scroll);
+    Some(target as f32)
+}
+
+/// Shifts a `UniformListScrollHandle`'s vertical scroll offset by `row_delta` rows when viewport
+/// geometry is already known, keeping an anchored row visually stationary across list updates.
+pub fn shift_uniform_list_scroll_by_rows(
+    handle: &UniformListScrollHandle,
+    row_delta: isize,
+    row_count: usize,
+    row_height: f32,
+) {
+    if row_delta == 0 || row_count == 0 {
+        return;
+    }
+    let viewport_height = {
+        let state = handle.0.borrow();
+        state
+            .last_item_size
+            .map(|item_size| f32::from(item_size.item.height))
+            .filter(|height| height.is_finite() && *height > 0.0)
+    };
+    let Some(viewport_height) = viewport_height else {
+        return;
+    };
+    let current_scroll_top = {
+        let state = handle.0.borrow();
+        -f32::from(state.base_handle.offset().y)
+    };
+    let Some(target_scroll_top) = shifted_scroll_top(
+        current_scroll_top,
+        row_delta,
+        row_count,
+        row_height,
+        viewport_height,
+    ) else {
+        return;
+    };
+    let mut state = handle.0.borrow_mut();
+    state.deferred_scroll_to_item = None;
+    let mut offset = state.base_handle.offset();
+    offset.y = px(if target_scroll_top <= 0.0 {
+        0.0
+    } else {
+        -target_scroll_top
+    });
+    state.base_handle.set_offset(offset);
+}
+
 /// Renders a zero-lag scrollbar canvas that reads scroll geometry after sibling list/container prepaint.
 ///
 /// For `ScrollAxis::Horizontal`, the hitbox uses `HitboxBehavior::BlockMouseExceptScroll` and is
@@ -1151,5 +1227,30 @@ mod tests {
 
         set_scroll_handle_axis_offset(&handle, ScrollAxis::Vertical, -10.0);
         assert_eq!(handle.offset(), point(px(-80.0), px(0.0)));
+    }
+
+    #[test]
+    fn shifted_scroll_top_preserves_anchored_row_and_clamps_bounds() {
+        // Removing 40 rows above the anchored row shifts scroll_top up by 40 * 20 = 800 px.
+        assert_eq!(shifted_scroll_top(900.0, -40, 60, 20.0, 200.0), Some(100.0));
+        // Inserting 40 rows above shifts scroll_top down by 800 px.
+        assert_eq!(shifted_scroll_top(100.0, 40, 100, 20.0, 200.0), Some(900.0));
+        // Clamps to 0 when rows shrink near the top or fit in the viewport.
+        assert_eq!(shifted_scroll_top(100.0, -10, 60, 20.0, 200.0), Some(0.0));
+        assert_eq!(shifted_scroll_top(500.0, -20, 5, 20.0, 200.0), Some(0.0));
+        // Clamps to max_scroll (100 * 20 - 200 = 1800) when shifting past bottom.
+        assert_eq!(
+            shifted_scroll_top(1500.0, 50, 100, 20.0, 200.0),
+            Some(1800.0)
+        );
+        // Non-finite current scroll degrades cleanly to 0 before applying delta.
+        assert_eq!(
+            shifted_scroll_top(f32::NAN, 5, 100, 20.0, 200.0),
+            Some(100.0)
+        );
+        // Invalid geometry returns None.
+        assert_eq!(shifted_scroll_top(100.0, 5, 0, 20.0, 200.0), None);
+        assert_eq!(shifted_scroll_top(100.0, 5, 10, 0.0, 200.0), None);
+        assert_eq!(shifted_scroll_top(100.0, 5, 10, 20.0, f32::NAN), None);
     }
 }
