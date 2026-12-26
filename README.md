@@ -120,7 +120,7 @@ Hover any toolbar icon to see its label and shortcut.
 | Context | Shortcut | Action |
 | --- | --- | --- |
 | Search bar | `Cmd/Ctrl+Alt+R` / `C` / `W` / `I` | Toggle regex / case / whole words / invert |
-| Search bar | `Enter` / `Escape` | Apply search / close search history or return focus to log |
+| Search bar | `Enter` / `Escape` | Apply search and focus results / close search history or return focus to log |
 | Search bar | `↓` / `↑` | Open and navigate interactive fuzzy search history |
 | Selected text | `f` | Put selected text into search box (regex-escaped in regex mode) |
 | Selected text (Regex) | `a` | Append selected text to search with `\|` |

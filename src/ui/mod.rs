@@ -1713,26 +1713,29 @@ impl Workspace {
         });
     }
 
-    fn start_search(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn start_search(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        let mut query_valid = true;
         if index == self.active {
             self.close_search_history();
             if self.commit_active_line_range(cx).is_err() {
-                return;
+                return false;
             }
             let query = self.input.read(cx).as_str().to_owned();
-            let can_record = !query.is_empty()
-                && self
+            if !query.is_empty() {
+                query_valid = self
                     .tabs
                     .get(index)
                     .is_some_and(|tab| search::compile(&query, &tab.options).is_ok());
-            if can_record {
-                search::record_search_history(
-                    &mut self.search_history,
-                    &query,
-                    self.config.search.history_limit,
-                );
+                if query_valid {
+                    search::record_search_history(
+                        &mut self.search_history,
+                        &query,
+                        self.config.search.history_limit,
+                    );
+                }
             }
         }
+        let has_loaded_log = self.tabs.get(index).is_some_and(|tab| tab.log.is_some());
         let selection_mode = if self.tabs.get(index).is_some_and(|tab| {
             let next_query = if index == self.active {
                 self.input.read(cx).as_str()
@@ -1749,6 +1752,7 @@ impl Workspace {
             ResultSelectionMode::Reset
         };
         self.start_search_with_mode(index, selection_mode, cx);
+        has_loaded_log && query_valid
     }
 
     fn start_search_with_mode(
@@ -2915,6 +2919,7 @@ impl Workspace {
                 let line_height = self.zoom_metrics().line_height;
                 let surrounding_lines = self.config.viewer.cursor_surrounding_lines;
                 if let Some(tab) = self.tabs.get_mut(self.active)
+                    && !tab.searching
                     && tab.result_selection.is_empty()
                     && !tab.results.visible.is_empty()
                 {
@@ -5572,8 +5577,11 @@ impl Workspace {
         self.close_search_history();
         self.exit_snippet_mode();
         self.set_search_input_silently(&query, Some(query.len()..query.len()), cx);
-        self.input.read(cx).focus_handle(cx).focus(window, cx);
-        self.start_search(self.active, cx);
+        if self.start_search(self.active, cx) {
+            self.focus_visible_pane(Pane::Results, window, cx);
+        } else {
+            self.input.read(cx).focus_handle(cx).focus(window, cx);
+        }
     }
 
     fn submit_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5586,7 +5594,9 @@ impl Workspace {
             return;
         }
         self.close_search_history();
-        self.start_search(self.active, cx);
+        if self.start_search(self.active, cx) {
+            self.focus_visible_pane(Pane::Results, window, cx);
+        }
     }
 
     fn on_search_input_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -11062,10 +11072,15 @@ mod tests {
             assert_eq!(view.input.read(cx).as_str(), "failure message")
         });
         cx.simulate_keystrokes("enter");
-        view.read_with(cx, |view, _| {
+        view.update_in(cx, |view, window, cx| {
             assert_eq!(view.tabs[0].query, "failure message");
             assert!(view.tabs[0].bookmarks.is_empty());
             assert!(!view.tabs[0].follow);
+            assert!(!view.search_input_focused(window, cx));
+            assert!(view.results_focus.is_focused(window));
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
         });
         cx.simulate_keystrokes("escape");
         view.update_in(cx, |view, window, _cx| {
@@ -13113,7 +13128,8 @@ mod tests {
         cx.simulate_input(r"user=(\w+)\tlatency=(\d+ms)");
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
-        view.read_with(cx, |view, _| {
+        view.update_in(cx, |view, window, _| {
+            assert!(view.results_focus.is_focused(window));
             assert_eq!(view.tabs[0].results.matches, vec![0]);
             let regex = view.tabs[0]
                 .highlight_regex
@@ -13124,6 +13140,9 @@ mod tests {
         cx.refresh().unwrap();
 
         // Clicking the left-side toggle disables highlighting without re-running search or altering unsubmitted text.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+        });
         cx.simulate_input(" unsubmitted");
         cx.simulate_click(toggle_bounds.center(), Modifiers::none());
         cx.run_until_parked();
@@ -24861,18 +24880,27 @@ mod tests {
 
         // Execute 12 distinct searches (plus one invalid regex that should not be recorded).
         for idx in 1..=12 {
+            view.update_in(cx, |view, window, cx| {
+                view.command(Command::FocusSearch, window, cx);
+            });
             cx.simulate_keystrokes(select_all);
             cx.simulate_keystrokes("backspace");
             cx.simulate_input(&format!("query_{idx:02}"));
             cx.simulate_keystrokes("enter");
             cx.run_until_parked();
         }
-        // Invalid regex does not pollute history.
+        // Invalid regex does not pollute history and keeps focus in the search input.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+        });
         cx.simulate_keystrokes(select_all);
         cx.simulate_keystrokes("backspace");
         cx.simulate_input("[unclosed");
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.search_input_focused(window, cx));
+        });
 
         // Default limit of 10 keeps the 10 most recent valid queries.
         view.read_with(cx, |view, _| {
@@ -24884,6 +24912,9 @@ mod tests {
 
         // Add realistic queries to test fuzzy matching & deduplication.
         for q in ["disk_usage", "server_timeout", "auth_failed"] {
+            view.update_in(cx, |view, window, cx| {
+                view.command(Command::FocusSearch, window, cx);
+            });
             cx.simulate_keystrokes(select_all);
             cx.simulate_keystrokes("backspace");
             cx.simulate_input(q);
@@ -24900,6 +24931,9 @@ mod tests {
 
         // 1. Trigger via Down arrow when popup is closed (even though input holds committed query "auth_failed"):
         //    opens full history WITHOUT selecting any result (unlike Presets/snippet search!).
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+        });
         cx.simulate_keystrokes("down");
         cx.run_until_parked();
         assert!(cx.debug_bounds("search-history-menu").is_some());
@@ -24913,12 +24947,16 @@ mod tests {
         // Pressing Enter with no result selected runs the current input text rather than picking a history row.
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
-        view.read_with(cx, |view, _| {
+        view.update_in(cx, |view, window, _| {
             assert!(!view.show_search_history);
             assert_eq!(view.tabs[0].query, "auth_failed");
+            assert!(view.results_focus.is_focused(window));
         });
 
         // 2. Trigger via typing: fuzzy-filters history live and does NOT pre-select a result.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+        });
         cx.simulate_keystrokes(select_all);
         cx.simulate_keystrokes("backspace");
         cx.simulate_input("srvto");
@@ -24939,14 +24977,18 @@ mod tests {
         // Because nothing is selected, Enter searches the typed text ("srvto"), NOT "server_timeout"!
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
-        view.read_with(cx, |view, cx| {
+        view.update_in(cx, |view, window, cx| {
             assert!(!view.show_search_history);
             assert_eq!(view.tabs[0].query, "srvto");
             assert_eq!(view.input.read(cx).as_str(), "srvto");
             assert_eq!(view.search_history[0], "srvto");
+            assert!(view.results_focus.is_focused(window));
         });
 
-        // 3. Typing -> Down selects row 0 -> Enter applies that history item and promotes it to top.
+        // 3. Typing -> Down selects row 0 -> Enter applies that history item, promotes it to top, and focuses filter pane.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+        });
         cx.simulate_keystrokes(select_all);
         cx.simulate_keystrokes("backspace");
         cx.simulate_input("timeout");
@@ -24962,15 +25004,19 @@ mod tests {
         });
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
-        view.read_with(cx, |view, cx| {
+        view.update_in(cx, |view, window, cx| {
             assert!(!view.show_search_history);
             assert_eq!(view.tabs[0].query, "server_timeout");
             assert_eq!(view.input.read(cx).as_str(), "server_timeout");
             assert_eq!(view.search_history[0], "server_timeout");
             assert_eq!(view.tabs[0].results.matches, vec![2]);
+            assert!(view.results_focus.is_focused(window));
         });
 
         // 4. First/Last/Up/Down navigation and two-step Escape (first closes history, second focuses log).
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+        });
         cx.simulate_keystrokes("down");
         cx.run_until_parked();
         view.read_with(cx, |view, _| {
@@ -25012,7 +25058,7 @@ mod tests {
         });
 
         // 5. Re-focusing search and pressing Down opens without selection (no toggle button in search box),
-        //    and clicking an item applies it.
+        //    and clicking an item applies it and focuses the filter pane.
         assert!(cx.debug_bounds("search-history-trigger").is_none());
         view.update_in(cx, |view, window, cx| {
             view.command(Command::FocusSearch, window, cx);
@@ -25033,15 +25079,19 @@ mod tests {
             .center();
         cx.simulate_click(item2, Modifiers::none());
         cx.run_until_parked();
-        view.read_with(cx, |view, cx| {
+        view.update_in(cx, |view, window, cx| {
             assert!(!view.show_search_history);
             assert_eq!(view.tabs[0].query, "auth_failed");
             assert_eq!(view.input.read(cx).as_str(), "auth_failed");
             assert_eq!(view.search_history[0], "auth_failed");
             assert_eq!(view.tabs[0].results.matches, vec![3]);
+            assert!(view.results_focus.is_focused(window));
         });
 
         // Typing a non-matching query cleanly hides the history menu instead of showing an empty box.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+        });
         cx.simulate_keystrokes(select_all);
         cx.simulate_keystrokes("backspace");
         cx.simulate_input("no_such_history_xyz");
@@ -25096,12 +25146,10 @@ mod tests {
             "ctrl-a"
         };
 
-        view.update_in(cx, |view, window, cx| {
-            view.command(Command::FocusSearch, window, cx);
-        });
-        cx.run_until_parked();
-
         for q in ["alpha", "beta", "gamma", "delta"] {
+            view.update_in(cx, |view, window, cx| {
+                view.command(Command::FocusSearch, window, cx);
+            });
             cx.simulate_keystrokes(select_all);
             cx.simulate_keystrokes("backspace");
             cx.simulate_input(q);
@@ -26727,11 +26775,12 @@ mod tests {
             assert!(!view.show_search_history);
         });
 
-        // Typing end < start (4 > 2) and pressing Enter rejects the search and preserves committed state.
+        // Typing end < start (4 > 2) and pressing Enter rejects the search, keeps focus in End, and preserves committed state.
         cx.simulate_input("2");
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
-        view.read_with(cx, |view, _| {
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.end_line_input_focused(window, cx));
             assert_eq!(
                 view.status,
                 Some(StatusMessage::warning(
@@ -26748,7 +26797,7 @@ mod tests {
             assert_eq!(view.tabs[0].results.matches, vec![3, 4, 5]);
         });
 
-        // Updating end to 5 clears the validation warning live and runs the inclusive 4..=5 search on Enter.
+        // Updating end to 5 clears the validation warning live, runs the inclusive 4..=5 search on Enter, and focuses filter pane.
         cx.simulate_keystrokes("backspace");
         cx.simulate_input("5");
         cx.run_until_parked();
@@ -26757,7 +26806,8 @@ mod tests {
         });
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
-        view.read_with(cx, |view, _| {
+        view.update_in(cx, |view, window, _| {
+            assert!(view.results_focus.is_focused(window));
             assert_eq!(
                 view.tabs[0].line_range,
                 SearchLineRange {
@@ -26769,6 +26819,9 @@ mod tests {
         });
 
         // Equal start == end (4..=4) is valid and matches only that single line.
+        view.update_in(cx, |view, window, cx| {
+            view.focus_end_line_input(window, cx);
+        });
         cx.simulate_keystrokes("shift-tab");
         cx.run_until_parked();
         view.update_in(cx, |view, window, cx| {
@@ -29012,6 +29065,232 @@ mod tests {
             assert_eq!(tab.query, "WARN");
             assert_eq!(tab.result_selection, LineSelection::single(0));
             assert_eq!(tab.results.visible[0], 10); // line 11
+        });
+    }
+
+    #[gpui::test]
+    fn searching_via_enter_or_apply_button_focuses_filter_window(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let log_path = directory.path().join("focus_after_search.log");
+        std::fs::write(
+            &log_path,
+            concat!(
+                "INFO boot\n",
+                "ERROR first failure\n",
+                "WARN slow request\n",
+                "ERROR second failure\n",
+                "WARN disk usage\n",
+                "ERROR third failure\n",
+            ),
+        )
+        .unwrap();
+
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new(config.clone(), vec![log_path.clone()], window, cx)
+        });
+        wait_for_tab_loaded(&view, 0, cx);
+
+        let select_all = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        let click_search_apply = |cx: &mut VisualTestContext| {
+            let center = cx
+                .debug_bounds("search-apply")
+                .expect("search-apply button bounds")
+                .center();
+            cx.simulate_click(center, Modifiers::none());
+            cx.run_until_parked();
+        };
+
+        // 1. Pressing Enter in the search box runs the search, focuses the filter window,
+        //    and lets Down navigate filtered rows immediately.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+            assert!(view.search_input_focused(window, cx));
+        });
+        cx.simulate_input("ERROR");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(!view.search_input_focused(window, cx));
+            assert!(view.results_focus.is_focused(window));
+            assert_eq!(view.active_pane, Pane::Results);
+            assert_eq!(view.tabs[0].results.matches, vec![1, 3, 5]);
+            assert_eq!(view.tabs[0].result_selection.cursor, 0);
+        });
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, _| {
+            assert!(view.results_focus.is_focused(window));
+            assert_eq!(view.tabs[0].result_selection.cursor, 1);
+            assert_eq!(view.tabs[0].selected, 3);
+        });
+
+        // 2. Clicking the active search-apply button from the search box focuses the filter window.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+        });
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_input("WARN");
+        cx.run_until_parked();
+        click_search_apply(cx);
+        view.update_in(cx, |view, window, cx| {
+            assert!(!view.search_input_focused(window, cx));
+            assert!(view.results_focus.is_focused(window));
+            assert_eq!(view.tabs[0].query, "WARN");
+            assert_eq!(view.tabs[0].results.matches, vec![2, 4]);
+        });
+
+        // 3. Clicking the active search-apply button while focused in the main pane focuses the filter window;
+        //    clicking the disabled button afterward leaves focus in the main pane.
+        view.update_in(cx, |view, window, cx| {
+            view.set_search_input_silently("ERROR", None, cx);
+            view.focus_pane(Pane::Main, window, cx);
+            assert!(view.focus.is_focused(window));
+        });
+        cx.run_until_parked();
+        click_search_apply(cx);
+        view.update_in(cx, |view, window, _| {
+            assert!(view.results_focus.is_focused(window));
+            assert_eq!(view.tabs[0].query, "ERROR");
+        });
+
+        view.update_in(cx, |view, window, cx| {
+            view.focus_pane(Pane::Main, window, cx);
+        });
+        cx.run_until_parked();
+        click_search_apply(cx);
+        view.update_in(cx, |view, window, _| {
+            assert!(
+                view.focus.is_focused(window),
+                "clicking disabled search-apply must not steal focus from the main pane"
+            );
+        });
+
+        // 4. Pressing Enter in Start/End line-range inputs focuses the filter window when valid,
+        //    and keeps focus in the line-range input when invalid.
+        view.update_in(cx, |view, window, cx| {
+            view.focus_start_line_input(window, cx);
+        });
+        cx.simulate_input("3");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(!view.start_line_input_focused(window, cx));
+            assert!(view.results_focus.is_focused(window));
+            assert_eq!(view.tabs[0].results.matches, vec![3, 5]);
+        });
+
+        view.update_in(cx, |view, window, cx| {
+            view.focus_end_line_input(window, cx);
+        });
+        cx.simulate_input("2");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(
+                view.end_line_input_focused(window, cx),
+                "invalid line range must keep focus in the range input"
+            );
+            assert!(!view.results_focus.is_focused(window));
+        });
+        cx.simulate_keystrokes("backspace");
+        cx.simulate_input("4");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(!view.end_line_input_focused(window, cx));
+            assert!(view.results_focus.is_focused(window));
+            assert_eq!(view.tabs[0].results.matches, vec![3]);
+        });
+        view.update(cx, |view, cx| view.clear_search_line_range(cx));
+        cx.run_until_parked();
+
+        // 5. Invalid regex keeps focus in the search input for both Enter and search-apply,
+        //    allowing immediate editing and re-submission.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+        });
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_input("[unclosed");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.tabs[0].error.is_some());
+            assert!(view.search_input_focused(window, cx));
+            assert!(!view.results_focus.is_focused(window));
+        });
+        cx.simulate_input("2");
+        cx.run_until_parked();
+        click_search_apply(cx);
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.tabs[0].error.is_some());
+            assert!(view.search_input_focused(window, cx));
+            assert!(!view.results_focus.is_focused(window));
+        });
+        cx.simulate_input("]");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.tabs[0].error.is_none());
+            assert!(!view.search_input_focused(window, cx));
+            assert!(view.results_focus.is_focused(window));
+        });
+
+        // 6. Selecting from search history via Enter or mouse click focuses the filter window.
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+        });
+        cx.simulate_keystrokes("down down enter");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(!view.search_input_focused(window, cx));
+            assert!(view.results_focus.is_focused(window));
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.command(Command::FocusSearch, window, cx);
+        });
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        let history_item = cx
+            .debug_bounds("search-history-item-0")
+            .expect("first search history item")
+            .center();
+        cx.simulate_click(history_item, Modifiers::none());
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(!view.search_input_focused(window, cx));
+            assert!(view.results_focus.is_focused(window));
+        });
+
+        // 7. When the filter pane is collapsed (height == 0), searching safely falls back to the main pane.
+        view.update_in(cx, |view, window, cx| {
+            view.results_height = 0.0;
+            view.target_results_height = 0.0;
+            view.command(Command::FocusSearch, window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_input("ERROR");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(!view.search_input_focused(window, cx));
+            assert!(
+                view.focus.is_focused(window),
+                "searching with collapsed filter pane should fall back to main pane"
+            );
+            assert_eq!(view.active_pane, Pane::Main);
         });
     }
 }
