@@ -1,4 +1,5 @@
-//! Cross-platform local IPC bridge between `nox --mcp` and a running Nox GUI window.
+//! Cross-platform local IPC bridge connecting `nox --mcp` and secondary `nox` CLI invocations
+//! to a running Nox GUI process.
 use crate::config::{self, SearchMode};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -203,10 +204,29 @@ pub struct TabRequest {
     pub destination: Option<String>,
 }
 
+/// Request from another `nox` CLI invocation to open files (or focus the window)
+/// in an already-running Nox GUI process.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenRequest {
+    /// Absolute file paths to open as tabs (empty focuses an existing window or opens one).
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// Open a new workspace window inside the running Nox process instead of reusing one.
+    #[serde(default)]
+    pub new_window: bool,
+    /// Effective configuration save directory requested by the caller. If it differs from the
+    /// running instance's configuration directory, the server declines (`accepted: false`) so the
+    /// CLI can launch an isolated instance with that configuration instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
+}
+
 /// Top-level IPC request envelope.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum IpcRequest {
+    Open(OpenRequest),
     Show(ShowRequest),
     State,
     Tab(TabRequest),
@@ -284,10 +304,21 @@ pub struct TabResponse {
     pub lines: Option<usize>,
 }
 
+/// Confirmation returned by `IpcRequest::Open`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenResponse {
+    pub accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tabs: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Top-level IPC response envelope.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IpcResponse {
+    Open(OpenResponse),
     Show(ShowResponse),
     State(StateResponse),
     Tab(TabResponse),
@@ -332,6 +363,42 @@ impl std::error::Error for ClientError {}
 pub struct IncomingIpc {
     pub request: IpcRequest,
     pub reply: Sender<IpcResponse>,
+}
+
+/// Resolves `path` into a normalized absolute path, canonicalizing the deepest existing ancestor
+/// so symlinks (such as `/var` -> `/private/var` on macOS) match even when the leaf path does
+/// not exist on disk yet.
+pub fn normalize_path_for_comparison(path: &Path) -> PathBuf {
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut suffix = Vec::new();
+    let mut current = abs.as_path();
+    while !current.exists() {
+        if let Some(name) = current.file_name() {
+            suffix.push(name.to_os_string());
+        } else {
+            break;
+        }
+        match current.parent() {
+            Some(parent) => current = parent,
+            None => break,
+        }
+    }
+    let mut resolved = current
+        .canonicalize()
+        .unwrap_or_else(|_| current.to_path_buf());
+    for part in suffix.into_iter().rev() {
+        resolved.push(part);
+    }
+    resolved
 }
 
 /// Returns the default IPC endpoint path, honoring `NOX_IPC_SOCKET`.
@@ -958,5 +1025,55 @@ mod tests {
 
         let err = send_request(&endpoint, &IpcRequest::State).unwrap_err();
         assert!(matches!(err, ClientError::NotRunning(_)));
+    }
+
+    #[test]
+    fn open_request_round_trips_over_ipc_and_normalizes_nonexistent_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical_dir = dir.path().canonicalize().unwrap();
+        let missing_leaf = dir.path().join("future-config").join("nested");
+        assert_eq!(
+            normalize_path_for_comparison(&missing_leaf),
+            canonical_dir.join("future-config").join("nested")
+        );
+
+        let endpoint = dir.path().join("nox-open.sock");
+        let (server, rx) = IpcServer::bind(endpoint.clone()).unwrap();
+        let worker = thread::spawn(move || {
+            let incoming = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(
+                incoming.request,
+                IpcRequest::Open(OpenRequest {
+                    paths: vec!["/tmp/a.log".into(), "/tmp/b.log".into()],
+                    new_window: true,
+                    config_dir: Some("/tmp/cfg".into()),
+                })
+            );
+            let _ = incoming.reply.send(IpcResponse::Open(OpenResponse {
+                accepted: true,
+                tabs: Some(2),
+                reason: None,
+            }));
+        });
+
+        let response = send_request(
+            &endpoint,
+            &IpcRequest::Open(OpenRequest {
+                paths: vec!["/tmp/a.log".into(), "/tmp/b.log".into()],
+                new_window: true,
+                config_dir: Some("/tmp/cfg".into()),
+            }),
+        )
+        .unwrap();
+        worker.join().unwrap();
+        assert_eq!(
+            response,
+            IpcResponse::Open(OpenResponse {
+                accepted: true,
+                tabs: Some(2),
+                reason: None,
+            })
+        );
+        drop(server);
     }
 }

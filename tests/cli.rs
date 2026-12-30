@@ -12,6 +12,7 @@ fn help_version_and_configuration_validation_do_not_require_a_window() {
     assert!(help.status.success());
     let help_stdout = String::from_utf8_lossy(&help.stdout);
     assert!(help_stdout.contains("--config-dir"));
+    assert!(help_stdout.contains("--new-window"));
     assert!(help_stdout.contains("--mcp"));
     assert!(help_stdout.contains("--migrate-config"));
     assert!(help_stdout.contains("--version"));
@@ -571,4 +572,129 @@ fn mcp_stdio_handshake_tools_list_and_ipc_round_trip() {
 
     let status = child.wait().unwrap();
     assert!(status.success(), "nox --mcp did not exit cleanly on EOF");
+}
+
+#[test]
+fn cli_open_forwards_files_and_new_window_to_running_instance_over_ipc() {
+    use nox::ipc::{IpcRequest, IpcResponse, IpcServer, OpenResponse};
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("nox-open-cli.sock");
+    let cfg_dir = dir.path().join("cfg");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let sub_dir = dir.path().join("logs");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let log_a = sub_dir.join("a.log");
+    let log_b = sub_dir.join("b.log");
+    std::fs::write(&log_a, "INFO a\n").unwrap();
+    std::fs::write(&log_b, "INFO b\n").unwrap();
+
+    let expected_a = log_a.canonicalize().unwrap().display().to_string();
+    let expected_b = log_b.canonicalize().unwrap().display().to_string();
+    let expected_cfg = cfg_dir.canonicalize().unwrap().display().to_string();
+    let missing_cfg = dir.path().join("missing-cfg");
+
+    let (server, rx) = IpcServer::bind(socket.clone()).unwrap();
+    let expected_a_thread = expected_a.clone();
+    let expected_b_thread = expected_b.clone();
+    let expected_cfg_thread = expected_cfg.clone();
+    let worker = std::thread::spawn(move || {
+        // 1. Default open forwards resolved absolute paths with new_window=false.
+        let first = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        match first.request {
+            IpcRequest::Open(req) => {
+                assert_eq!(
+                    req.paths,
+                    vec![expected_a_thread.clone(), expected_b_thread]
+                );
+                assert!(!req.new_window);
+                assert_eq!(
+                    req.config_dir.as_deref(),
+                    Some(expected_cfg_thread.as_str())
+                );
+                let _ = first.reply.send(IpcResponse::Open(OpenResponse {
+                    accepted: true,
+                    tabs: Some(2),
+                    reason: None,
+                }));
+            }
+            other => panic!("Unexpected first IPC request: {other:?}"),
+        }
+
+        // 2. `-n` sets new_window=true.
+        let second = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        match second.request {
+            IpcRequest::Open(req) => {
+                assert_eq!(req.paths, vec![expected_a_thread.clone()]);
+                assert!(req.new_window);
+                assert_eq!(
+                    req.config_dir.as_deref(),
+                    Some(expected_cfg_thread.as_str())
+                );
+                let _ = second.reply.send(IpcResponse::Open(OpenResponse {
+                    accepted: true,
+                    tabs: Some(1),
+                    reason: None,
+                }));
+            }
+            other => panic!("Unexpected second IPC request: {other:?}"),
+        }
+
+        // 3. Declined config_dir causes CLI to fall back to local launch/config loading.
+        let third = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        match third.request {
+            IpcRequest::Open(req) => {
+                assert_eq!(req.paths, vec![expected_a_thread]);
+                assert!(!req.new_window);
+                let _ = third.reply.send(IpcResponse::Open(OpenResponse {
+                    accepted: false,
+                    tabs: None,
+                    reason: Some("Different configuration directory".into()),
+                }));
+            }
+            other => panic!("Unexpected third IPC request: {other:?}"),
+        }
+    });
+
+    let first = Command::new(env!("CARGO_BIN_EXE_nox"))
+        .current_dir(dir.path())
+        .env("NOX_IPC_SOCKET", &socket)
+        .env("NOX_CONFIG_DIR", &cfg_dir)
+        .args(["logs/a.log", "logs/b.log"])
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "first open failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(first.stderr.is_empty());
+
+    let second = Command::new(env!("CARGO_BIN_EXE_nox"))
+        .current_dir(dir.path())
+        .env("NOX_IPC_SOCKET", &socket)
+        .env("NOX_CONFIG_DIR", &cfg_dir)
+        .args(["-n", "logs/a.log"])
+        .output()
+        .unwrap();
+    assert!(
+        second.status.success(),
+        "new-window open failed: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+
+    let third = Command::new(env!("CARGO_BIN_EXE_nox"))
+        .current_dir(dir.path())
+        .env("NOX_IPC_SOCKET", &socket)
+        .env_remove("NOX_CONFIG_DIR")
+        .args(["--config-dir"])
+        .arg(&missing_cfg)
+        .arg("logs/a.log")
+        .output()
+        .unwrap();
+    assert!(!third.status.success());
+    assert!(String::from_utf8_lossy(&third.stderr).contains("does not exist"));
+
+    worker.join().unwrap();
+    drop(server);
 }

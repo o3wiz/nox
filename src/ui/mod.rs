@@ -29,8 +29,8 @@ use nox::{
     },
     fuzzy::{self, HistoryMatch, PresetMatch},
     ipc::{
-        self, IpcRequest, IpcResponse, IpcServer, MarkMode, PaneTarget, ShowRequest, ShowResponse,
-        StateResponse, TabAction, TabRequest, TabResponse, TabSummary,
+        self, IpcRequest, IpcResponse, IpcServer, MarkMode, OpenResponse, PaneTarget, ShowRequest,
+        ShowResponse, StateResponse, TabAction, TabRequest, TabResponse, TabSummary,
     },
     logfile::{LogFile, Stamp},
     path_complete::{
@@ -283,8 +283,12 @@ pub enum InputSource {
 }
 
 enum WindowLaunch {
-    Initial(Vec<InputSource>),
+    Initial {
+        inputs: Vec<InputSource>,
+        explicit_launch: bool,
+    },
     NewWindow {
+        inputs: Vec<InputSource>,
         recent: Option<Vec<PathBuf>>,
         search_history: Option<Vec<String>>,
         results_height: Option<f32>,
@@ -554,7 +558,6 @@ struct ClosedTab {
 enum Message {
     Loaded(usize, Result<Arc<LogFile>, String>),
     Exported(Result<(), String>),
-    OpenExternalPaths(Vec<PathBuf>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -584,6 +587,83 @@ struct PendingIpcShow {
     jump_line: Option<usize>,
     reply: Sender<IpcResponse>,
     deadline: Instant,
+}
+
+#[derive(Default)]
+struct WorkspaceFocusOrder {
+    /// Open `Workspace` windows ordered from least-recently-focused to most-recently-focused.
+    order: Vec<WindowHandle<Workspace>>,
+}
+
+impl Global for WorkspaceFocusOrder {}
+
+fn record_workspace_focus(handle: AnyWindowHandle, cx: &mut App) {
+    let Some(ws) = handle.downcast::<Workspace>() else {
+        return;
+    };
+    let state = cx.default_global::<WorkspaceFocusOrder>();
+    state.order.retain(|existing| *existing != ws);
+    state.order.push(ws);
+}
+
+fn remove_workspace_focus(handle: AnyWindowHandle, cx: &mut App) {
+    let Some(ws) = handle.downcast::<Workspace>() else {
+        return;
+    };
+    if cx.has_global::<WorkspaceFocusOrder>() {
+        cx.global_mut::<WorkspaceFocusOrder>()
+            .order
+            .retain(|existing| *existing != ws);
+    }
+}
+
+fn target_workspace_window(cx: &mut App) -> Option<WindowHandle<Workspace>> {
+    let open_windows = cx.windows();
+    let is_open = |handle: WindowHandle<Workspace>| open_windows.contains(&handle.into());
+
+    // 1. Prefer a currently active Workspace window.
+    if let Some(ws) = cx
+        .active_window()
+        .and_then(|win| win.downcast::<Workspace>())
+        && is_open(ws)
+    {
+        return Some(ws);
+    }
+    for win in &open_windows {
+        if let Some(ws) = win.downcast::<Workspace>()
+            && ws
+                .update(cx, |_, window, _| window.is_window_active())
+                .unwrap_or(false)
+        {
+            return Some(ws);
+        }
+    }
+
+    // 2. Otherwise pick the most recently focused Workspace window that is still open
+    //    (used whenever Nox is in the background or a utility window like Settings has focus).
+    if cx.has_global::<WorkspaceFocusOrder>() {
+        let state = cx.global_mut::<WorkspaceFocusOrder>();
+        state.order.retain(|handle| is_open(*handle));
+        if let Some(&ws) = state.order.last() {
+            return Some(ws);
+        }
+    }
+
+    // 3. Fall back to the platform front-to-back window stack when supported.
+    if let Some(stack) = cx.window_stack() {
+        for win in stack {
+            if let Some(ws) = win.downcast::<Workspace>()
+                && is_open(ws)
+            {
+                return Some(ws);
+            }
+        }
+    }
+
+    // 4. Final fallback: any open Workspace window.
+    open_windows
+        .into_iter()
+        .find_map(|win| win.downcast::<Workspace>())
 }
 
 #[derive(Default)]
@@ -931,12 +1011,13 @@ impl Workspace {
     ) -> Self {
         let inputs: Vec<InputSource> = paths.into_iter().map(InputSource::File).collect();
         let explicit_launch = !inputs.is_empty();
-        Self::new_with_launch_and_channel(
+        Self::new_with_launch(
             config,
             config_dir,
-            WindowLaunch::Initial(inputs),
-            explicit_launch,
-            mpsc::channel(),
+            WindowLaunch::Initial {
+                inputs,
+                explicit_launch,
+            },
             window,
             cx,
         )
@@ -950,32 +1031,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let explicit_launch = !inputs.is_empty();
-        Self::new_with_launch_and_channel(
+        Self::new_with_launch(
             config,
             None,
-            WindowLaunch::Initial(inputs),
-            explicit_launch,
-            mpsc::channel(),
-            window,
-            cx,
-        )
-    }
-
-    #[cfg(test)]
-    fn new_with_channel(
-        config: Config,
-        inputs: Vec<InputSource>,
-        explicit_launch: bool,
-        channel: (Sender<Message>, Receiver<Message>),
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::new_with_launch_and_channel(
-            config,
-            None,
-            WindowLaunch::Initial(inputs),
-            explicit_launch,
-            channel,
+            WindowLaunch::Initial {
+                inputs,
+                explicit_launch,
+            },
             window,
             cx,
         )
@@ -988,31 +1050,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let explicit_launch = match &launch {
-            WindowLaunch::Initial(inputs) => !inputs.is_empty(),
-            WindowLaunch::NewWindow { .. } => true,
-        };
-        Self::new_with_launch_and_channel(
-            config,
-            config_dir,
-            launch,
-            explicit_launch,
-            mpsc::channel(),
-            window,
-            cx,
-        )
-    }
-
-    fn new_with_launch_and_channel(
-        config: Config,
-        config_dir: Option<PathBuf>,
-        launch: WindowLaunch,
-        explicit_launch: bool,
-        channel: (Sender<Message>, Receiver<Message>),
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let (sender, receiver) = channel;
+        let (sender, receiver) = mpsc::channel();
+        let window_handle = window.window_handle();
+        record_workspace_focus(window_handle, cx);
         let focus = cx.focus_handle();
         let results_focus = cx.focus_handle();
         let presets_focus = cx.focus_handle();
@@ -1047,33 +1087,54 @@ impl Workspace {
             inputs,
             restore,
             ephemeral_only,
+            explicit_launch,
             seed_recent,
             seed_search_history,
             seed_results_height,
             seed_zoom_percent,
         ) = match launch {
-            WindowLaunch::Initial(inputs) => {
+            WindowLaunch::Initial {
+                inputs,
+                explicit_launch,
+            } => {
                 let restore = inputs.is_empty() && config.files.restore_session;
                 let ephemeral_only = !inputs.is_empty()
                     && inputs
                         .iter()
                         .all(|input| matches!(input, InputSource::Stdin(_)));
-                (inputs, restore, ephemeral_only, None, None, None, None)
+                (
+                    inputs,
+                    restore,
+                    ephemeral_only,
+                    explicit_launch,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
             }
             WindowLaunch::NewWindow {
+                inputs,
                 recent,
                 search_history,
                 results_height,
                 zoom_percent,
-            } => (
-                Vec::new(),
-                false,
-                true,
-                recent,
-                search_history,
-                results_height,
-                zoom_percent,
-            ),
+            } => {
+                let ephemeral_only = inputs.is_empty()
+                    || inputs
+                        .iter()
+                        .all(|input| matches!(input, InputSource::Stdin(_)));
+                (
+                    inputs,
+                    false,
+                    ephemeral_only,
+                    true,
+                    recent,
+                    search_history,
+                    results_height,
+                    zoom_percent,
+                )
+            }
         };
         let inputs = if restore {
             saved
@@ -1124,7 +1185,10 @@ impl Workspace {
                 this.save_session(cx);
                 async {}
             }),
-            cx.on_release(|this, cx| this.save_session(cx)),
+            cx.on_release(move |this, cx| {
+                remove_workspace_focus(window_handle, cx);
+                this.save_session(cx);
+            }),
             cx.subscribe_in(&input, window, |this, _, _: &TextChanged, window, cx| {
                 this.on_search_input_changed(window, cx);
             }),
@@ -1187,7 +1251,9 @@ impl Workspace {
                 this.restore_focus(window, cx);
             }),
             cx.observe_window_activation(window, |this, window, cx| {
-                if !window.is_window_active() {
+                if window.is_window_active() {
+                    record_workspace_focus(window.window_handle(), cx);
+                } else {
                     this.header_click_armed = false;
                     this.resize_motion.release_hold();
                     let mut changed = false;
@@ -1452,14 +1518,21 @@ impl Workspace {
         cx.notify();
     }
 
-    fn open_external_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    fn open_external_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        allow_replace_launch_session: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if paths.is_empty() {
             return;
         }
-        let replace_launch_session = self
-            .launched_without_explicit_inputs
-            .take()
-            .is_some_and(|launched_at| launched_at.elapsed() < LAUNCH_OPEN_URLS_WINDOW);
+        let replace_launch_session = allow_replace_launch_session
+            && self
+                .launched_without_explicit_inputs
+                .take()
+                .is_some_and(|launched_at| launched_at.elapsed() < LAUNCH_OPEN_URLS_WINDOW);
         if replace_launch_session {
             self.tabs.clear();
             self.closed_tabs.clear();
@@ -1488,6 +1561,8 @@ impl Workspace {
         }
         self.save_session(cx);
         self.sync_path_input(cx);
+        window.activate();
+        record_workspace_focus(window.window_handle(), cx);
         cx.activate(true);
         cx.notify();
     }
@@ -2168,9 +2243,6 @@ impl Workspace {
                         Err(error) => StatusMessage::error(format!("Export failed: {error}")),
                     });
                 }
-                Message::OpenExternalPaths(paths) => {
-                    self.open_external_paths(paths, cx);
-                }
             }
         }
         for index in 0..self.tabs.len() {
@@ -2412,6 +2484,21 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match request {
+            IpcRequest::Open(req) => {
+                let paths: Vec<PathBuf> = req.paths.into_iter().map(PathBuf::from).collect();
+                if !paths.is_empty() {
+                    self.open_external_paths(paths, false, window, cx);
+                } else {
+                    window.activate();
+                    record_workspace_focus(window.window_handle(), cx);
+                    cx.activate(true);
+                }
+                let _ = reply.send(IpcResponse::Open(OpenResponse {
+                    accepted: true,
+                    tabs: Some(self.tabs.len()),
+                    reason: None,
+                }));
+            }
             IpcRequest::Show(req) => self.handle_ipc_show(req, reply, window, cx),
             IpcRequest::State => {
                 let _ = reply.send(IpcResponse::State(self.handle_ipc_state()));
@@ -2654,6 +2741,8 @@ impl Workspace {
             self.tabs[tab_index].follow = false;
         }
 
+        window.activate();
+        record_workspace_focus(window.window_handle(), cx);
         cx.activate(true);
         cx.notify();
 
@@ -2686,6 +2775,8 @@ impl Workspace {
         match req.action {
             TabAction::Switch => {
                 self.switch(idx, cx);
+                window.activate();
+                record_workspace_focus(window.window_handle(), cx);
                 cx.activate(true);
                 IpcResponse::Tab(TabResponse {
                     ok: true,
@@ -2774,6 +2865,7 @@ impl Workspace {
         let config_dir = self.config_dir.clone();
         let options = workspace_window_options(&config, Some(window), cx);
         let launch = WindowLaunch::NewWindow {
+            inputs: Vec::new(),
             recent: Some(self.recent.clone()),
             search_history: Some(self.search_history.clone()),
             results_height: Some(self.target_results_height),
@@ -10824,7 +10916,7 @@ fn resolve_startup_inputs(
 
 enum OpenUrlsState {
     BeforeWindow(Vec<PathBuf>),
-    Running(Sender<Message>),
+    Running(Sender<Vec<PathBuf>>),
 }
 
 fn cascaded_window_bounds(
@@ -11199,6 +11291,7 @@ fn register_global_actions(config: Config, config_dir: Option<PathBuf>, cx: &mut
                 current_config,
                 current_dir,
                 WindowLaunch::NewWindow {
+                    inputs: Vec::new(),
                     recent: None,
                     search_history: None,
                     results_height: None,
@@ -11212,10 +11305,117 @@ fn register_global_actions(config: Config, config_dir: Option<PathBuf>, cx: &mut
     });
 }
 
+fn open_paths_in_app(
+    paths: Vec<PathBuf>,
+    new_window: bool,
+    allow_replace_launch_session: bool,
+    cx: &mut App,
+) -> anyhow::Result<usize> {
+    if !new_window && let Some(target) = target_workspace_window(cx) {
+        let tabs = target.update(cx, |workspace, window, cx| {
+            if !paths.is_empty() {
+                workspace.open_external_paths(paths, allow_replace_launch_session, window, cx);
+            } else {
+                window.activate();
+                record_workspace_focus(window.window_handle(), cx);
+                cx.activate(true);
+            }
+            workspace.tabs.len()
+        })?;
+        return Ok(tabs);
+    }
+
+    let Some(shared) = cx.try_global::<SharedAppConfig>().cloned() else {
+        anyhow::bail!("Nox application configuration is not initialized");
+    };
+    let inputs: Vec<InputSource> = paths.into_iter().map(InputSource::File).collect();
+    let parent_window = target_workspace_window(cx);
+    let (options, launch) = if let Some(parent) = parent_window {
+        parent.update(cx, |workspace, window, cx| {
+            let options = workspace_window_options(&shared.config, Some(window), cx);
+            let launch = WindowLaunch::NewWindow {
+                inputs,
+                recent: Some(workspace.recent.clone()),
+                search_history: Some(workspace.search_history.clone()),
+                results_height: Some(workspace.target_results_height),
+                zoom_percent: Some(workspace.zoom_percent),
+            };
+            (options, launch)
+        })?
+    } else {
+        let options = workspace_window_options(&shared.config, None, cx);
+        let launch = if !new_window && inputs.is_empty() {
+            WindowLaunch::Initial {
+                inputs: Vec::new(),
+                explicit_launch: false,
+            }
+        } else {
+            WindowLaunch::NewWindow {
+                inputs,
+                recent: None,
+                search_history: None,
+                results_height: None,
+                zoom_percent: None,
+            }
+        };
+        (options, launch)
+    };
+    let handle = open_workspace_window(shared.config, shared.config_dir, launch, options, cx)?;
+    let tabs = handle.update(cx, |workspace, window, cx| {
+        window.activate();
+        record_workspace_focus(window.window_handle(), cx);
+        cx.activate(true);
+        workspace.tabs.len()
+    })?;
+    Ok(tabs)
+}
+
+fn dispatch_ipc_request(request: IpcRequest, reply: Sender<IpcResponse>, cx: &mut App) {
+    if let IpcRequest::Open(req) = request {
+        let running_dir = cx
+            .try_global::<SharedAppConfig>()
+            .and_then(|shared| shared.config_dir.as_deref())
+            .map(ipc::normalize_path_for_comparison);
+        let requested_dir = req
+            .config_dir
+            .as_deref()
+            .map(Path::new)
+            .map(ipc::normalize_path_for_comparison);
+        if running_dir != requested_dir {
+            let _ = reply.send(IpcResponse::Open(OpenResponse {
+                accepted: false,
+                tabs: None,
+                reason: Some("Different configuration directory".to_owned()),
+            }));
+            return;
+        }
+        let paths: Vec<PathBuf> = req.paths.into_iter().map(PathBuf::from).collect();
+        let response = match open_paths_in_app(paths, req.new_window, false, cx) {
+            Ok(tabs) => IpcResponse::Open(OpenResponse {
+                accepted: true,
+                tabs: Some(tabs),
+                reason: None,
+            }),
+            Err(error) => IpcResponse::error(error.to_string()),
+        };
+        let _ = reply.send(response);
+        return;
+    }
+
+    if let Some(ws) = target_workspace_window(cx) {
+        let _ = ws.update(cx, |workspace, window, cx| {
+            workspace.handle_ipc_request(request, reply, window, cx);
+        });
+    } else {
+        let _ = reply.send(IpcResponse::error("No active Nox workspace window"));
+    }
+}
+
 pub fn run(
     config: Config,
     config_dir: Option<PathBuf>,
     inputs: Vec<InputSource>,
+    new_window: bool,
 ) -> anyhow::Result<()> {
     let bindings = keybindings(&config)?;
     let open_urls_state = Arc::new(Mutex::new(OpenUrlsState::BeforeWindow(Vec::new())));
@@ -11231,7 +11431,7 @@ pub fn run(
             match &mut *state {
                 OpenUrlsState::BeforeWindow(pending) => pending.extend(paths),
                 OpenUrlsState::Running(sender) => {
-                    let _ = sender.send(Message::OpenExternalPaths(paths));
+                    let _ = sender.send(paths);
                 }
             }
         });
@@ -11247,77 +11447,78 @@ pub fn run(
                 register_global_actions(config.clone(), config_dir.clone(), cx);
                 cx.set_menus(app_menus());
                 let options = workspace_window_options(&config, None, cx);
-                let (sender, receiver) = mpsc::channel();
+                let (open_urls_tx, open_urls_rx) = mpsc::channel();
                 let launch_url_paths = {
                     let mut state = open_urls_state.lock().unwrap();
-                    match std::mem::replace(&mut *state, OpenUrlsState::Running(sender.clone())) {
+                    match std::mem::replace(&mut *state, OpenUrlsState::Running(open_urls_tx)) {
                         OpenUrlsState::BeforeWindow(paths) => paths,
                         OpenUrlsState::Running(_) => Vec::new(),
                     }
                 };
-                let (startup_inputs, explicit_launch) =
-                    resolve_startup_inputs(inputs, launch_url_paths, &config.files.startup);
-                if let Err(error) = cx.open_window(options, |window, cx| {
-                    cx.new(|cx| {
-                        Workspace::new_with_launch_and_channel(
-                            config,
-                            config_dir,
-                            WindowLaunch::Initial(startup_inputs),
-                            explicit_launch,
-                            (sender, receiver),
-                            window,
-                            cx,
-                        )
-                    })
-                }) {
+                let launch = if new_window {
+                    let mut combined = inputs;
+                    combined.extend(launch_url_paths.into_iter().map(InputSource::File));
+                    WindowLaunch::NewWindow {
+                        inputs: combined,
+                        recent: None,
+                        search_history: None,
+                        results_height: None,
+                        zoom_percent: None,
+                    }
+                } else {
+                    let (startup_inputs, explicit_launch) =
+                        resolve_startup_inputs(inputs, launch_url_paths, &config.files.startup);
+                    WindowLaunch::Initial {
+                        inputs: startup_inputs,
+                        explicit_launch,
+                    }
+                };
+                if let Err(error) = open_workspace_window(config, config_dir, launch, options, cx) {
                     eprintln!("Cannot open window: {error}");
                     cx.quit();
                     return;
                 }
-                match IpcServer::bind(ipc::default_endpoint_path()) {
+                let ipc_rx = match IpcServer::bind(ipc::default_endpoint_path()) {
                     Ok((server, ipc_rx)) => {
                         cx.set_global(IpcServerGuard { _server: server });
-                        cx.spawn(async move |cx| {
-                            loop {
-                                cx.background_executor()
-                                    .timer(Duration::from_millis(20))
-                                    .await;
-                                while let Ok(incoming) = ipc_rx.try_recv() {
-                                    cx.update(|cx| {
-                                        let target = cx
-                                            .windows()
-                                            .into_iter()
-                                            .filter_map(|win| win.downcast::<Workspace>())
-                                            .max_by_key(|ws| {
-                                                ws.update(cx, |_, window, _| {
-                                                    u8::from(window.is_window_active())
-                                                })
-                                                .unwrap_or(0)
-                                            });
-                                        if let Some(ws) = target {
-                                            let _ = ws.update(cx, |workspace, window, cx| {
-                                                workspace.handle_ipc_request(
-                                                    incoming.request,
-                                                    incoming.reply,
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        } else {
-                                            let _ = incoming.reply.send(IpcResponse::error(
-                                                "No active Nox workspace window",
-                                            ));
-                                        }
-                                    });
-                                }
-                            }
-                        })
-                        .detach();
+                        Some(ipc_rx)
                     }
                     Err(error) => {
                         eprintln!("nox: warning: IPC disabled ({error:#})");
+                        None
                     }
-                }
+                };
+                cx.spawn(async move |cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await;
+                        let mut pending_urls = Vec::new();
+                        while let Ok(paths) = open_urls_rx.try_recv() {
+                            pending_urls.extend(paths);
+                        }
+                        let mut pending_ipc = Vec::new();
+                        if let Some(rx) = &ipc_rx {
+                            while let Ok(incoming) = rx.try_recv() {
+                                pending_ipc.push(incoming);
+                            }
+                        }
+                        if pending_urls.is_empty() && pending_ipc.is_empty() {
+                            continue;
+                        }
+                        cx.update(|cx| {
+                            if !pending_urls.is_empty()
+                                && let Err(error) = open_paths_in_app(pending_urls, false, true, cx)
+                            {
+                                eprintln!("Cannot open files: {error}");
+                            }
+                            for incoming in pending_ipc {
+                                dispatch_ipc_request(incoming.request, incoming.reply, cx);
+                            }
+                        });
+                    }
+                })
+                .detach();
                 cx.activate(true);
             });
         })
@@ -23113,34 +23314,38 @@ mod tests {
         initial_session.save(&state_file).unwrap();
 
         // Simulate macOS delivering openURLs immediately after launch created the restored window.
-        let (sender, receiver) = mpsc::channel();
-        let (view, vcx) = cx.add_window_view(|window, cx| {
-            Workspace::new_with_channel(
+        let handle = cx.add_window(|window, cx| {
+            Workspace::new_with_launch(
                 config.clone(),
-                Vec::new(),
-                false,
-                (sender.clone(), receiver),
+                None,
+                WindowLaunch::Initial {
+                    inputs: Vec::new(),
+                    explicit_launch: false,
+                },
                 window,
                 cx,
             )
         });
-        vcx.run_until_parked();
-        view.read_with(vcx, |view, cx| {
-            assert_eq!(view.tabs.len(), 1);
-            assert_eq!(view.tabs[0].path, old_canon);
-            assert_eq!(view.input.read(cx).as_str(), "OLD_QUERY");
-        });
-
-        sender
-            .send(Message::OpenExternalPaths(vec![new1.clone(), new2.clone()]))
+        cx.run_until_parked();
+        handle
+            .read_with(cx, |view, cx| {
+                assert_eq!(view.tabs.len(), 1);
+                assert_eq!(view.tabs[0].path, old_canon);
+                assert_eq!(view.input.read(cx).as_str(), "OLD_QUERY");
+            })
             .unwrap();
-        view.update(vcx, |view, cx| view.tick(cx));
-        vcx.run_until_parked();
-        view.read_with(vcx, |view, cx| {
-            let paths: Vec<PathBuf> = view.tabs.iter().map(|tab| tab.path.clone()).collect();
-            assert_eq!(paths, vec![new1_canon.clone(), new2_canon.clone()]);
-            assert_eq!(view.input.read(cx).as_str(), "");
+
+        cx.update(|cx| {
+            open_paths_in_app(vec![new1.clone(), new2.clone()], false, true, cx).unwrap();
         });
+        cx.run_until_parked();
+        handle
+            .read_with(cx, |view, cx| {
+                let paths: Vec<PathBuf> = view.tabs.iter().map(|tab| tab.path.clone()).collect();
+                assert_eq!(paths, vec![new1_canon.clone(), new2_canon.clone()]);
+                assert_eq!(view.input.read(cx).as_str(), "");
+            })
+            .unwrap();
         let persisted = Session::load(&state_file, &config).unwrap();
         let persisted_paths: Vec<PathBuf> = persisted.tabs.into_iter().map(|t| t.path).collect();
         assert_eq!(
@@ -23149,40 +23354,49 @@ mod tests {
         );
 
         // A later external open appends to the running window instead of discarding open tabs.
-        sender
-            .send(Message::OpenExternalPaths(vec![extra.clone()]))
-            .unwrap();
-        view.update(vcx, |view, cx| view.tick(cx));
-        vcx.run_until_parked();
-        view.read_with(vcx, |view, _| {
-            let paths: Vec<PathBuf> = view.tabs.iter().map(|tab| tab.path.clone()).collect();
-            assert_eq!(paths, vec![new1_canon, new2_canon, extra_canon.clone()]);
+        cx.update(|cx| {
+            open_paths_in_app(vec![extra.clone()], false, true, cx).unwrap();
         });
+        cx.run_until_parked();
+        handle
+            .read_with(cx, |view, _| {
+                let paths: Vec<PathBuf> = view.tabs.iter().map(|tab| tab.path.clone()).collect();
+                assert_eq!(paths, vec![new1_canon, new2_canon, extra_canon.clone()]);
+            })
+            .unwrap();
 
         // Once the user interacts with a restored session, external opens append rather than replace.
         initial_session.save(&state_file).unwrap();
-        let (sender2, receiver2) = mpsc::channel();
-        let (interacted_view, vcx2) = cx.add_window_view(|window, cx| {
-            Workspace::new_with_channel(
+        let interacted = cx.add_window(|window, cx| {
+            Workspace::new_with_launch(
                 config.clone(),
-                Vec::new(),
-                false,
-                (sender2.clone(), receiver2),
+                None,
+                WindowLaunch::Initial {
+                    inputs: Vec::new(),
+                    explicit_launch: false,
+                },
                 window,
                 cx,
             )
         });
-        vcx2.run_until_parked();
-        interacted_view.update(vcx2, |view, cx| view.switch(0, cx));
-        sender2
-            .send(Message::OpenExternalPaths(vec![extra]))
+        cx.run_until_parked();
+        interacted
+            .update(cx, |view, window, cx| {
+                window.activate();
+                view.switch(0, cx);
+            })
             .unwrap();
-        interacted_view.update(vcx2, |view, cx| view.tick(cx));
-        vcx2.run_until_parked();
-        interacted_view.read_with(vcx2, |view, _| {
-            let paths: Vec<PathBuf> = view.tabs.iter().map(|tab| tab.path.clone()).collect();
-            assert_eq!(paths, vec![old_canon, extra_canon]);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            open_paths_in_app(vec![extra], false, true, cx).unwrap();
         });
+        cx.run_until_parked();
+        interacted
+            .read_with(cx, |view, _| {
+                let paths: Vec<PathBuf> = view.tabs.iter().map(|tab| tab.path.clone()).collect();
+                assert_eq!(paths, vec![old_canon, extra_canon]);
+            })
+            .unwrap();
     }
 
     #[test]
@@ -23317,7 +23531,10 @@ mod tests {
             Workspace::new_with_launch(
                 config.clone(),
                 None,
-                WindowLaunch::Initial(Vec::new()),
+                WindowLaunch::Initial {
+                    inputs: Vec::new(),
+                    explicit_launch: false,
+                },
                 window,
                 cx,
             )
@@ -29993,5 +30210,314 @@ mod tests {
             );
             assert_eq!(view.active_pane, Pane::Main);
         });
+    }
+
+    #[gpui::test]
+    fn opening_log_files_targets_last_focused_workspace_window_even_when_app_is_backgrounded(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let file_a = dir.path().join("a.log");
+        let file_b = dir.path().join("b.log");
+        let file_c = dir.path().join("c.log");
+        let file_d = dir.path().join("d.log");
+        let file_e = dir.path().join("e.log");
+        for path in [&file_a, &file_b, &file_c, &file_d, &file_e] {
+            std::fs::write(path, "INFO line\n").unwrap();
+        }
+        let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let canon_a = canon(&file_a);
+        let canon_b = canon(&file_b);
+        let canon_c = canon(&file_c);
+        let canon_d = canon(&file_d);
+        let canon_e = canon(&file_e);
+
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+            register_global_actions(config.clone(), None, cx);
+        });
+
+        let w1 = cx.add_window(|window, cx| {
+            Workspace::new(config.clone(), vec![file_a.clone()], window, cx)
+        });
+        let w2 = cx.add_window(|window, cx| {
+            Workspace::new(config.clone(), vec![file_b.clone()], window, cx)
+        });
+        cx.run_until_parked();
+
+        // Focus Window 1, then deactivate it (simulating Nox in the background while another app
+        // like Terminal or Finder opens a log file).
+        w1.update(cx, |_, window, _| window.activate()).unwrap();
+        cx.run_until_parked();
+        VisualTestContext::from_window(w1.into(), cx).deactivate_window();
+        cx.run_until_parked();
+        cx.read(|cx| assert!(cx.active_window().is_none()));
+
+        // Opening c.log via IPC adds it as a new tab to Window 1 (the last-focused window).
+        let (tx, rx) = mpsc::channel();
+        cx.update(|cx| {
+            dispatch_ipc_request(
+                IpcRequest::Open(nox::ipc::OpenRequest {
+                    paths: vec![file_c.display().to_string()],
+                    new_window: false,
+                    config_dir: None,
+                }),
+                tx,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            IpcResponse::Open(OpenResponse {
+                accepted: true,
+                tabs: Some(2),
+                reason: None,
+            })
+        );
+        w1.read_with(cx, |ws, _| {
+            let paths: Vec<PathBuf> = ws.tabs.iter().map(|tab| tab.path.clone()).collect();
+            assert_eq!(paths, vec![canon_a.clone(), canon_c.clone()]);
+            assert_eq!(ws.active, 1);
+        })
+        .unwrap();
+        w2.read_with(cx, |ws, _| {
+            let paths: Vec<PathBuf> = ws.tabs.iter().map(|tab| tab.path.clone()).collect();
+            assert_eq!(paths, vec![canon_b.clone()]);
+        })
+        .unwrap();
+
+        // Focus Window 2, then open Settings so a non-Workspace window is active.
+        w2.update(cx, |ws, window, cx| {
+            window.activate();
+            ws.open_settings(window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let settings_handle = cx
+            .read(|cx| {
+                cx.try_global::<SettingsWindowState>()
+                    .and_then(|s| s.handle)
+            })
+            .expect("settings window open");
+        settings_handle
+            .update(cx, |_, window, _| window.activate())
+            .unwrap();
+        cx.run_until_parked();
+
+        // An OS file open (on_open_urls path) adds d.log as a new tab to Window 2 (last-focused
+        // Workspace), not Window 1.
+        cx.update(|cx| {
+            open_paths_in_app(vec![file_d.clone()], false, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        w2.read_with(cx, |ws, _| {
+            let paths: Vec<PathBuf> = ws.tabs.iter().map(|tab| tab.path.clone()).collect();
+            assert_eq!(paths, vec![canon_b.clone(), canon_d.clone()]);
+            assert_eq!(ws.active, 1);
+        })
+        .unwrap();
+
+        // IPC state queries also follow the last-focused window even when backgrounded.
+        VisualTestContext::from_window(w2.into(), cx).deactivate_window();
+        cx.run_until_parked();
+        let (state_tx, state_rx) = mpsc::channel();
+        cx.update(|cx| dispatch_ipc_request(IpcRequest::State, state_tx, cx));
+        match state_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            IpcResponse::State(state) => {
+                assert_eq!(state.tabs.len(), 2);
+                assert_eq!(state.tabs[0].path, canon_b.display().to_string());
+                assert_eq!(state.tabs[1].path, canon_d.display().to_string());
+            }
+            other => panic!("Expected State response, got {other:?}"),
+        }
+
+        // Closing Window 2 falls back cleanly to Window 1 for subsequent file opens.
+        w2.update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            open_paths_in_app(vec![file_e.clone()], false, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        w1.read_with(cx, |ws, _| {
+            let paths: Vec<PathBuf> = ws.tabs.iter().map(|tab| tab.path.clone()).collect();
+            assert_eq!(
+                paths,
+                vec![canon_a.clone(), canon_c.clone(), canon_e.clone()]
+            );
+            assert_eq!(ws.active, 2);
+        })
+        .unwrap();
+
+        // Opening an already-open file switches to its existing tab instead of duplicating it.
+        cx.update(|cx| {
+            open_paths_in_app(vec![file_c], false, false, cx).unwrap();
+        });
+        cx.run_until_parked();
+        w1.read_with(cx, |ws, _| {
+            assert_eq!(ws.tabs.len(), 3);
+            assert_eq!(ws.active, 1);
+            assert_eq!(ws.tabs[1].path, canon_c);
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn ipc_open_honors_new_window_config_dir_and_spawns_window_when_no_workspace_exists(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_a = dir.path().join("cfg-a");
+        let cfg_b = dir.path().join("cfg-b");
+        let file_a = dir.path().join("a.log");
+        let file_b = dir.path().join("b.log");
+        let file_c = dir.path().join("c.log");
+        for path in [&file_a, &file_b, &file_c] {
+            std::fs::write(path, "INFO line\n").unwrap();
+        }
+        let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = true;
+        config.files.state_file = Some(dir.path().join("session.json").display().to_string());
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+            register_global_actions(config.clone(), Some(cfg_a.clone()), cx);
+        });
+
+        let w1 = cx.add_window(|window, cx| {
+            Workspace::new_with_config_dir(
+                config.clone(),
+                Some(cfg_a.clone()),
+                vec![file_a.clone()],
+                window,
+                cx,
+            )
+        });
+        w1.update(cx, |ws, window, _| {
+            ws.zoom_percent = 125;
+            ws.target_results_height = 333.0;
+            window.activate();
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Different config directory is rejected so the CLI can launch an isolated instance.
+        let (mismatch_tx, mismatch_rx) = mpsc::channel();
+        cx.update(|cx| {
+            dispatch_ipc_request(
+                IpcRequest::Open(nox::ipc::OpenRequest {
+                    paths: vec![file_b.display().to_string()],
+                    new_window: false,
+                    config_dir: Some(cfg_b.display().to_string()),
+                }),
+                mismatch_tx,
+                cx,
+            );
+        });
+        match mismatch_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            IpcResponse::Open(resp) => {
+                assert!(!resp.accepted);
+                assert!(resp.reason.is_some());
+            }
+            other => panic!("Expected Open response, got {other:?}"),
+        }
+        assert_eq!(cx.windows().len(), 1);
+
+        // Matching config directory with new_window=true opens a second Workspace window in-process.
+        let (new_win_tx, new_win_rx) = mpsc::channel();
+        cx.update(|cx| {
+            dispatch_ipc_request(
+                IpcRequest::Open(nox::ipc::OpenRequest {
+                    paths: vec![file_b.display().to_string()],
+                    new_window: true,
+                    config_dir: Some(cfg_a.display().to_string()),
+                }),
+                new_win_tx,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            new_win_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            IpcResponse::Open(OpenResponse {
+                accepted: true,
+                tabs: Some(1),
+                reason: None,
+            })
+        );
+        let workspaces: Vec<WindowHandle<Workspace>> = cx
+            .windows()
+            .into_iter()
+            .filter_map(|win| win.downcast::<Workspace>())
+            .collect();
+        assert_eq!(workspaces.len(), 2);
+        let w2 = workspaces
+            .into_iter()
+            .find(|&handle| handle != w1)
+            .expect("second workspace window");
+        w2.read_with(cx, |ws, _| {
+            assert_eq!(ws.tabs.len(), 1);
+            assert_eq!(ws.tabs[0].path, canon(&file_b));
+            assert_eq!(ws.zoom_percent, 125);
+            assert_eq!(ws.target_results_height, 333.0);
+        })
+        .unwrap();
+
+        // When only a utility window (About) remains open, opening a file creates a new Workspace.
+        cx.update(|cx| open_or_focus_about_window(config.clone(), None, cx));
+        cx.run_until_parked();
+        w1.update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        w2.update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            cx.windows()
+                .into_iter()
+                .filter_map(|win| win.downcast::<Workspace>())
+                .next()
+                .is_none()
+        );
+
+        let (recreate_tx, recreate_rx) = mpsc::channel();
+        cx.update(|cx| {
+            dispatch_ipc_request(
+                IpcRequest::Open(nox::ipc::OpenRequest {
+                    paths: vec![file_c.display().to_string()],
+                    new_window: false,
+                    config_dir: Some(cfg_a.display().to_string()),
+                }),
+                recreate_tx,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            recreate_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            IpcResponse::Open(OpenResponse {
+                accepted: true,
+                tabs: Some(1),
+                reason: None,
+            })
+        );
+        let recreated = cx
+            .windows()
+            .into_iter()
+            .find_map(|win| win.downcast::<Workspace>())
+            .expect("recreated workspace window");
+        recreated
+            .read_with(cx, |ws, _| {
+                assert_eq!(ws.tabs.len(), 1);
+                assert_eq!(ws.tabs[0].path, canon(&file_c));
+            })
+            .unwrap();
     }
 }

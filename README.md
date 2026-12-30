@@ -64,9 +64,9 @@ cargo run -- fixtures/demo.log
 Hover any toolbar icon to see its label and shortcut.
 
 ### Files & tabs
-- **Open logs** via the folder icon (`Cmd/Ctrl+O`), drag-and-drop, recent/favorites history, piped `stdin`, or by clicking the editable file path bar (`Cmd/Ctrl+Shift+O`, with `Tab` filename completion).
+- **Open logs** via the folder icon (`Cmd/Ctrl+O`), drag-and-drop, recent/favorites history, piped `stdin`, or by clicking the editable file path bar (`Cmd/Ctrl+Shift+O`, with `Tab` filename completion). Opening log files from the CLI or OS while Nox is already running adds them as new tabs in your last-focused window (use `nox -n` / `--new-window` to open a new window instead).
 - **Manage tabs** by clicking or pressing `Ctrl+Tab` / `Ctrl+Shift+Tab` to switch, `Ctrl+Shift+PgUp` / `PgDn` to reorder, middle-click or `×` to close, and `Cmd/Ctrl+Shift+T` to reopen the last closed tab.
-- **Open another window** with `Cmd/Ctrl+Shift+N`.
+- **Open another window** with `Cmd/Ctrl+Shift+N` (or `nox -n`).
 
 ### Searching & saved patterns
 - **Search**: Type a query and press `Enter`. Toggle **Regex**, **Match case**, **Whole words**, **Exclude matches**, and **Match highlighting** from the icons inside the search bar.
