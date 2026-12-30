@@ -75,7 +75,7 @@ Hover any toolbar icon to see its label and shortcut.
   - **Search history**: Past queries are remembered (up to 10 by default, configurable via `search.history_limit` or **Settings → Search**). Start typing or press `↓` in the search bar to open interactive fuzzy search history without pre-selecting a result—press `Enter` to search what you typed, or use `↑`/`↓` (or click) to pick a past query.
 - **Saved patterns**: Press `Cmd/Ctrl+P` (or open **Patterns**) and type to fuzzy-filter your presets.
   - Presets can apply ready-to-run queries, pre-select a placeholder for quick editing, or enter interactive VS Code–style **snippet mode** (`Tab` / `Shift+Tab` to step through `$1`, `$2`, `$0` placeholders).
-  - In regex mode, press `Cmd/Ctrl+Enter` (or click `+`) to append a pattern as an `|` alternative to your current search.
+  - In regex mode, press `Cmd/Ctrl+Enter` (or click `✓`) to append a pattern as an `|` alternative; the picker stays open with checked items so you can combine multiple patterns or click again to undo before closing.
 
 ### Navigating, selecting & bookmarking
 - **Move between panes**: Click any search result to jump the main pane to that line, and press `Tab` to switch focus between the main and results panes.
@@ -127,7 +127,7 @@ Hover any toolbar icon to see its label and shortcut.
 | Multi-line selection | `Alt+O` | Flip selection anchor between top and bottom |
 | Log navigation | `←` / `→`, `Cmd/Ctrl+←` | Scroll horizontally / reset horizontal scroll |
 | Tabs | `Ctrl+Shift+PgUp` / `PgDn` | Reorder current tab |
-| Patterns (Regex) | `Cmd/Ctrl+Enter` | Append pattern to current search with `\|` |
+| Patterns (Regex) | `Cmd/Ctrl+Enter` | Toggle appending pattern to current search with `\|` |
 | Snippet mode | `Tab` / `Shift+Tab`, `Escape` | Next / previous placeholder, exit snippet mode |
 | File path bar | `Tab`, `Enter` / `Cmd/Ctrl+Enter` | Autocomplete / open in current or new tab |
 | Settings window | `Escape` / `Cmd/Ctrl+,` | Close active popover or settings window |

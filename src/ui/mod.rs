@@ -781,6 +781,53 @@ impl StatusMessage {
     }
 }
 
+/// Tracks presets appended while the Saved Patterns dropdown remains open so each can be
+/// checked/unchecked and undone until the dropdown closes.
+#[derive(Clone, Debug, PartialEq)]
+struct PresetsAppendSession {
+    base_input: String,
+    base_options: SearchConfig,
+    appended_presets: Vec<usize>,
+    pending_history_query: Option<String>,
+}
+
+impl PresetsAppendSession {
+    fn new(base_input: String, base_options: SearchConfig) -> Self {
+        Self {
+            base_input,
+            base_options,
+            appended_presets: Vec::new(),
+            pending_history_query: None,
+        }
+    }
+
+    fn contains(&self, preset_index: usize) -> bool {
+        self.appended_presets.contains(&preset_index)
+    }
+
+    fn compose(&self, presets: &[config::Preset]) -> (String, bool, bool, bool) {
+        let mut pattern = self.base_input.clone();
+        let mut options = self.base_options.clone();
+        options.mode = SearchMode::Regex;
+        for &preset_idx in &self.appended_presets {
+            let Some(preset) = presets.get(preset_idx) else {
+                continue;
+            };
+            let appended = append_preset_to_regex(&pattern, &options, preset);
+            pattern = appended.pattern;
+            options.case_sensitive = appended.case_sensitive;
+            options.whole_word = appended.whole_word;
+            options.highlight_matches = appended.highlight_matches;
+        }
+        (
+            pattern,
+            options.case_sensitive,
+            options.whole_word,
+            options.highlight_matches,
+        )
+    }
+}
+
 pub struct Workspace {
     config: Config,
     config_dir: Option<PathBuf>,
@@ -816,6 +863,7 @@ pub struct Workspace {
     goto: Entity<EditableTextState>,
     show_goto: bool,
     show_presets: bool,
+    presets_append_session: Option<PresetsAppendSession>,
     preset_index: usize,
     presets_search: Entity<EditableTextState>,
     last_handled_presets_search_version: u16,
@@ -1197,6 +1245,7 @@ impl Workspace {
             goto: cx.new(|cx| EditableTextState::new(StringStorage::default(), cx)),
             show_goto: false,
             show_presets: false,
+            presets_append_session: None,
             preset_index: 0,
             presets_search,
             last_handled_presets_search_version,
@@ -1329,11 +1378,23 @@ impl Workspace {
         if !self.tabs.is_empty() && persisted_tabs.is_empty() {
             return;
         }
+        let mut search_history = self.search_history.clone();
+        if let Some(query) = self
+            .presets_append_session
+            .as_ref()
+            .and_then(|session| session.pending_history_query.as_deref())
+        {
+            search::record_search_history(
+                &mut search_history,
+                query,
+                self.config.search.history_limit,
+            );
+        }
         let session = Session {
             version: 1,
             active: persisted_active,
             recent: self.recent.clone(),
-            search_history: self.search_history.clone(),
+            search_history,
             results_height: Some(self.target_results_height.round()),
             zoom_percent: (self.zoom_percent != DEFAULT_ZOOM_PERCENT).then_some(self.zoom_percent),
             tabs: persisted_tabs,
@@ -1714,6 +1775,15 @@ impl Workspace {
     }
 
     fn start_search(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        self.start_search_with_history(index, true, cx)
+    }
+
+    fn start_search_with_history(
+        &mut self,
+        index: usize,
+        record_history: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let mut query_valid = true;
         if index == self.active {
             self.close_search_history();
@@ -1726,7 +1796,7 @@ impl Workspace {
                     .tabs
                     .get(index)
                     .is_some_and(|tab| search::compile(&query, &tab.options).is_ok());
-                if query_valid {
+                if query_valid && record_history {
                     search::record_search_history(
                         &mut self.search_history,
                         &query,
@@ -2449,9 +2519,17 @@ impl Workspace {
         let mut marks_dirty = false;
 
         if let Some(query) = &req.query {
+            self.clear_presets_append_session(false);
             self.set_search_input_silently(query, None, cx);
             self.tabs[tab_index].query = query.clone();
             search_dirty = true;
+        }
+        if req.mode.is_some()
+            || req.case_sensitive.is_some()
+            || req.whole_word.is_some()
+            || req.highlight_matches.is_some()
+        {
+            self.clear_presets_append_session(false);
         }
 
         {
@@ -2640,6 +2718,7 @@ impl Workspace {
             }
             TabAction::Clear => {
                 if idx == self.active {
+                    self.clear_presets_append_session(false);
                     self.set_search_input_silently("", None, cx);
                     self.set_line_range_inputs_silently("", "", cx);
                     self.clear_line_range_status();
@@ -2754,6 +2833,7 @@ impl Workspace {
         let prev_include_bookmarks = self.config.viewer.include_bookmarks;
         let prev_title = self.config.window.title.clone();
         let prev_metrics = self.zoom_metrics();
+        let presets_changed = self.config.search.presets != config.search.presets;
 
         self.config = config;
 
@@ -2775,6 +2855,12 @@ impl Workspace {
                     }
                 }
                 ConfigSection::Search => {
+                    if presets_changed {
+                        self.clear_presets_append_session(true);
+                        if self.config.search.presets.is_empty() {
+                            self.dismiss_presets(cx);
+                        }
+                    }
                     self.refresh_filtered_presets(false, cx);
                     self.search_history
                         .truncate(self.config.search.history_limit);
@@ -4283,6 +4369,9 @@ impl Workspace {
                 } else {
                     false
                 };
+                if command != Command::ToggleInvert {
+                    self.clear_presets_append_session(true);
+                }
                 if should_search {
                     self.start_search(self.active, cx);
                 }
@@ -4291,6 +4380,7 @@ impl Workspace {
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     tab.options.highlight_matches = !tab.options.highlight_matches;
                 }
+                self.clear_presets_append_session(true);
             }
             Command::CloseTab => {
                 let index = self.active;
@@ -5042,7 +5132,47 @@ impl Workspace {
         cx.notify();
     }
 
+    fn is_preset_appended_in_session(&self, index: usize) -> bool {
+        self.show_presets
+            && self
+                .presets_append_session
+                .as_ref()
+                .is_some_and(|session| session.contains(index))
+    }
+
+    fn commit_presets_append_history(&mut self) {
+        if let Some(query) = self
+            .presets_append_session
+            .as_mut()
+            .and_then(|session| session.pending_history_query.take())
+        {
+            search::record_search_history(
+                &mut self.search_history,
+                &query,
+                self.config.search.history_limit,
+            );
+        }
+    }
+
+    fn clear_presets_append_session(&mut self, commit_history: bool) {
+        if commit_history {
+            self.commit_presets_append_history();
+        }
+        self.presets_append_session = None;
+    }
+
+    fn select_filtered_preset_row(&mut self, preset_index: usize) {
+        if let Some(row_index) = self
+            .filtered_presets
+            .iter()
+            .position(|matched| matched.index == preset_index)
+        {
+            self.preset_index = row_index;
+        }
+    }
+
     fn dismiss_presets(&mut self, cx: &mut Context<Self>) {
+        self.clear_presets_append_session(true);
         if !self.show_presets && self.presets_search.read(cx).as_str().is_empty() {
             return;
         }
@@ -5073,6 +5203,7 @@ impl Workspace {
             self.close_search_history();
             self.dismiss_path_editing(cx);
             self.show_presets = true;
+            self.presets_append_session = None;
             self.set_presets_search_silently("", cx);
             self.refresh_filtered_presets(true, cx);
             self.presets_search
@@ -5604,6 +5735,7 @@ impl Workspace {
         if version == self.last_handled_input_version {
             return;
         }
+        self.clear_presets_append_session(false);
         if self.snippet_session.is_none() {
             self.last_handled_input_version = version;
             if self.search_input_focused(window, cx) {
@@ -5848,6 +5980,7 @@ impl Workspace {
             preset.whole_word.apply_to(&mut tab.options.whole_word);
         }
         self.show_goto = false;
+        self.clear_presets_append_session(false);
         self.dismiss_presets(cx);
         self.preset_index = index;
         if let Some(raw_snippet) = preset.snippet.as_deref() {
@@ -5884,11 +6017,83 @@ impl Workspace {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn apply_presets_append_session_state(
+        &mut self,
+        pattern: String,
+        case_sensitive: bool,
+        whole_word: bool,
+        highlight_matches: bool,
+        focus_preset_index: usize,
+        emptied: bool,
+        warning: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.options.case_sensitive = case_sensitive;
+            tab.options.whole_word = whole_word;
+            tab.options.highlight_matches = highlight_matches;
+        }
+        self.show_goto = false;
+        self.close_search_history();
+        self.exit_snippet_mode();
+        if let Some(warning) = warning {
+            self.status = Some(StatusMessage::warning(warning));
+        }
+        self.set_search_input_silently(&pattern, None, cx);
+        self.start_search_with_history(self.active, false, cx);
+        if emptied {
+            self.presets_append_session = None;
+        } else {
+            let recordable = !pattern.is_empty()
+                && self.tabs.get(self.active).is_some_and(|tab| {
+                    tab.query == pattern && search::compile(&pattern, &tab.options).is_ok()
+                });
+            if let Some(session) = self.presets_append_session.as_mut() {
+                session.pending_history_query = recordable.then_some(pattern);
+            }
+        }
+        self.select_filtered_preset_row(focus_preset_index);
+        self.presets_search
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+        cx.notify();
+    }
+
     fn append_preset(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
         if tab.options.mode != SearchMode::Regex {
+            return;
+        }
+        if self.show_presets
+            && let Some(pos) = self.presets_append_session.as_ref().and_then(|session| {
+                session
+                    .appended_presets
+                    .iter()
+                    .position(|&idx| idx == index)
+            })
+        {
+            let (pattern, case_sensitive, whole_word, highlight_matches, emptied) = {
+                let session = self.presets_append_session.as_mut().unwrap();
+                session.appended_presets.remove(pos);
+                let (pattern, cs, ww, hm) = session.compose(&self.config.search.presets);
+                (pattern, cs, ww, hm, session.appended_presets.is_empty())
+            };
+            self.apply_presets_append_session_state(
+                pattern,
+                case_sensitive,
+                whole_word,
+                highlight_matches,
+                index,
+                emptied,
+                None,
+                window,
+                cx,
+            );
             return;
         }
         let Some(preset) = self.config.search.presets.get(index).cloned() else {
@@ -5900,7 +6105,14 @@ impl Workspace {
                     "Preset {:?} has an empty snippet",
                     preset.name
                 )));
-                self.dismiss_presets(cx);
+                cx.notify();
+                return;
+            }
+            if let Err(error) = ParsedSnippet::parse(raw_snippet) {
+                self.status = Some(StatusMessage::error(format!(
+                    "Invalid snippet preset {:?}: {error}",
+                    preset.name
+                )));
                 cx.notify();
                 return;
             }
@@ -5909,20 +6121,48 @@ impl Workspace {
                 "Preset {:?} has an empty pattern",
                 preset.name
             )));
-            self.dismiss_presets(cx);
             cx.notify();
             return;
         }
         let active_options = tab.options.clone();
-        self.exit_snippet_mode();
         let existing = self.input.read(cx).as_str().to_owned();
         let appended = append_preset_to_regex(&existing, &active_options, &preset);
+        let is_interactive_append = match &appended.snippet {
+            Some(
+                SnippetInstantiation::Interactive(_) | SnippetInstantiation::FinalCursorOnly { .. },
+            ) => true,
+            Some(SnippetInstantiation::Plain { .. }) => false,
+            None => preset.select_text.is_some(),
+        };
+        if self.show_presets && !is_interactive_append {
+            let (pattern, case_sensitive, whole_word, highlight_matches) = {
+                let session = self
+                    .presets_append_session
+                    .get_or_insert_with(|| PresetsAppendSession::new(existing, active_options));
+                session.appended_presets.push(index);
+                session.compose(&self.config.search.presets)
+            };
+            self.apply_presets_append_session_state(
+                pattern,
+                case_sensitive,
+                whole_word,
+                highlight_matches,
+                index,
+                false,
+                preset.select_text_warning(),
+                window,
+                cx,
+            );
+            return;
+        }
+        self.exit_snippet_mode();
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.options.case_sensitive = appended.case_sensitive;
             tab.options.whole_word = appended.whole_word;
             tab.options.highlight_matches = appended.highlight_matches;
         }
         self.show_goto = false;
+        self.clear_presets_append_session(false);
         self.dismiss_presets(cx);
         self.preset_index = index;
         if let Some(instantiation) = appended.snippet {
@@ -8675,11 +8915,41 @@ impl Workspace {
                                                     .child(mode_label),
                                             )
                                             .when(regex_mode, |el| {
+                                                let is_appended =
+                                                    self.is_preset_appended_in_session(preset_index);
                                                 let append_tip_theme = t.clone();
                                                 let append_tip_shortcut = append_shortcut.clone();
-                                                let append_hover_bg = t.accent_subtle;
-                                                let append_hover_border = t.accent_border;
-                                                let append_hover_fg = t.accent;
+                                                let append_tip_label = if is_appended {
+                                                    "Remove from search"
+                                                } else {
+                                                    "Append to search (|)"
+                                                };
+                                                let (
+                                                    btn_bg,
+                                                    btn_border,
+                                                    icon_fg,
+                                                    hover_bg,
+                                                    hover_border,
+                                                    hover_fg,
+                                                ) = if is_appended {
+                                                    (
+                                                        t.accent,
+                                                        t.accent,
+                                                        t.on_accent,
+                                                        t.accent.opacity(0.88),
+                                                        t.accent,
+                                                        t.on_accent,
+                                                    )
+                                                } else {
+                                                    (
+                                                        t.background,
+                                                        t.border,
+                                                        t.muted,
+                                                        t.accent_subtle,
+                                                        t.accent_border,
+                                                        t.accent,
+                                                    )
+                                                };
                                                 let append_group = SharedString::from(format!(
                                                     "preset-append-{preset_index}"
                                                 ));
@@ -8693,32 +8963,45 @@ impl Workspace {
                                                         .size(px(20.))
                                                         .rounded_sm()
                                                         .border_1()
-                                                        .border_color(t.border)
-                                                        .bg(t.background)
+                                                        .border_color(btn_border)
+                                                        .bg(btn_bg)
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
                                                         .cursor_pointer()
                                                         .hover(move |s| {
-                                                            s.bg(append_hover_bg)
-                                                                .border_color(append_hover_border)
+                                                            s.bg(hover_bg)
+                                                                .border_color(hover_border)
                                                         })
                                                         .child(
-                                                            Icon::Plus
-                                                                .element(px(11.), t.muted)
-                                                                .group_hover(
-                                                                    append_group,
-                                                                    move |s| {
-                                                                        s.text_color(
-                                                                            append_hover_fg,
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .when(is_appended, |el| {
+                                                                    el.debug_selector(move || {
+                                                                        format!(
+                                                                            "preset-append-checked-{preset_index}"
                                                                         )
-                                                                    },
+                                                                    })
+                                                                })
+                                                                .child(
+                                                                    Icon::Check
+                                                                        .element(px(11.), icon_fg)
+                                                                        .group_hover(
+                                                                            append_group,
+                                                                            move |s| {
+                                                                                s.text_color(
+                                                                                    hover_fg,
+                                                                                )
+                                                                            },
+                                                                        ),
                                                                 ),
                                                         )
                                                         .tooltip_show_delay(TOOLTIP_DELAY)
                                                         .tooltip(move |_window, cx| {
                                                             Tooltip::view(
-                                                                "Append to search (|)",
+                                                                append_tip_label,
                                                                 append_tip_shortcut.clone(),
                                                                 append_tip_theme.clone(),
                                                                 cx,
@@ -8824,9 +9107,9 @@ impl Workspace {
                                 .text_color(t.muted)
                                 .child(if regex_mode {
                                     if let Some(shortcut) = &append_shortcut {
-                                        SharedString::from(format!("↑↓ ↵ · {shortcut} +"))
+                                        SharedString::from(format!("↑↓ ↵ · {shortcut} ✓"))
                                     } else {
-                                        SharedString::from("↑↓ ↵ · +")
+                                        SharedString::from("↑↓ ↵ · ✓")
                                     }
                                 } else {
                                     SharedString::from("↑↓ ↵")
@@ -20523,7 +20806,8 @@ mod tests {
 
         // 2. Switch to Regex mode with active search "INFO" and highlight_matches = true.
         //    Inline `+` buttons are now rendered, and secondary-enter appends "ERROR|FATAL",
-        //    runs the search immediately, closes dropdown, focuses log, and keeps highlight_matches = true.
+        //    runs the search immediately, keeps the pattern window open with item 0 checked,
+        //    keeps focus in the pattern filter input, and keeps highlight_matches = true.
         view.update_in(cx, |view, window, cx| {
             view.close_presets(window, cx);
             view.tabs[0].options.mode = SearchMode::Regex;
@@ -20534,11 +20818,14 @@ mod tests {
         cx.simulate_keystrokes(presets_key);
         cx.run_until_parked();
         assert!(cx.debug_bounds("preset-append-0").is_some());
+        assert!(cx.debug_bounds("preset-append-checked-0").is_none());
         assert!(cx.debug_bounds("presets-header-hint").is_some());
         cx.simulate_keystrokes(append_key);
         cx.run_until_parked();
+        assert!(cx.debug_bounds("preset-append-checked-0").is_some());
         view.update_in(cx, |view, window, cx| {
-            assert!(!view.show_presets);
+            assert!(view.show_presets);
+            assert!(view.presets_search_focused(window, cx));
             assert_eq!(view.input.read(cx).as_str(), "INFO|ERROR|FATAL");
             assert_eq!(view.tabs[0].query, "INFO|ERROR|FATAL");
             assert_eq!(view.tabs[0].results.matches, vec![0, 1, 4]);
@@ -20547,23 +20834,22 @@ mod tests {
                 view.tabs[0].options.highlight_matches,
                 "appending to non-empty search must preserve existing highlight_matches"
             );
-            assert!(view.focus.is_focused(window));
         });
 
-        // 3. Clicking the inline `+` button on a Literal preset escapes regex metacharacters
-        //    and appends it without triggering apply_preset.
-        cx.simulate_keystrokes(presets_key);
-        cx.run_until_parked();
+        // 3. Clicking the inline `+` button on a Literal preset while the pattern window stays open
+        //    escapes regex metacharacters, appends it, and marks it checked without triggering apply_preset.
         let plus_pos = cx
             .debug_bounds("preset-append-1")
             .expect("inline append button for literal preset")
             .center();
         cx.simulate_click(plus_pos, Modifiers::none());
         cx.run_until_parked();
+        assert!(cx.debug_bounds("preset-append-checked-0").is_some());
+        assert!(cx.debug_bounds("preset-append-checked-1").is_some());
         let escaped_special = regex::escape(literal_special);
         let expected_after_plus = format!("INFO|ERROR|FATAL|{escaped_special}");
         view.read_with(cx, |view, cx| {
-            assert!(!view.show_presets);
+            assert!(view.show_presets);
             assert_eq!(view.input.read(cx).as_str(), expected_after_plus);
             assert_eq!(view.tabs[0].query, expected_after_plus);
             assert_eq!(view.tabs[0].results.matches, vec![0, 1, 2, 4]);
@@ -20571,24 +20857,31 @@ mod tests {
             assert!(view.tabs[0].options.highlight_matches);
         });
 
-        // 4. Secondary+Click on a preset row appends it cleanly.
-        cx.simulate_keystrokes(presets_key);
-        cx.run_until_parked();
+        // 4. Secondary+Click on a preset row appends it cleanly while keeping the window open;
+        //    pressing Escape closes the pattern window and restores focus to the log pane.
         let item2_bounds = cx.debug_bounds("preset-item-2").expect("preset item 2");
         // Click near the left side of the row (away from the inline `+` button).
         let row_click = point(item2_bounds.origin.x + px(24.), item2_bounds.center().y);
         cx.simulate_click(row_click, Modifiers::secondary_key());
         cx.run_until_parked();
+        assert!(cx.debug_bounds("preset-append-checked-2").is_some());
         let expected_after_sec_click = format!("{expected_after_plus}|DEBUG");
         view.read_with(cx, |view, cx| {
-            assert!(!view.show_presets);
+            assert!(view.show_presets);
             assert_eq!(view.input.read(cx).as_str(), expected_after_sec_click);
             assert_eq!(view.tabs[0].query, expected_after_sec_click);
             assert_eq!(view.tabs[0].results.matches, vec![0, 1, 2, 3, 4]);
         });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, _cx| {
+            assert!(!view.show_presets);
+            assert!(view.focus.is_focused(window));
+            assert_eq!(view.tabs[0].query, expected_after_sec_click);
+        });
 
         // 5. Appending into an empty search box inserts without leading `|`, still escapes
-        //    literal presets, keeps Regex mode, and adopts the preset's highlight_match.
+        //    literal presets, keeps Regex mode, keeps the window open & checked, and adopts highlight_match.
         view.update(cx, |view, cx| {
             view.input.update(cx, |input, cx| input.emplace("", cx));
             view.tabs[0].options.highlight_matches = true;
@@ -20601,8 +20894,9 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_keystrokes(append_key);
         cx.run_until_parked();
+        assert!(cx.debug_bounds("preset-append-checked-1").is_some());
         view.read_with(cx, |view, cx| {
-            assert!(!view.show_presets);
+            assert!(view.show_presets);
             assert_eq!(view.input.read(cx).as_str(), escaped_special);
             assert_eq!(view.tabs[0].query, escaped_special);
             assert_eq!(view.tabs[0].results.matches, vec![2]);
@@ -20612,6 +20906,8 @@ mod tests {
                 "appending into empty search should adopt preset highlight_match"
             );
         });
+        view.update_in(cx, |view, window, cx| view.close_presets(window, cx));
+        cx.run_until_parked();
 
         // 6. Escaped trailing pipe (`a\|`) gets a separator (`a\||DEBUG`), whereas unescaped
         //    trailing pipe (`ERROR|`) does not produce `||`.
@@ -20857,11 +21153,13 @@ mod tests {
         cx.simulate_keystrokes("alt-enter");
         cx.run_until_parked();
         view.read_with(cx, |view, cx| {
+            assert!(view.show_presets);
             assert_eq!(view.input.read(cx).as_str(), "INFO|error|fatal|panic");
         });
 
         // In Literal mode, `Presets` (ApplyPreset) wins.
         view.update_in(cx, |view, window, cx| {
+            view.close_presets(window, cx);
             view.tabs[0].options.mode = SearchMode::Literal;
             view.input.update(cx, |input, cx| input.emplace("INFO", cx));
             view.toggle_presets(window, cx);
@@ -20870,8 +21168,411 @@ mod tests {
         cx.simulate_keystrokes("alt-enter");
         cx.run_until_parked();
         view.read_with(cx, |view, cx| {
+            assert!(!view.show_presets);
             assert_eq!(view.input.read(cx).as_str(), "error|fatal|panic");
         });
+    }
+
+    #[gpui::test]
+    fn pattern_window_plus_toggles_checked_state_and_allows_undo_only_while_open(
+        cx: &mut TestAppContext,
+    ) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        config.search.presets = vec![
+            config::Preset {
+                name: "Errors".into(),
+                pattern: Some("ERROR|FATAL".into()),
+                snippet: None,
+                mode: SearchMode::Regex,
+                highlight_match: false,
+                match_case: PresetToggle::Leave,
+                whole_word: PresetToggle::Leave,
+                select_text: None,
+            },
+            config::Preset {
+                name: "Warnings".into(),
+                pattern: Some("warn".into()),
+                snippet: None,
+                mode: SearchMode::Literal,
+                highlight_match: true,
+                match_case: PresetToggle::Off,
+                whole_word: PresetToggle::Off,
+                select_text: None,
+            },
+            config::Preset {
+                name: "ExactDebug".into(),
+                pattern: Some("DEBUG".into()),
+                snippet: None,
+                mode: SearchMode::Literal,
+                highlight_match: false,
+                match_case: PresetToggle::On,
+                whole_word: PresetToggle::On,
+                select_text: None,
+            },
+            config::Preset {
+                name: "PortSelect".into(),
+                pattern: Some("port=PORT_NUM".into()),
+                snippet: None,
+                mode: SearchMode::Regex,
+                highlight_match: true,
+                match_case: PresetToggle::Leave,
+                whole_word: PresetToggle::Leave,
+                select_text: Some("PORT_NUM".into()),
+            },
+            config::Preset {
+                name: "Empty".into(),
+                pattern: Some(String::new()),
+                snippet: None,
+                mode: SearchMode::Literal,
+                highlight_match: true,
+                match_case: PresetToggle::Leave,
+                whole_word: PresetToggle::Leave,
+                select_text: None,
+            },
+        ];
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pattern-toggle-state.log");
+        std::fs::write(
+            &path,
+            concat!(
+                "INFO boot\n",     // 0
+                "INFORMATION x\n", // 1
+                "ERROR fail\n",    // 2
+                "WARNING disk\n",  // 3
+                "DEBUG trace\n",   // 4
+                "debug lower\n",   // 5
+                "port=8080 ok\n",  // 6
+            ),
+        )
+        .unwrap();
+        let log = Arc::new(LogFile::open(&path, &AtomicBool::new(false)).unwrap());
+        let (view, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(config, vec![path], window, cx));
+        view.update(cx, |view, cx| {
+            view.tabs[0].log = Some(log);
+            view.tabs[0].options.mode = SearchMode::Regex;
+            view.tabs[0].options.case_sensitive = false;
+            view.tabs[0].options.whole_word = true;
+            view.tabs[0].options.highlight_matches = true;
+            view.set_search_input_silently("INFO", None, cx);
+            view.start_search(0, cx);
+        });
+        cx.run_until_parked();
+
+        let (presets_key, append_key) = if cfg!(target_os = "macos") {
+            ("cmd-p", "cmd-enter")
+        } else {
+            ("ctrl-p", "ctrl-enter")
+        };
+        let click_plus = |selector: &'static str, cx: &mut VisualTestContext| {
+            let pos = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} bounds expected"))
+                .center();
+            cx.simulate_click(pos, Modifiers::none());
+            cx.run_until_parked();
+        };
+
+        // 1. Open pattern window: nothing is checked initially.
+        cx.simulate_keystrokes(presets_key);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("preset-append-checked-0").is_none());
+        assert!(cx.debug_bounds("preset-append-checked-1").is_none());
+
+        // 2. Click `+` on Errors (0) and Warnings (1): window stays open, both are checked,
+        //    lifting `\b(?:...)\b` applies when Warnings turns whole_word off, and search history
+        //    is not polluted with intermediate clicks.
+        click_plus("preset-append-0", cx);
+        assert!(cx.debug_bounds("preset-append-checked-0").is_some());
+        assert!(cx.debug_bounds("preset-append-checked-1").is_none());
+        view.read_with(cx, |view, cx| {
+            assert!(view.show_presets);
+            assert_eq!(view.input.read(cx).as_str(), "INFO|ERROR|FATAL");
+            assert!(view.tabs[0].options.whole_word);
+            assert_eq!(view.tabs[0].results.matches, vec![0, 2]);
+            assert_eq!(view.search_history, vec!["INFO"]);
+        });
+
+        click_plus("preset-append-1", cx);
+        assert!(cx.debug_bounds("preset-append-checked-0").is_some());
+        assert!(cx.debug_bounds("preset-append-checked-1").is_some());
+        view.read_with(cx, |view, cx| {
+            assert!(view.show_presets);
+            assert_eq!(
+                view.input.read(cx).as_str(),
+                r"\b(?:INFO|ERROR|FATAL)\b|warn"
+            );
+            assert!(!view.tabs[0].options.whole_word);
+            assert_eq!(view.tabs[0].results.matches, vec![0, 2, 3]);
+            assert_eq!(view.search_history, vec!["INFO"]);
+        });
+
+        // 3. Re-click Errors (0) out of order: unchecks Errors while preserving Warnings cleanly.
+        click_plus("preset-append-0", cx);
+        assert!(cx.debug_bounds("preset-append-checked-0").is_none());
+        assert!(cx.debug_bounds("preset-append-checked-1").is_some());
+        view.read_with(cx, |view, cx| {
+            assert!(view.show_presets);
+            assert_eq!(view.input.read(cx).as_str(), r"\b(?:INFO)\b|warn");
+            assert!(!view.tabs[0].options.whole_word);
+            assert_eq!(view.tabs[0].results.matches, vec![0, 3]);
+        });
+
+        // 4. Re-click Warnings (1): unchecks last item, restoring baseline input and whole_word = true.
+        click_plus("preset-append-1", cx);
+        assert!(cx.debug_bounds("preset-append-checked-0").is_none());
+        assert!(cx.debug_bounds("preset-append-checked-1").is_none());
+        view.read_with(cx, |view, cx| {
+            assert!(view.show_presets);
+            assert_eq!(view.input.read(cx).as_str(), "INFO");
+            assert!(view.tabs[0].options.whole_word);
+            assert_eq!(view.tabs[0].results.matches, vec![0]);
+            assert!(view.presets_append_session.is_none());
+            assert_eq!(view.search_history, vec!["INFO"]);
+        });
+
+        // 5. Clicking `+` on an empty preset warns while keeping the window open and unchecked.
+        view.update(cx, |view, cx| {
+            view.presets_scroll.scroll_to_item(4);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        click_plus("preset-append-4", cx);
+        assert!(cx.debug_bounds("preset-append-checked-4").is_none());
+        view.read_with(cx, |view, cx| {
+            assert!(view.show_presets);
+            assert_eq!(view.input.read(cx).as_str(), "INFO");
+            assert!(
+                view.status
+                    .as_ref()
+                    .is_some_and(|status| status.tone == StatusTone::Warning)
+            );
+        });
+        view.update(cx, |view, cx| {
+            view.presets_scroll.scroll_to_item(0);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // 6. Check Errors (0), filter for "warn", and check Warnings (1) while filtered:
+        //    filter stays active, row index stays in bounds, and clearing filter shows both checked.
+        click_plus("preset-append-0", cx);
+        cx.simulate_input("warn");
+        cx.run_until_parked();
+        click_plus("preset-append-1", cx);
+        assert!(cx.debug_bounds("preset-append-checked-1").is_some());
+        view.read_with(cx, |view, cx| {
+            assert!(view.show_presets);
+            assert_eq!(view.presets_search.read(cx).as_str(), "warn");
+            assert_eq!(view.preset_index, 0);
+            assert_eq!(
+                view.input.read(cx).as_str(),
+                r"\b(?:INFO|ERROR|FATAL)\b|warn"
+            );
+        });
+        view.update_in(cx, |view, window, cx| view.clear_presets_search(window, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("preset-append-checked-0").is_some());
+        assert!(cx.debug_bounds("preset-append-checked-1").is_some());
+
+        // 7. Exit pattern window (Escape): final combined query is committed to search history
+        //    and undo state is cleared. Re-opening shows nothing checked and cannot undo earlier appends.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(!view.show_presets);
+            assert!(view.presets_append_session.is_none());
+            assert_eq!(
+                view.search_history,
+                vec![r"\b(?:INFO|ERROR|FATAL)\b|warn", "INFO"]
+            );
+        });
+
+        cx.simulate_keystrokes(presets_key);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("preset-append-checked-0").is_none());
+        assert!(cx.debug_bounds("preset-append-checked-1").is_none());
+        // Clicking `+` on Errors now starts a fresh session from the committed query;
+        // re-clicking only undoes this newly added copy and cannot undo the previous session.
+        click_plus("preset-append-0", cx);
+        assert!(cx.debug_bounds("preset-append-checked-0").is_some());
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.input.read(cx).as_str(),
+                r"\b(?:INFO|ERROR|FATAL)\b|warn|ERROR|FATAL"
+            );
+        });
+        click_plus("preset-append-0", cx);
+        assert!(cx.debug_bounds("preset-append-checked-0").is_none());
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.input.read(cx).as_str(),
+                r"\b(?:INFO|ERROR|FATAL)\b|warn"
+            );
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+
+        // 8. Empty baseline: checking a preset adopts its options, and unchecking restores
+        //    empty input, original options, cleared matches, and untouched search history.
+        let history_before_empty_toggle = view.read_with(cx, |view, _| view.search_history.clone());
+        view.update(cx, |view, cx| {
+            view.tabs[0].options.case_sensitive = false;
+            view.tabs[0].options.whole_word = false;
+            view.tabs[0].options.highlight_matches = true;
+            view.set_search_input_silently("", None, cx);
+            view.start_search(0, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(presets_key);
+        cx.run_until_parked();
+        click_plus("preset-append-2", cx);
+        assert!(cx.debug_bounds("preset-append-checked-2").is_some());
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.input.read(cx).as_str(), "DEBUG");
+            assert!(view.tabs[0].options.case_sensitive);
+            assert!(view.tabs[0].options.whole_word);
+            assert!(!view.tabs[0].options.highlight_matches);
+            assert_eq!(view.tabs[0].results.matches, vec![4]);
+        });
+        click_plus("preset-append-2", cx);
+        assert!(cx.debug_bounds("preset-append-checked-2").is_none());
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.input.read(cx).as_str(), "");
+            assert!(!view.tabs[0].options.case_sensitive);
+            assert!(!view.tabs[0].options.whole_word);
+            assert!(view.tabs[0].options.highlight_matches);
+            assert!(view.tabs[0].results.matches.is_empty());
+            assert_eq!(view.search_history, history_before_empty_toggle);
+        });
+
+        // 9. Clicking outside the pattern window closes it and clears undo state;
+        //    clicking a preset row normally (`apply_preset`) discards toggle history;
+        //    clicking `+` on a `select_text` preset after a plain toggle commits and hands off to search.
+        click_plus("preset-append-0", cx);
+        assert!(cx.debug_bounds("preset-append-checked-0").is_some());
+        let search_box = cx.debug_bounds("search-box").expect("search box bounds");
+        cx.simulate_click(search_box.center(), Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(!view.show_presets);
+            assert!(view.presets_append_session.is_none());
+        });
+
+        cx.simulate_keystrokes(presets_key);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("preset-append-checked-0").is_none());
+        click_plus("preset-append-1", cx);
+        let item2_bounds = cx.debug_bounds("preset-item-2").expect("preset item 2");
+        cx.simulate_click(
+            point(item2_bounds.origin.x + px(24.), item2_bounds.center().y),
+            Modifiers::none(),
+        );
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(!view.show_presets);
+            assert!(view.presets_append_session.is_none());
+            assert_eq!(view.input.read(cx).as_str(), "DEBUG");
+            assert_eq!(view.search_history[0], "DEBUG");
+            assert!(
+                !view.search_history.contains(&"ERROR|FATAL|warn".to_owned()),
+                "discarded intermediate toggle query must not enter search history"
+            );
+        });
+
+        view.update(cx, |view, cx| {
+            view.tabs[0].options.mode = SearchMode::Regex;
+            view.tabs[0].options.case_sensitive = false;
+            view.tabs[0].options.whole_word = false;
+            view.set_search_input_silently("INFO", None, cx);
+            view.start_search(0, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(presets_key);
+        cx.run_until_parked();
+        click_plus("preset-append-0", cx);
+        assert!(cx.debug_bounds("preset-append-checked-0").is_some());
+        click_plus("preset-append-3", cx);
+        view.update_in(cx, |view, window, cx| {
+            assert!(!view.show_presets);
+            assert!(view.presets_append_session.is_none());
+            assert!(view.input.read(cx).focus_handle(cx).is_focused(window));
+            assert_eq!(
+                view.input.read(cx).as_str(),
+                "INFO|ERROR|FATAL|port=PORT_NUM"
+            );
+        });
+        cx.simulate_input("8080");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs[0].query, "INFO|ERROR|FATAL|port=8080");
+            assert_eq!(view.tabs[0].results.matches, vec![0, 1, 2, 6]);
+        });
+
+        // 10. Keyboard `Cmd/Ctrl+Enter` and `Secondary+Click` both toggle on/off while open,
+        //     and closing via the Patterns trigger button clears undo state.
+        view.update(cx, |view, cx| {
+            view.set_search_input_silently("INFO", None, cx);
+            view.start_search(0, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(presets_key);
+        cx.run_until_parked();
+        cx.simulate_keystrokes(append_key);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("preset-append-checked-0").is_some());
+        view.read_with(cx, |view, cx| {
+            assert!(view.show_presets);
+            assert_eq!(view.input.read(cx).as_str(), "INFO|ERROR|FATAL");
+        });
+        cx.simulate_keystrokes(append_key);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("preset-append-checked-0").is_none());
+        view.read_with(cx, |view, cx| {
+            assert!(view.show_presets);
+            assert_eq!(view.input.read(cx).as_str(), "INFO");
+        });
+
+        let item1_bounds = cx.debug_bounds("preset-item-1").expect("preset item 1");
+        let item1_row = point(item1_bounds.origin.x + px(24.), item1_bounds.center().y);
+        cx.simulate_click(item1_row, Modifiers::secondary_key());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("preset-append-checked-1").is_some());
+        view.read_with(cx, |view, cx| {
+            assert!(view.show_presets);
+            assert_eq!(view.input.read(cx).as_str(), "INFO|warn");
+        });
+        cx.simulate_click(item1_row, Modifiers::secondary_key());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("preset-append-checked-1").is_none());
+        view.read_with(cx, |view, cx| {
+            assert!(view.show_presets);
+            assert_eq!(view.input.read(cx).as_str(), "INFO");
+        });
+
+        click_plus("preset-append-0", cx);
+        assert!(cx.debug_bounds("preset-append-checked-0").is_some());
+        let trigger_pos = cx
+            .debug_bounds("presets-trigger")
+            .expect("presets trigger bounds")
+            .center();
+        cx.simulate_click(trigger_pos, Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(!view.show_presets);
+            assert!(view.presets_append_session.is_none());
+        });
+        cx.simulate_click(trigger_pos, Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("preset-append-checked-0").is_none());
     }
 
     #[gpui::test]
