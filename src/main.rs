@@ -2,14 +2,18 @@ mod ui;
 use anyhow::{Context, Result, bail, ensure};
 use nox::{
     config::{self, Config},
+    ipc::{self, IpcRequest, IpcResponse, OpenRequest, OpenResponse},
     stdin::{self, StdinSpool},
 };
-use std::{ffi::OsString, path::PathBuf};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
 const USAGE: &str = "\
 Nox — native log explorer
 
-Usage: nox [--config-dir DIR] [FILE | - ...]
+Usage: nox [--config-dir DIR] [-n | --new-window] [FILE | - ...]
        nox --mcp [--config-dir DIR]
        nox --init-config DIR
        nox --migrate-config [DIR]
@@ -17,6 +21,8 @@ Usage: nox [--config-dir DIR] [FILE | - ...]
        nox --check-config [--config-dir DIR]
        nox --version
 
+Opening log files while Nox is already running adds them as new tabs in the
+last-focused Nox window. Pass -n / --new-window to open a new window instead.
 NOX_CONFIG_DIR selects a configuration directory. Missing files/fields use built-in defaults.
 --mcp runs the Nox Model Context Protocol (MCP) server over stdio so AI coding agents
 (Claude Code, Codex, Cursor, Antigravity, etc.) can filter, mark, highlight, and present
@@ -53,6 +59,8 @@ enum CliAction {
     Run {
         directory: Option<PathBuf>,
         inputs: Vec<CliInput>,
+        new_window: bool,
+        macos_launch_services: bool,
     },
 }
 
@@ -66,6 +74,8 @@ fn parse_cli_args(
         .map(PathBuf::from);
     let mut explicit_config_dir = false;
     let mut inputs = Vec::new();
+    let mut new_window = false;
+    let mut macos_launch_services = false;
     let mut validate = false;
     let mut migrate = false;
     let mut migrate_dir = None;
@@ -76,6 +86,7 @@ fn parse_cli_args(
             Some("--help" | "-h") => return Ok(CliAction::Help),
             Some("--version" | "-V") => return Ok(CliAction::Version),
             Some("--mcp") => mcp = true,
+            Some("--new-window" | "-n") => new_window = true,
             Some("--config-dir") => {
                 directory = Some(PathBuf::from(
                     args.next().context("--config-dir requires a directory")?,
@@ -113,7 +124,9 @@ fn parse_cli_args(
                 }
             }
             // macOS LaunchServices may pass `-psn_0_*` when opening a `.app` bundle.
-            Some(option) if cfg!(target_os = "macos") && option.starts_with("-psn_") => {}
+            Some(option) if cfg!(target_os = "macos") && option.starts_with("-psn_") => {
+                macos_launch_services = true;
+            }
             Some(option) if option.starts_with('-') => {
                 bail!("Unknown option: {option}. Use --help.")
             }
@@ -123,8 +136,8 @@ fn parse_cli_args(
 
     if mcp {
         ensure!(
-            !migrate && !validate,
-            "--mcp cannot be combined with --migrate-config or --check-config"
+            !migrate && !validate && !new_window,
+            "--mcp cannot be combined with --migrate-config, --check-config, or --new-window"
         );
         ensure!(inputs.is_empty(), "--mcp does not accept file arguments");
         return Ok(CliAction::Mcp { directory });
@@ -132,8 +145,8 @@ fn parse_cli_args(
 
     if migrate {
         ensure!(
-            !validate,
-            "--migrate-config cannot be combined with --check-config"
+            !validate && !new_window,
+            "--migrate-config cannot be combined with --check-config or --new-window"
         );
         ensure!(
             inputs.is_empty(),
@@ -147,10 +160,19 @@ fn parse_cli_args(
     }
 
     if validate {
+        ensure!(
+            !new_window,
+            "--check-config cannot be combined with --new-window"
+        );
         return Ok(CliAction::CheckConfig { directory });
     }
 
-    Ok(CliAction::Run { directory, inputs })
+    Ok(CliAction::Run {
+        directory,
+        inputs,
+        new_window,
+        macos_launch_services,
+    })
 }
 
 fn resolve_explicit_inputs(cli_inputs: Vec<CliInput>, has_piped_stdin: bool) -> Vec<CliInput> {
@@ -161,6 +183,82 @@ fn resolve_explicit_inputs(cli_inputs: Vec<CliInput>, has_piped_stdin: bool) -> 
         return vec![CliInput::Stdin];
     }
     Vec::new()
+}
+
+fn should_forward_to_running_instance(
+    resolved: &[CliInput],
+    new_window: bool,
+    macos_app_bundle_empty_launch: bool,
+) -> bool {
+    if resolved
+        .iter()
+        .any(|input| matches!(input, CliInput::Stdin))
+    {
+        return false;
+    }
+    if resolved.is_empty() && !new_window && macos_app_bundle_empty_launch {
+        return false;
+    }
+    true
+}
+
+fn is_macos_app_bundle_launch(saw_psn: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::IsTerminal;
+        if saw_psn {
+            return true;
+        }
+        if std::io::stdin().is_terminal() {
+            return false;
+        }
+        std::env::current_exe()
+            .ok()
+            .is_some_and(|exe| exe.to_string_lossy().contains(".app/Contents/MacOS/"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = saw_psn;
+        false
+    }
+}
+
+fn try_forward_to_running_instance(
+    resolved: &[CliInput],
+    new_window: bool,
+    save_dir: Option<&Path>,
+) -> bool {
+    let mut paths = Vec::with_capacity(resolved.len());
+    for input in resolved {
+        let CliInput::File(path) = input else {
+            return false;
+        };
+        let normalized = ipc::normalize_path_for_comparison(path);
+        let Some(utf8) = normalized.to_str() else {
+            return false;
+        };
+        paths.push(utf8.to_owned());
+    }
+    let config_dir = match save_dir {
+        Some(dir) => {
+            let normalized = ipc::normalize_path_for_comparison(dir);
+            let Some(utf8) = normalized.to_str() else {
+                return false;
+            };
+            Some(utf8.to_owned())
+        }
+        None => None,
+    };
+    let endpoint = ipc::default_endpoint_path();
+    let request = IpcRequest::Open(OpenRequest {
+        paths,
+        new_window,
+        config_dir,
+    });
+    matches!(
+        ipc::send_request(&endpoint, &request),
+        Ok(IpcResponse::Open(OpenResponse { accepted: true, .. }))
+    )
 }
 
 fn main() {
@@ -245,15 +343,28 @@ fn start() -> Result<()> {
             }
             Ok(())
         }
-        CliAction::Run { directory, inputs } => {
+        CliAction::Run {
+            directory,
+            inputs,
+            new_window,
+            macos_launch_services,
+        } => {
             let (load_dir, save_dir) = config::resolve_run_config_dirs(directory);
+            let has_piped_stdin = inputs.is_empty() && stdin::has_piped_input();
+            let resolved = resolve_explicit_inputs(inputs, has_piped_stdin);
+            if should_forward_to_running_instance(
+                &resolved,
+                new_window,
+                is_macos_app_bundle_launch(macos_launch_services),
+            ) && try_forward_to_running_instance(&resolved, new_window, save_dir.as_deref())
+            {
+                return Ok(());
+            }
             let config = Config::load(load_dir.as_deref())?;
             ui::keybindings(&config).context("Invalid keyboard.json")?;
             for warning in config.warnings() {
                 eprintln!("nox: warning: {warning}");
             }
-            let has_piped_stdin = inputs.is_empty() && stdin::has_piped_input();
-            let resolved = resolve_explicit_inputs(inputs, has_piped_stdin);
             let mut sources = Vec::with_capacity(resolved.len());
             for input in resolved {
                 match input {
@@ -263,7 +374,7 @@ fn start() -> Result<()> {
                     )),
                 }
             }
-            ui::run(config, save_dir, sources)
+            ui::run(config, save_dir, sources, new_window)
         }
     }
 }
@@ -283,6 +394,8 @@ mod tests {
             CliAction::Run {
                 directory: None,
                 inputs: vec![CliInput::Stdin],
+                new_window: false,
+                macos_launch_services: false,
             }
         );
 
@@ -291,6 +404,8 @@ mod tests {
             CliAction::Run {
                 directory: None,
                 inputs: vec![CliInput::Stdin, CliInput::File(PathBuf::from("app.log"))],
+                new_window: false,
+                macos_launch_services: false,
             }
         );
 
@@ -303,6 +418,8 @@ mod tests {
                     CliInput::Stdin,
                     CliInput::File(PathBuf::from("b.log")),
                 ],
+                new_window: false,
+                macos_launch_services: false,
             }
         );
     }
@@ -314,6 +431,8 @@ mod tests {
             CliAction::Run {
                 directory: None,
                 inputs: vec![CliInput::File(PathBuf::from("-"))],
+                new_window: false,
+                macos_launch_services: false,
             }
         );
     }
@@ -333,8 +452,57 @@ mod tests {
                     CliInput::File(PathBuf::from("b.log")),
                     CliInput::File(PathBuf::from("-c.log")),
                 ],
+                new_window: false,
+                macos_launch_services: false,
             }
         );
+    }
+
+    #[test]
+    fn parses_new_window_flag_and_rejects_incompatible_combinations() {
+        assert_eq!(
+            parse_cli_args(os(&["-n", "app.log"]), None).unwrap(),
+            CliAction::Run {
+                directory: None,
+                inputs: vec![CliInput::File(PathBuf::from("app.log"))],
+                new_window: true,
+                macos_launch_services: false,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(os(&["--new-window"]), None).unwrap(),
+            CliAction::Run {
+                directory: None,
+                inputs: Vec::new(),
+                new_window: true,
+                macos_launch_services: false,
+            }
+        );
+        assert!(parse_cli_args(os(&["--mcp", "--new-window"]), None).is_err());
+        assert!(parse_cli_args(os(&["--check-config", "-n"]), None).is_err());
+        assert!(parse_cli_args(os(&["--migrate-config", "--new-window"]), None).is_err());
+    }
+
+    #[test]
+    fn forwarding_policy_skips_stdin_and_empty_macos_bundle_launches() {
+        assert!(should_forward_to_running_instance(
+            &[CliInput::File(PathBuf::from("a.log"))],
+            false,
+            true,
+        ));
+        assert!(should_forward_to_running_instance(&[], true, true));
+        assert!(should_forward_to_running_instance(&[], false, false));
+        assert!(!should_forward_to_running_instance(&[], false, true));
+        assert!(!should_forward_to_running_instance(
+            &[CliInput::Stdin],
+            false,
+            false,
+        ));
+        assert!(!should_forward_to_running_instance(
+            &[CliInput::File(PathBuf::from("a.log")), CliInput::Stdin],
+            false,
+            false,
+        ));
     }
 
     #[test]

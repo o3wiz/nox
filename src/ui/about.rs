@@ -74,6 +74,7 @@ impl AboutWindow {
                         config,
                         config_dir,
                         WindowLaunch::NewWindow {
+                            inputs: Vec::new(),
                             recent: None,
                             search_history: None,
                             results_height: None,
