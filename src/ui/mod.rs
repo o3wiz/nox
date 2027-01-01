@@ -34,8 +34,8 @@ use nox::{
     },
     logfile::{LogFile, Stamp},
     path_complete::{
-        CompletionResult, PathCompletion, complete_path, ensure_trailing_separator, home_dir,
-        resolve_input_path,
+        CompletionResult, InputPathError, PathCompletion, complete_path, ensure_trailing_separator,
+        home_dir, is_file_url, parse_open_url, resolve_input_path_strict,
     },
     search::{
         self, LineRangeError, MatchCopyResult, SearchLineRange, SearchResults,
@@ -231,6 +231,7 @@ fn utf8_range_for_utf16(text: &str, range: std::ops::Range<usize>) -> std::ops::
 
 const MAX_COPY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_BULK_BOOKMARK_LINES: usize = 100_000;
+const DEFAULT_PATH_BAR_PLACEHOLDER: &str = "Enter or paste file path or URL…";
 const SEARCH_INDICATOR_DELAY: Duration = Duration::from_millis(150);
 const LAUNCH_OPEN_URLS_WINDOW: Duration = Duration::from_secs(1);
 const MAX_CLOSED_TABS: usize = 50;
@@ -494,7 +495,7 @@ impl Tab {
                 "Standard input"
             }
         } else {
-            "Enter file path…"
+            DEFAULT_PATH_BAR_PLACEHOLDER
         }
     }
 
@@ -4913,6 +4914,17 @@ impl Workspace {
         if version == self.last_handled_path_version {
             return;
         }
+        let raw = self.path_input.read(cx).as_str().to_owned();
+        let cleaned = sanitize_single_line_search_text(&raw);
+        let version = if cleaned != raw {
+            self.path_input.update(cx, |input, cx| {
+                input.emplace(&cleaned, cx);
+                input.move_to(cleaned.len(), cx);
+                input.version()
+            })
+        } else {
+            version
+        };
         self.last_handled_path_version = version;
         if !self.path_input_focused(window, cx) {
             return;
@@ -4926,18 +4938,41 @@ impl Workspace {
     }
 
     fn focus_file_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tabs.is_empty() {
-            return;
-        }
         self.show_goto = false;
         self.dismiss_presets(cx);
         self.close_search_history();
-        self.sync_path_input(cx);
+        if !self.tabs.is_empty() || !self.path_input_focused(window, cx) {
+            self.sync_path_input(cx);
+        }
         self.path_input.update(cx, |input, cx| {
             input.select_document(cx);
         });
         self.path_input.read(cx).focus_handle(cx).focus(window, cx);
         cx.notify();
+    }
+
+    fn paste_into_file_path_from_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tabs.is_empty() {
+            return;
+        }
+        let Some(raw) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        let cleaned = sanitize_single_line_search_text(&raw);
+        if cleaned.trim().is_empty() {
+            return;
+        }
+        self.show_goto = false;
+        self.dismiss_presets(cx);
+        self.close_search_history();
+        let version = self.path_input.update(cx, |input, cx| {
+            input.emplace(&cleaned, cx);
+            input.move_to(cleaned.len(), cx);
+            input.version()
+        });
+        self.last_handled_path_version = version;
+        self.path_input.read(cx).focus_handle(cx).focus(window, cx);
+        self.refresh_path_completions(true, cx);
     }
 
     fn navigate_path_completions(&mut self, command: Command, cx: &mut Context<Self>) {
@@ -5093,15 +5128,34 @@ impl Workspace {
         let raw = self.path_input.read(cx).as_str().to_owned();
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let home = home_dir();
-        let Some(resolved) = resolve_input_path(&raw, &cwd, home.as_deref()) else {
-            self.status = Some(StatusMessage::warning("Enter a file path"));
-            cx.notify();
-            return;
+        let resolved = match resolve_input_path_strict(&raw, &cwd, home.as_deref()) {
+            Ok(path) => path,
+            Err(InputPathError::Empty) => {
+                self.status = Some(StatusMessage::warning("Enter a file path"));
+                cx.notify();
+                return;
+            }
+            Err(InputPathError::UnsupportedUrl) => {
+                self.status = Some(StatusMessage::error(
+                    "Only local file paths and file:// URLs are supported",
+                ));
+                cx.notify();
+                return;
+            }
         };
 
         match std::fs::metadata(&resolved) {
             Ok(meta) if meta.is_dir() => {
-                let with_sep = ensure_trailing_separator(raw.trim());
+                let trimmed = raw.trim();
+                let is_wrapped = trimmed.len() >= 2
+                    && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+                        || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
+                        || (trimmed.starts_with('<') && trimmed.ends_with('>')));
+                let with_sep = if is_file_url(trimmed) || is_wrapped {
+                    ensure_trailing_separator(&resolved.display().to_string())
+                } else {
+                    ensure_trailing_separator(trimmed)
+                };
                 if raw != with_sep {
                     let version = self.path_input.update(cx, |input, cx| {
                         input.emplace(&with_sep, cx);
@@ -7739,6 +7793,81 @@ impl Workspace {
             })
     }
 
+    fn render_quick_file_row(
+        &self,
+        id_prefix: &'static str,
+        index: usize,
+        is_fav: bool,
+        recent_icon: Icon,
+        path: PathBuf,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let t = &self.theme;
+        let name = file_label(&path);
+        let dir = parent_label(&path);
+        let has_dir = !dir.is_empty();
+        let full_path = SharedString::from(path.display().to_string());
+        let tip_theme = t.clone();
+        let hover = t.hover;
+
+        div()
+            .id((id_prefix, index))
+            .debug_selector(move || format!("{id_prefix}-{index}"))
+            .w_full()
+            .min_w_0()
+            .h(px(34.))
+            .px_2p5()
+            .rounded_md()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .gap_2p5()
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .child(
+                if is_fav {
+                    Icon::StarFilled
+                } else {
+                    recent_icon
+                }
+                .element(ICON_XS, if is_fav { t.warning } else { t.muted }),
+            )
+            .child(
+                div()
+                    .debug_selector(move || format!("{id_prefix}-name-{index}"))
+                    .flex_initial()
+                    .min_w_0()
+                    .when(has_dir, |el| el.max_w(relative(0.65)))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis_middle()
+                    .text_size(t.small_size)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.foreground)
+                    .child(name),
+            )
+            .when(has_dir, |row| {
+                row.child(
+                    div()
+                        .debug_selector(move || format!("{id_prefix}-dir-{index}"))
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis_start()
+                        .font(t.mono_font_spec())
+                        .text_size(t.xs_size)
+                        .text_color(t.muted)
+                        .child(dir),
+                )
+            })
+            .tooltip_show_delay(Duration::from_millis(450))
+            .tooltip(move |_window, cx| {
+                Tooltip::view(full_path.clone(), None, tip_theme.clone(), cx)
+            })
+            .on_click(cx.listener(move |this, _, _, cx| this.open(path.clone(), cx)))
+    }
+
     fn render_file_drawer(&self, cx: &Context<Self>) -> Stateful<Div> {
         let t = &self.theme;
         let favorites: Vec<PathBuf> = self
@@ -7752,6 +7881,9 @@ impl Workspace {
 
         let mut list = div()
             .id("file-library")
+            .debug_selector(|| "file-library".into())
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .max_h(px(220.))
@@ -7813,49 +7945,14 @@ impl Workspace {
             .chain(self.recent.iter().cloned().map(|p| (false, p)))
             .enumerate()
         {
-            let name = file_label(&path);
-            let dir = parent_label(&path);
-            let hover = t.hover;
-            list = list.child(
-                div()
-                    .id(("library-file", index))
-                    .h(px(34.))
-                    .px_2p5()
-                    .rounded_md()
-                    .flex()
-                    .items_center()
-                    .gap_2p5()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .child(
-                        if is_fav {
-                            Icon::StarFilled
-                        } else {
-                            Icon::FileText
-                        }
-                        .element(ICON_XS, if is_fav { t.warning } else { t.muted }),
-                    )
-                    .child(
-                        div()
-                            .text_size(t.small_size)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.foreground)
-                            .flex_shrink_0()
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .font(t.mono_font_spec())
-                            .text_size(t.xs_size)
-                            .text_color(t.muted)
-                            .child(dir),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| this.open(path.clone(), cx))),
-            );
+            list = list.child(self.render_quick_file_row(
+                "library-file",
+                index,
+                is_fav,
+                Icon::FileText,
+                path,
+                cx,
+            ));
         }
 
         list
@@ -8033,7 +8130,11 @@ impl Workspace {
                             .font(t.mono_font_spec())
                             .text_size(px(10.))
                             .text_color(t.muted)
-                            .child(format!("Tab · ↑↓ · ↵ · {new_tab_key}")),
+                            .child(if self.tabs.is_empty() {
+                                "Tab · ↑↓ · ↵".to_owned()
+                            } else {
+                                format!("Tab · ↑↓ · ↵ · {new_tab_key}")
+                            }),
                     ),
             )
             .child(list)
@@ -8049,11 +8150,13 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Div {
         let t = &self.theme;
+        let has_tab = !self.tabs.is_empty();
         let path_focused = self.path_input_focused(window, cx);
         let path_placeholder = self
             .tabs
             .get(self.active)
-            .map_or("Enter file path…", Tab::path_bar_placeholder);
+            .map_or(DEFAULT_PATH_BAR_PLACEHOLDER, Tab::path_bar_placeholder);
+        let focus_path_key = t.shortcut(Command::FocusFilePath);
         let bar_bounds = self.path_bar_bounds.clone();
         let bounds_tracker = canvas(
             move |bounds, _window, _cx| {
@@ -8105,17 +8208,21 @@ impl Workspace {
                     .border_1()
                     .border_color(if path_focused {
                         t.accent_border
+                    } else if !has_tab {
+                        t.border.opacity(0.5)
                     } else {
                         gpui::transparent_black()
                     })
                     .bg(if path_focused {
                         t.panel
+                    } else if !has_tab {
+                        t.panel.opacity(0.5)
                     } else {
                         gpui::transparent_black()
                     })
                     .when(!path_focused, |el| {
                         let hover_bg = t.hover.opacity(0.5);
-                        let hover_border = t.border.opacity(0.7);
+                        let hover_border = t.border.opacity(if has_tab { 0.7 } else { 0.85 });
                         el.hover(move |s| s.bg(hover_bg).border_color(hover_border))
                     })
                     .overflow_hidden()
@@ -8211,7 +8318,37 @@ impl Workspace {
                     .font(t.mono_font_spec())
                     .text_size(t.xs_size)
                     .text_color(t.muted)
-                    .when(path_focused, |el| {
+                    .when(path_focused && has_tab, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_size(px(10.))
+                                .text_color(t.muted)
+                                .child(
+                                    div()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(t.panel)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .child(replace_key.clone()),
+                                )
+                                .child("Replace")
+                                .child(
+                                    div()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(t.panel)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .child(new_tab_key),
+                                )
+                                .child("New tab"),
+                        )
+                    })
+                    .when(path_focused && !has_tab, |el| {
                         el.child(
                             div()
                                 .flex()
@@ -8228,21 +8365,35 @@ impl Workspace {
                                         .border_color(t.border)
                                         .child(replace_key),
                                 )
-                                .child("Replace")
-                                .child(
-                                    div()
-                                        .px_1()
-                                        .rounded_sm()
-                                        .bg(t.panel)
-                                        .border_1()
-                                        .border_color(t.border)
-                                        .child(new_tab_key),
-                                )
-                                .child("New tab"),
+                                .child("Open"),
                         )
                     })
-                    .when(loading, |el| el.text_color(t.accent).child("Indexing…"))
-                    .child(format_count(line_count)),
+                    .when(!path_focused && !has_tab, |el| {
+                        el.when_some(focus_path_key, |el, key| {
+                            el.child(
+                                div()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(t.panel)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_size(px(10.))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.focus_file_path(window, cx);
+                                        }),
+                                    )
+                                    .child(key),
+                            )
+                        })
+                    })
+                    .when(has_tab && loading, |el| {
+                        el.text_color(t.accent).child("Indexing…")
+                    })
+                    .when(has_tab, |el| el.child(format_count(line_count))),
             )
     }
 
@@ -8387,7 +8538,25 @@ impl Workspace {
         let mut hero = div()
             .debug_selector(|| "welcome".into())
             .track_focus(&self.focus)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.focus_visible_pane(Pane::Main, window, cx)),
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let mods = event.keystroke.modifiers;
+                let plain_secondary = mods.secondary()
+                    && !mods.shift
+                    && !mods.alt
+                    && !(cfg!(target_os = "macos") && mods.control)
+                    && !(!cfg!(target_os = "macos") && mods.platform);
+                if plain_secondary && event.keystroke.key.eq_ignore_ascii_case("v") {
+                    cx.stop_propagation();
+                    this.paste_into_file_path_from_welcome(window, cx);
+                }
+            }))
             .flex_1()
+            .w_full()
+            .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
@@ -8421,10 +8590,9 @@ impl Workspace {
                             .child("Nox"),
                     )
                     .child(
-                        div()
-                            .text_size(t.ui_size)
-                            .text_color(t.muted)
-                            .child("Drop log files anywhere or open to explore"),
+                        div().text_size(t.ui_size).text_color(t.muted).child(
+                            "Drop log files anywhere, paste a path or URL, or open to explore",
+                        ),
                     ),
             )
             .child(
@@ -8465,6 +8633,7 @@ impl Workspace {
 
         if !quick_files.is_empty() {
             let mut card = div()
+                .debug_selector(|| "welcome-files-card".into())
                 .w(px(420.))
                 .max_w_full()
                 .p_2()
@@ -8472,54 +8641,20 @@ impl Workspace {
                 .bg(t.panel)
                 .border_1()
                 .border_color(t.border)
+                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .gap_1();
 
             for (index, (is_fav, path)) in quick_files.into_iter().enumerate() {
-                let name = file_label(&path);
-                let dir = parent_label(&path);
-                let hover = t.hover;
-                card = card.child(
-                    div()
-                        .id(("welcome-file", index))
-                        .h(px(34.))
-                        .px_2p5()
-                        .rounded_md()
-                        .flex()
-                        .items_center()
-                        .gap_2p5()
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .child(
-                            if is_fav {
-                                Icon::StarFilled
-                            } else {
-                                Icon::ClockHistory
-                            }
-                            .element(ICON_XS, if is_fav { t.warning } else { t.muted }),
-                        )
-                        .child(
-                            div()
-                                .text_size(t.small_size)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.foreground)
-                                .flex_shrink_0()
-                                .child(name),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .font(t.mono_font_spec())
-                                .text_size(t.xs_size)
-                                .text_color(t.muted)
-                                .child(dir),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| this.open(path.clone(), cx))),
-                );
+                card = card.child(self.render_quick_file_row(
+                    "welcome-file",
+                    index,
+                    is_fav,
+                    Icon::ClockHistory,
+                    path,
+                    cx,
+                ));
             }
             hero = hero.child(card);
         }
@@ -10337,7 +10472,13 @@ impl Render for Workspace {
         }
 
         let main_area = if self.tabs.is_empty() {
-            self.render_welcome(cx)
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(self.render_file_path_bar(false, false, false, 0, window, cx))
+                .child(self.render_welcome(cx))
         } else {
             let empty_results = self.empty_results_message(tab);
 
@@ -10818,83 +10959,6 @@ fn parent_label(path: &Path) -> String {
     path.parent()
         .map(|parent| parent.display().to_string())
         .unwrap_or_default()
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn decode_percent_encoded_bytes(input: &str) -> Vec<u8> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%'
-            && index + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) =
-                (hex_nibble(bytes[index + 1]), hex_nibble(bytes[index + 2]))
-        {
-            out.push((hi << 4) | lo);
-            index += 3;
-            continue;
-        }
-        out.push(bytes[index]);
-        index += 1;
-    }
-    out
-}
-
-fn parse_open_url(raw: &str) -> Option<PathBuf> {
-    if raw.is_empty() {
-        return None;
-    }
-    if let Some(rest) = raw.strip_prefix("file://") {
-        let path_part = if rest.starts_with('/') {
-            rest
-        } else {
-            let slash = rest.find('/')?;
-            let authority = &rest[..slash];
-            if !authority.eq_ignore_ascii_case("localhost") {
-                return None;
-            }
-            &rest[slash..]
-        };
-        let path_part = path_part.split(['?', '#']).next().unwrap_or(path_part);
-        #[cfg(target_os = "windows")]
-        let path_part = {
-            let bytes = path_part.as_bytes();
-            if bytes.len() >= 3
-                && bytes[0] == b'/'
-                && bytes[1].is_ascii_alphabetic()
-                && bytes[2] == b':'
-            {
-                &path_part[1..]
-            } else {
-                path_part
-            }
-        };
-        let decoded = decode_percent_encoded_bytes(path_part);
-        if decoded.is_empty() {
-            return None;
-        }
-        #[cfg(unix)]
-        let path = {
-            use std::os::unix::ffi::OsStringExt;
-            PathBuf::from(std::ffi::OsString::from_vec(decoded))
-        };
-        #[cfg(not(unix))]
-        let path = PathBuf::from(String::from_utf8_lossy(&decoded).into_owned());
-        return Some(path);
-    }
-    if raw.contains("://") {
-        return None;
-    }
-    Some(PathBuf::from(raw))
 }
 
 fn resolve_startup_inputs(
@@ -16163,6 +16227,241 @@ mod tests {
     }
 
     #[gpui::test]
+    fn startup_page_file_path_bar_supports_pasting_paths_and_file_urls(cx: &mut TestAppContext) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        cx.update(|cx| {
+            cx.bind_keys(text_input_default_bindings());
+            cx.bind_keys(keybindings(&config).unwrap());
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let spaced = root.join("my startup.log");
+        let second = root.join("second.log");
+        let subdir = root.join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+        let child = subdir.join("child.log");
+        std::fs::write(&spaced, "first startup line\n").unwrap();
+        std::fs::write(&second, "second file line\n").unwrap();
+        std::fs::write(&child, "nested child line\n").unwrap();
+
+        let file_url_for = |path: &Path| {
+            let raw = path.display().to_string().replace('\\', "/");
+            let raw = raw.strip_prefix("//?/").unwrap_or(&raw);
+            let encoded = raw.replace(' ', "%20");
+            if encoded.starts_with('/') {
+                format!("file://{encoded}")
+            } else {
+                format!("file:///{encoded}")
+            }
+        };
+        let spaced_url = file_url_for(&spaced);
+        let second_url = file_url_for(&second);
+        let subdir_url = file_url_for(&subdir);
+
+        let paste_key = if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        };
+        let focus_path_key = if cfg!(target_os = "macos") {
+            "cmd-shift-o"
+        } else {
+            "ctrl-shift-o"
+        };
+        let close_tab_key = if cfg!(target_os = "macos") {
+            "cmd-w"
+        } else {
+            "ctrl-w"
+        };
+        let select_all_key = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        let new_tab_enter = if cfg!(target_os = "macos") {
+            "cmd-enter"
+        } else {
+            "ctrl-enter"
+        };
+
+        let (view, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(config, Vec::new(), window, cx));
+        cx.run_until_parked();
+
+        // Startup page renders the single-line file path bar above the welcome area while
+        // keeping initial focus on the welcome view.
+        let header_bounds = cx.debug_bounds("header").expect("header bounds");
+        let bar_bounds = cx
+            .debug_bounds("file-path-bar")
+            .expect("file path bar should render on startup page");
+        let input_bounds = cx
+            .debug_bounds("file-path-input")
+            .expect("file path input should render on startup page");
+        let welcome_bounds = cx.debug_bounds("welcome").expect("welcome bounds");
+        assert!(bar_bounds.origin.y >= header_bounds.bottom());
+        assert!(welcome_bounds.origin.y >= bar_bounds.bottom());
+        assert!(input_bounds.size.height <= px(28.));
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.tabs.is_empty());
+            assert!(view.focus.is_focused(window));
+            assert!(!view.path_input_focused(window, cx));
+            assert_eq!(view.path_input.read(cx).as_str(), "");
+        });
+
+        // Clicking the startup path bar, pasting a file:// URL with a trailing newline, and
+        // pressing Enter strips the newline and opens the file in tab 0.
+        cx.simulate_click(input_bounds.center(), Modifiers::none());
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.path_input_focused(window, cx));
+        });
+        cx.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(format!("{spaced_url}\n")));
+        });
+        cx.simulate_keystrokes(paste_key);
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.path_input.read(cx).as_str(), spaced_url);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        wait_for_tab_loaded(&view, 0, cx);
+        view.update_in(cx, |view, window, cx| {
+            assert_eq!(view.tabs.len(), 1);
+            assert_eq!(view.tabs[0].path, spaced);
+            assert_eq!(
+                view.path_input.read(cx).as_str(),
+                spaced.display().to_string()
+            );
+            assert!(view.focus.is_focused(window));
+        });
+
+        // Pasting a file:// URL when a tab is already open also supports Cmd/Ctrl+Enter new tab.
+        cx.simulate_keystrokes(focus_path_key);
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(second_url.clone()));
+        });
+        cx.simulate_keystrokes(paste_key);
+        cx.run_until_parked();
+        cx.simulate_keystrokes(new_tab_enter);
+        cx.run_until_parked();
+        wait_for_tab_loaded(&view, 1, cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs.len(), 2);
+            assert_eq!(view.active, 1);
+            assert_eq!(view.tabs[1].path, second);
+        });
+
+        // Close both tabs to return to the empty startup screen.
+        cx.simulate_keystrokes(close_tab_key);
+        cx.run_until_parked();
+        cx.simulate_keystrokes(close_tab_key);
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.tabs.is_empty());
+            assert!(view.focus.is_focused(window));
+            assert_eq!(view.path_input.read(cx).as_str(), "");
+        });
+
+        // FocusFilePath shortcut focuses the startup path bar; unsupported URLs show an error
+        // and keep focus in the path input without leaving the startup page.
+        cx.simulate_keystrokes(focus_path_key);
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.path_input_focused(window, cx));
+        });
+        cx.simulate_input("https://example.com/app.log");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.tabs.is_empty());
+            assert!(view.path_input_focused(window, cx));
+            assert!(matches!(
+                view.status.as_ref().map(|s| s.tone),
+                Some(StatusTone::Error)
+            ));
+        });
+
+        // Submitting a file:// directory URL expands to the local directory with completions,
+        // and Tab + Enter opens the nested file.
+        cx.simulate_keystrokes(select_all_key);
+        cx.simulate_input(&subdir_url);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.tabs.is_empty());
+            assert!(view.path_input_focused(window, cx));
+            let expected_subdir = subdir.display().to_string();
+            let expected_subdir = expected_subdir
+                .strip_prefix(r"\\?\")
+                .unwrap_or(&expected_subdir);
+            assert_eq!(
+                view.path_input.read(cx).as_str(),
+                ensure_trailing_separator(expected_subdir)
+            );
+            assert!(view.show_path_completions);
+            assert_eq!(view.path_completions.items.len(), 1);
+            assert_eq!(view.path_completions.items[0].label, "child.log");
+        });
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        wait_for_tab_loaded(&view, 0, cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tabs.len(), 1);
+            assert_eq!(view.tabs[0].path, child);
+        });
+
+        // Back on the empty startup page, clicking the welcome background blurs the path input
+        // and clears partial edits, and pressing Cmd/Ctrl+V directly on the startup page
+        // pastes the clipboard URL into the path bar ready to open with Enter.
+        cx.simulate_keystrokes(close_tab_key);
+        cx.run_until_parked();
+        cx.simulate_keystrokes(focus_path_key);
+        cx.run_until_parked();
+        cx.simulate_input("/partial/edit");
+        cx.run_until_parked();
+        let welcome_pt =
+            cx.debug_bounds("welcome").expect("welcome bounds").origin + point(px(16.), px(16.));
+        cx.simulate_click(welcome_pt, Modifiers::none());
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.focus.is_focused(window));
+            assert!(!view.path_input_focused(window, cx));
+            assert_eq!(view.path_input.read(cx).as_str(), "");
+        });
+
+        cx.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(format!("{second_url}\n")));
+        });
+        cx.simulate_keystrokes(paste_key);
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.path_input_focused(window, cx));
+            assert_eq!(view.path_input.read(cx).as_str(), second_url);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        wait_for_tab_loaded(&view, 0, cx);
+        view.update_in(cx, |view, window, cx| {
+            assert_eq!(view.tabs.len(), 1);
+            assert_eq!(view.tabs[0].path, second);
+            assert!(view.focus.is_focused(window));
+            assert_eq!(
+                view.path_input.read(cx).as_str(),
+                second.display().to_string()
+            );
+        });
+    }
+
+    #[gpui::test]
     fn previous_tab_cycles_backward_with_wrap_around_and_handles_single_or_empty_tabs(
         cx: &mut TestAppContext,
     ) {
@@ -18213,9 +18512,9 @@ mod tests {
         cx.run_until_parked();
         view.read_with(cx, |view, _| assert!(!view.show_files));
 
-        // Tab-only Workspace shortcuts (search, file path, go to line, presets) do not focus
-        // unmounted inputs or break Quit on the welcome screen.
-        for key in [focus_search_key, focus_path_key, goto_key, presets_key] {
+        // Tab-only Workspace shortcuts (search, go to line, presets) do not focus unmounted
+        // inputs or break Quit on the welcome screen.
+        for key in [focus_search_key, goto_key, presets_key] {
             cx.simulate_keystrokes(key);
             cx.run_until_parked();
         }
@@ -18228,9 +18527,23 @@ mod tests {
             assert!(!view.show_presets);
         });
 
+        // Focusing the mounted file path bar on the welcome screen works and keeps Quit active;
+        // Escape returns focus to the welcome screen.
+        cx.simulate_keystrokes(focus_path_key);
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.path_input.read(cx).focus_handle(cx).is_focused(window));
+        });
         cx.simulate_keystrokes(quit_key);
         cx.run_until_parked();
         view.read_with(cx, |view, _| assert_eq!(view.quit_count, 2));
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.focus.is_focused(window));
+            assert!(!view.path_input.read(cx).focus_handle(cx).is_focused(window));
+        });
 
         // Log-only shortcuts are inactive on the welcome screen and do not disrupt Quit.
         cx.simulate_keystrokes("m f down");
@@ -30519,5 +30832,205 @@ mod tests {
                 assert_eq!(ws.tabs[0].path, canon(&file_c));
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn welcome_and_library_long_filepaths_stay_within_container_bounds(cx: &mut TestAppContext) {
+        let mut config = Config::load(None).unwrap();
+        config.files.save_session = false;
+        config.files.restore_session = false;
+        let long_dir = "/Users/developer/workspaces/production/deeply/nested/cluster/us-east-1/service/logs/2027/01/01/archive/very/long/directory/path";
+        let long_name = "super_extremely_long_production_application_service_worker_2027_01_01_debug_trace_output.log";
+        let spaced_name = "My Very Long Production Application Error Log File Name 2027 01 01.log";
+
+        let dir_tmp = tempfile::tempdir().unwrap();
+        let clickable_path = dir_tmp.path().join(long_name);
+        std::fs::write(&clickable_path, "hello\n").unwrap();
+
+        let (view, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(config, vec![], window, cx));
+        view.update(cx, |ws, cx| {
+            ws.config.files.favorites = vec![format!("{long_dir}/demo.log")];
+            ws.recent = vec![
+                clickable_path.clone(),
+                PathBuf::from(format!("{long_dir}/{long_name}")),
+                PathBuf::from(format!("{long_dir}/{spaced_name}")),
+                PathBuf::from(long_name),
+            ];
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let card = cx
+            .debug_bounds("welcome-files-card")
+            .expect("welcome files card bounds");
+        let assert_contained = |label: &str,
+                                container: Bounds<Pixels>,
+                                row: Bounds<Pixels>,
+                                name: Bounds<Pixels>,
+                                dir: Option<Bounds<Pixels>>| {
+            let row_inner_right = row.right() - px(9.5);
+            assert!(
+                row.left() >= container.left() && row.right() <= container.right(),
+                "{label}: row ({row:?}) overflowed container ({container:?})"
+            );
+            assert!(
+                name.left() >= row.left() && name.right() <= row_inner_right,
+                "{label}: filename ({name:?}) overflowed row content box ({row:?})"
+            );
+            assert!(
+                name.top() >= row.top() && name.bottom() <= row.bottom(),
+                "{label}: filename ({name:?}) wrapped outside row height ({row:?})"
+            );
+            if let Some(dir) = dir {
+                assert!(
+                    dir.left() >= name.right() && dir.right() <= row_inner_right,
+                    "{label}: directory ({dir:?}) overflowed row ({row:?}) or overlapped name ({name:?})"
+                );
+                assert!(
+                    dir.size.width > px(20.),
+                    "{label}: directory ({dir:?}) was collapsed instead of staying visible"
+                );
+            }
+        };
+
+        for (label, r_sel, n_sel, d_sel) in [
+            (
+                "welcome favorite long dir",
+                "welcome-file-0",
+                "welcome-file-name-0",
+                Some("welcome-file-dir-0"),
+            ),
+            (
+                "welcome long name + tmp dir",
+                "welcome-file-1",
+                "welcome-file-name-1",
+                Some("welcome-file-dir-1"),
+            ),
+            (
+                "welcome long dir + long name",
+                "welcome-file-2",
+                "welcome-file-name-2",
+                Some("welcome-file-dir-2"),
+            ),
+            (
+                "welcome spaced long name",
+                "welcome-file-3",
+                "welcome-file-name-3",
+                Some("welcome-file-dir-3"),
+            ),
+            (
+                "welcome bare long name",
+                "welcome-file-4",
+                "welcome-file-name-4",
+                None,
+            ),
+        ] {
+            let row = cx.debug_bounds(r_sel).expect(r_sel);
+            let name = cx.debug_bounds(n_sel).expect(n_sel);
+            let dir = d_sel.map(|sel| cx.debug_bounds(sel).expect(sel));
+            assert_contained(label, card, row, name, dir);
+        }
+        assert!(
+            cx.debug_bounds("welcome-file-dir-4").is_none(),
+            "bare filename with no parent should omit the empty directory slot"
+        );
+        let short_name = cx
+            .debug_bounds("welcome-file-name-0")
+            .expect("short name bounds");
+        let capped_name = cx
+            .debug_bounds("welcome-file-name-2")
+            .expect("capped name bounds");
+        let bare_name = cx
+            .debug_bounds("welcome-file-name-4")
+            .expect("bare name bounds");
+        assert!(
+            short_name.size.width < px(100.),
+            "short filename should stay compact ({short_name:?})"
+        );
+        assert!(
+            bare_name.size.width > capped_name.size.width,
+            "bare filename ({bare_name:?}) should use space otherwise reserved for directory ({capped_name:?})"
+        );
+
+        // Also check the Recent & favorites drawer with the same long paths.
+        view.update(cx, |ws, cx| {
+            ws.show_files = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let library = cx
+            .debug_bounds("file-library")
+            .expect("file library drawer bounds");
+        for (label, r_sel, n_sel, d_sel) in [
+            (
+                "library long dir",
+                "library-file-0",
+                "library-file-name-0",
+                Some("library-file-dir-0"),
+            ),
+            (
+                "library long dir + long name",
+                "library-file-2",
+                "library-file-name-2",
+                Some("library-file-dir-2"),
+            ),
+            (
+                "library bare long name",
+                "library-file-4",
+                "library-file-name-4",
+                None,
+            ),
+        ] {
+            let row = cx.debug_bounds(r_sel).expect(r_sel);
+            let name = cx.debug_bounds(n_sel).expect(n_sel);
+            let dir = d_sel.map(|sel| cx.debug_bounds(sel).expect(sel));
+            assert_contained(label, library, row, name, dir);
+        }
+
+        // Narrow window below the 420px default card width still keeps card and rows contained.
+        view.update(cx, |ws, cx| {
+            ws.show_files = false;
+            cx.notify();
+        });
+        cx.simulate_resize(size(px(320.), px(600.)));
+        cx.run_until_parked();
+
+        let welcome = cx.debug_bounds("welcome").expect("welcome bounds");
+        let narrow_card = cx
+            .debug_bounds("welcome-files-card")
+            .expect("narrow welcome files card bounds");
+        assert!(
+            narrow_card.left() >= welcome.left() && narrow_card.right() <= welcome.right(),
+            "narrow card ({narrow_card:?}) overflowed welcome ({welcome:?})"
+        );
+        let narrow_row = cx.debug_bounds("welcome-file-2").expect("narrow row 2");
+        let narrow_name = cx
+            .debug_bounds("welcome-file-name-2")
+            .expect("narrow name 2");
+        let narrow_dir = cx.debug_bounds("welcome-file-dir-2").expect("narrow dir 2");
+        assert_contained(
+            "narrow welcome long dir + long name",
+            narrow_card,
+            narrow_row,
+            narrow_name,
+            Some(narrow_dir),
+        );
+
+        // Clicking a truncated welcome entry still opens the file.
+        let click_pt = cx
+            .debug_bounds("welcome-file-1")
+            .expect("welcome-file-1")
+            .center();
+        cx.simulate_click(click_pt, Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |ws, _| {
+            assert_eq!(ws.tabs.len(), 1);
+            assert_eq!(
+                ws.tabs[0].path,
+                std::fs::canonicalize(&clickable_path).unwrap_or(clickable_path)
+            );
+        });
     }
 }
