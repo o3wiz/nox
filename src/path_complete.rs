@@ -136,10 +136,30 @@ fn unwrap_pasted_delimiters(raw: &str) -> Option<&str> {
     wrapped.then(|| &raw[1..raw.len() - 1])
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn normalize_windows_file_url_bytes(decoded: Vec<u8>) -> Vec<u8> {
+    let mut decoded = if decoded.len() >= 3
+        && decoded[0] == b'/'
+        && decoded[1].is_ascii_alphabetic()
+        && decoded[2] == b':'
+    {
+        decoded[1..].to_vec()
+    } else {
+        decoded
+    };
+    for byte in &mut decoded {
+        if *byte == b'/' {
+            *byte = b'\\';
+        }
+    }
+    decoded
+}
+
 /// Decodes a local `file://` URL (`file:///...` or `file://localhost/...`) into a filesystem path.
 ///
 /// Strips any query or fragment suffix, percent-decodes UTF-8/raw bytes, and normalizes
-/// Windows drive-letter URLs (`file:///C:/...`). Non-local authorities return `None`.
+/// Windows drive-letter URLs and path separators (`file:///C:/...` -> `C:\...`).
+/// Non-local authorities return `None`.
 pub fn parse_file_url(raw: &str) -> Option<PathBuf> {
     let rest = strip_file_url_prefix(raw)?;
     let path_part = if rest.starts_with('/') {
@@ -158,17 +178,7 @@ pub fn parse_file_url(raw: &str) -> Option<PathBuf> {
         return None;
     }
     #[cfg(target_os = "windows")]
-    let decoded = {
-        if decoded.len() >= 3
-            && decoded[0] == b'/'
-            && decoded[1].is_ascii_alphabetic()
-            && decoded[2] == b':'
-        {
-            decoded[1..].to_vec()
-        } else {
-            decoded
-        }
-    };
+    let decoded = normalize_windows_file_url_bytes(decoded);
     #[cfg(unix)]
     let path = {
         use std::os::unix::ffi::OsStringExt;
@@ -745,5 +755,23 @@ mod tests {
                 .is_empty()
         );
         assert!(complete_path_with("file://", &root, None).items.is_empty());
+    }
+
+    #[test]
+    fn normalizes_windows_file_url_drive_letters_and_separators() {
+        let normalize = |raw: &str| {
+            String::from_utf8(normalize_windows_file_url_bytes(
+                decode_percent_encoded_bytes(raw),
+            ))
+            .unwrap()
+        };
+
+        assert_eq!(
+            normalize("/C:/Users/alice/my%20logs/subdir"),
+            r"C:\Users\alice\my logs\subdir"
+        );
+        assert_eq!(normalize("/C%3A/caf%C3%A9.log"), r"C:\café.log");
+        assert_eq!(normalize("/C:/"), r"C:\");
+        assert_eq!(normalize("/tmp/app.log"), r"\tmp\app.log");
     }
 }

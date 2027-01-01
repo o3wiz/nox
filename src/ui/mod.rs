@@ -16397,9 +16397,13 @@ mod tests {
         view.update_in(cx, |view, window, cx| {
             assert!(view.tabs.is_empty());
             assert!(view.path_input_focused(window, cx));
+            let expected_subdir = subdir.display().to_string();
+            let expected_subdir = expected_subdir
+                .strip_prefix(r"\\?\")
+                .unwrap_or(&expected_subdir);
             assert_eq!(
                 view.path_input.read(cx).as_str(),
-                ensure_trailing_separator(&subdir.display().to_string())
+                ensure_trailing_separator(expected_subdir)
             );
             assert!(view.show_path_completions);
             assert_eq!(view.path_completions.items.len(), 1);
