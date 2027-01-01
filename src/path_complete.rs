@@ -1,8 +1,18 @@
-//! Filesystem path resolution and filename completion for the editable file path bar.
+//! Filesystem path resolution, `file://` URL decoding, and filename completion
+//! for the editable file path bar and OS open-URL events.
 use std::{
     fs,
     path::{MAIN_SEPARATOR, Path, PathBuf},
 };
+
+/// Errors produced when validating raw text entered or pasted into the file path bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputPathError {
+    /// Input was empty or contained only whitespace.
+    Empty,
+    /// Input used an unsupported URL scheme or a non-local `file://` authority.
+    UnsupportedUrl,
+}
 
 /// Maximum number of completion suggestions returned for display.
 pub const MAX_COMPLETIONS: usize = 100;
@@ -68,14 +78,145 @@ fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
     PathBuf::from(raw)
 }
 
-/// Resolves user-entered path text against `cwd` and `home`.
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_percent_encoded_bytes(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) =
+                (hex_nibble(bytes[index + 1]), hex_nibble(bytes[index + 2]))
+        {
+            out.push((hi << 4) | lo);
+            index += 3;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    out
+}
+
+fn strip_file_url_prefix(raw: &str) -> Option<&str> {
+    raw.get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("file://"))
+        .map(|_| &raw[7..])
+}
+
+/// Returns true if `raw` begins with a valid RFC 3986 URL scheme (`scheme://...`).
+fn has_url_scheme(raw: &str) -> bool {
+    let Some((scheme, _)) = raw.split_once("://") else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+fn unwrap_pasted_delimiters(raw: &str) -> Option<&str> {
+    if raw.len() < 2 {
+        return None;
+    }
+    let wrapped = (raw.starts_with('"') && raw.ends_with('"'))
+        || (raw.starts_with('\'') && raw.ends_with('\''))
+        || (raw.starts_with('<') && raw.ends_with('>'));
+    wrapped.then(|| &raw[1..raw.len() - 1])
+}
+
+/// Decodes a local `file://` URL (`file:///...` or `file://localhost/...`) into a filesystem path.
 ///
-/// If the raw input does not exist on disk and is wrapped in matching single or double quotes
-/// (common when pasting paths from a terminal), falls back to the unquoted path.
-pub fn resolve_input_path(raw: &str, cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
+/// Strips any query or fragment suffix, percent-decodes UTF-8/raw bytes, and normalizes
+/// Windows drive-letter URLs (`file:///C:/...`). Non-local authorities return `None`.
+pub fn parse_file_url(raw: &str) -> Option<PathBuf> {
+    let rest = strip_file_url_prefix(raw)?;
+    let path_part = if rest.starts_with('/') {
+        rest
+    } else {
+        let slash = rest.find('/')?;
+        let authority = &rest[..slash];
+        if !authority.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        &rest[slash..]
+    };
+    let path_part = path_part.split(['?', '#']).next().unwrap_or(path_part);
+    let decoded = decode_percent_encoded_bytes(path_part);
+    if decoded.is_empty() {
+        return None;
+    }
+    #[cfg(target_os = "windows")]
+    let decoded = {
+        if decoded.len() >= 3
+            && decoded[0] == b'/'
+            && decoded[1].is_ascii_alphabetic()
+            && decoded[2] == b':'
+        {
+            decoded[1..].to_vec()
+        } else {
+            decoded
+        }
+    };
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(decoded))
+    };
+    #[cfg(not(unix))]
+    let path = PathBuf::from(String::from_utf8_lossy(&decoded).into_owned());
+    Some(path)
+}
+
+/// Parses an OS open-URL payload (either a local `file://` URL or a plain filesystem path),
+/// ignoring non-file URL schemes and non-local `file://` authorities.
+pub fn parse_open_url(raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+    if strip_file_url_prefix(raw).is_some() {
+        return parse_file_url(raw);
+    }
+    if has_url_scheme(raw) {
+        return None;
+    }
+    Some(PathBuf::from(raw))
+}
+
+/// Returns true if `raw` (optionally wrapped in matching quotes or angle brackets) is a `file://` URL.
+pub fn is_file_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if strip_file_url_prefix(trimmed).is_some() {
+        return true;
+    }
+    unwrap_pasted_delimiters(trimmed)
+        .is_some_and(|inner| strip_file_url_prefix(inner.trim()).is_some())
+}
+
+/// Resolves user-entered or pasted path / `file://` URL text against `cwd` and `home`.
+///
+/// Supports plain paths, `~` expansion, local `file://` URLs (including percent-encoding),
+/// and inputs wrapped in matching quotes (`"..."`, `'...'`) or angle brackets (`<...>`).
+/// Rejects empty inputs and unsupported/remote URL schemes with [`InputPathError`].
+pub fn resolve_input_path_strict(
+    raw: &str,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> Result<PathBuf, InputPathError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return None;
+        return Err(InputPathError::Empty);
     }
 
     let resolve_candidate = |candidate: &str| -> PathBuf {
@@ -87,33 +228,52 @@ pub fn resolve_input_path(raw: &str, cwd: &Path, home: Option<&Path>) -> Option<
         }
     };
 
+    let try_resolve_url = |candidate: &str| -> Option<Result<PathBuf, InputPathError>> {
+        if strip_file_url_prefix(candidate).is_some() {
+            Some(parse_file_url(candidate).ok_or(InputPathError::UnsupportedUrl))
+        } else if has_url_scheme(candidate) {
+            Some(Err(InputPathError::UnsupportedUrl))
+        } else {
+            None
+        }
+    };
+
     // Preserve exact text if it already exists (e.g., filenames with leading/trailing spaces).
     if raw != trimmed {
         let exact = resolve_candidate(raw);
         if exact.exists() {
-            return Some(exact);
+            return Ok(exact);
         }
     }
 
     let direct = resolve_candidate(trimmed);
     if direct.exists() {
-        return Some(direct);
+        return Ok(direct);
     }
 
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-    {
-        let unquoted = &trimmed[1..trimmed.len() - 1];
-        if !unquoted.trim().is_empty() {
-            let candidate = resolve_candidate(unquoted);
+    if let Some(url_result) = try_resolve_url(trimmed) {
+        return url_result;
+    }
+
+    if let Some(unwrapped) = unwrap_pasted_delimiters(trimmed) {
+        let inner_trimmed = unwrapped.trim();
+        if !inner_trimmed.is_empty() {
+            if let Some(url_result) = try_resolve_url(inner_trimmed) {
+                return url_result;
+            }
+            let candidate = resolve_candidate(unwrapped);
             if candidate.exists() {
-                return Some(candidate);
+                return Ok(candidate);
             }
         }
     }
 
-    Some(direct)
+    Ok(direct)
+}
+
+/// Resolves user-entered path or local `file://` URL text against `cwd` and `home`.
+pub fn resolve_input_path(raw: &str, cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    resolve_input_path_strict(raw, cwd, home).ok()
 }
 
 /// Ensures a directory path string ends with the platform separator.
@@ -135,6 +295,23 @@ pub fn complete_path(input: &str) -> CompletionResult {
 
 /// Computes filesystem completions for `input` with explicit `cwd` and `home` directories.
 pub fn complete_path_with(input: &str, cwd: &Path, home: Option<&Path>) -> CompletionResult {
+    let trimmed = input.trim();
+    if strip_file_url_prefix(trimmed).is_some() {
+        return match parse_file_url(trimmed) {
+            Some(decoded) => {
+                let decoded_str = decoded.to_string_lossy();
+                complete_local_path_with(&decoded_str, cwd, home)
+            }
+            None => CompletionResult::default(),
+        };
+    }
+    if has_url_scheme(trimmed) {
+        return CompletionResult::default();
+    }
+    complete_local_path_with(input, cwd, home)
+}
+
+fn complete_local_path_with(input: &str, cwd: &Path, home: Option<&Path>) -> CompletionResult {
     // Special case: bare `~` completes to `~/` when home exists.
     if input == "~" {
         if let Some(home) = home
@@ -459,5 +636,114 @@ mod tests {
         assert_eq!(res.items.len(), 1);
         assert!(res.items[0].is_dir);
         assert_eq!(res.items[0].label, format!("link_dir{MAIN_SEPARATOR}"));
+    }
+
+    fn file_url_for(path: &Path) -> String {
+        let raw = path.display().to_string().replace('\\', "/");
+        let raw = raw.strip_prefix("//?/").unwrap_or(&raw);
+        let encoded = raw.replace(' ', "%20");
+        if encoded.starts_with('/') {
+            format!("file://{encoded}")
+        } else {
+            format!("file:///{encoded}")
+        }
+    }
+
+    #[test]
+    fn resolves_and_completes_local_file_urls_and_rejects_unsupported_schemes() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let spaced = root.join("my log.log");
+        let plain = root.join("app.log");
+        fs::write(&spaced, "ok\n").unwrap();
+        fs::write(&plain, "ok\n").unwrap();
+
+        let spaced_url = file_url_for(&spaced);
+        let plain_url = file_url_for(&plain);
+
+        // Local file:// URLs decode percent-encoding, case-insensitive schemes,
+        // query/fragment suffixes, and pasted quotes or angle brackets.
+        assert_eq!(
+            resolve_input_path_strict(&spaced_url, &root, None)
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            spaced
+        );
+        assert_eq!(
+            resolve_input_path_strict(
+                &format!("FILE://{}", &spaced_url["file://".len()..]),
+                &root,
+                None
+            )
+            .unwrap()
+            .canonicalize()
+            .unwrap(),
+            spaced
+        );
+        assert_eq!(
+            resolve_input_path_strict(&format!("{plain_url}?line=10#L10"), &root, None)
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            plain
+        );
+        assert_eq!(
+            resolve_input_path_strict(&format!("\"{spaced_url}\""), &root, None)
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            spaced
+        );
+        assert_eq!(
+            resolve_input_path_strict(&format!("<{spaced_url}>"), &root, None)
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            spaced
+        );
+        assert!(is_file_url(&spaced_url));
+        assert!(is_file_url(&format!("<{spaced_url}>")));
+        assert!(!is_file_url("/tmp/plain.log"));
+
+        // Localhost authority and UTF-8 percent encoding decode cleanly.
+        assert_eq!(
+            parse_file_url("file://localhost/tmp/my%20logs/a%20%231%3Fv=2.log"),
+            Some(PathBuf::from("/tmp/my logs/a #1?v=2.log"))
+        );
+        assert_eq!(
+            parse_file_url("file:///tmp/caf%C3%A9.log?line=10#top"),
+            Some(PathBuf::from("/tmp/café.log"))
+        );
+
+        // Remote file:// authorities and non-file URL schemes are rejected cleanly.
+        assert_eq!(
+            resolve_input_path_strict("file://remote-host/share/app.log", &root, None),
+            Err(InputPathError::UnsupportedUrl)
+        );
+        assert_eq!(
+            resolve_input_path_strict("https://example.com/app.log", &root, None),
+            Err(InputPathError::UnsupportedUrl)
+        );
+        assert_eq!(
+            resolve_input_path_strict("<https://example.com/app.log>", &root, None),
+            Err(InputPathError::UnsupportedUrl)
+        );
+        assert_eq!(
+            resolve_input_path_strict("   ", &root, None),
+            Err(InputPathError::Empty)
+        );
+
+        // Autocomplete resolves local file:// prefixes and stays empty for unsupported schemes.
+        let dir_url = format!("{}/", file_url_for(&root).trim_end_matches('/'));
+        let completed = complete_path_with(&format!("{dir_url}ap"), &root, None);
+        assert_eq!(completed.items.len(), 1);
+        assert_eq!(completed.items[0].label, "app.log");
+        assert!(
+            complete_path_with("https://example.com/app.log", &root, None)
+                .items
+                .is_empty()
+        );
+        assert!(complete_path_with("file://", &root, None).items.is_empty());
     }
 }
